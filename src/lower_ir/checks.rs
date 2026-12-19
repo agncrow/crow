@@ -1433,6 +1433,22 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The parameter a status read asks, where no copy of the function can
+    /// answer it but one way: a parameter never holds a failure, and no copy
+    /// holds this one as a parsed value (whose `.ok` asks for JSON's null),
+    /// as a value that can fail or as nothing known — a helper one caller
+    /// hands parsed values and another text keeps its check.
+    pub(super) fn parameter_asked(&self, base: &Expr) -> Option<String> {
+        let name = local_named(base)?;
+        let at = self.ctx.functions.get(&self.current_fn)?.params.iter().position(|(p, _)| *p == name)?;
+        let stem = crate::ir::copy_base(&self.current_fn);
+        let answerable = |t: &Ty| t.is_result() || matches!(t.payload(), Ty::Json | Ty::Unknown);
+        let live = self.ctx.functions.iter()
+            .filter(|(f, _)| crate::ir::copy_base(f) == stem)
+            .any(|(_, sig)| sig.params.get(at).is_none_or(|(_, t)| answerable(t)));
+        (!live).then_some(name)
+    }
+
     /// Why a value of this type has no field of this name, if it has none.
     pub(super) fn field_refusal(&self, obj_type: &Ty, field: &str) -> Option<String> {
         if matches!(field, "ok" | "reason" | "kind" | "trace") {

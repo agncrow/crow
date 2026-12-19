@@ -1,0 +1,9 @@
+--- a parameter never holds a failure: a call handed one is that failure,
+--- and the body never runs, so asking a parameter whether it failed is
+--- refused — the branch could never run
+fn doubled[n]
+    if not n.ok
+        return 0
+    return n * 2
+
+log[doubled[int['4']]]

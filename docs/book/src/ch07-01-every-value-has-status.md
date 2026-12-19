@@ -49,3 +49,30 @@ network
 `.kind` is a category for programmatic handling (`'parse'`, `'io'`,
 `'network'`); `.trace` accumulates the path a failure traveled, for
 debugging.
+
+One value never has a status to ask: a function's parameter. A failure
+never enters a function — a call handed one *is* that failure, and the
+body never runs — so a parameter's `.ok` could only ever be `true`, and a
+branch handling its failure would handle one that already went past.
+Asking is refused before the program runs:
+
+```crow,error
+fn doubled[n]
+    if not n.ok        --- error: 'n' is a parameter, and a parameter never holds a failure
+        return 0
+    return n * 2
+
+log[doubled[int['4']]]
+```
+
+Ask where the value is made instead, before it is handed on:
+
+```crow
+n = int['oops']
+if not n.ok
+    log['not a number: `n.reason`']
+```
+
+```text
+not a number: cannot convert 'oops' to int
+```

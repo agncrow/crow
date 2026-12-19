@@ -1,0 +1,3 @@
+k76_a_parameters_reason_is_refused.co:6:9: 'r' is a parameter, and a parameter never holds a failure — a call handed one is that failure, and the body never runs — so `r.reason` is always '': check the value where the caller makes it
+  6 │     log[r.reason]
+    │         ^

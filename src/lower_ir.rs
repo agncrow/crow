@@ -5740,10 +5740,11 @@ impl<'a> Lowerer<'a> {
                         // refused where it is written (a chart's `kind`, a
                         // log's `reason`, a file's `ok` are names data has;
                         // `describe`'s had been `kind`, read as nothing)
-                        if self.pass == Pass::Final && matches!(base.ty().payload(), Ty::Frame(Some(c)) if c.cols.contains_key(field.as_str())) {
+                        let column_named = self.pass == Pass::Final && matches!(base.ty().payload(), Ty::Frame(Some(c)) if c.cols.contains_key(field.as_str()));
+                        if column_named {
                             let name = local_named(&base).unwrap_or_else(|| "the frame".to_string());
                             self.refuse(format!(
-                                "{0} holds a column named '{1}', and `{0}.{1}` is the frame's status, not that column (.ok, .reason, .kind and .trace are every value's) — rename the column to read it: rename[{0}, '{1}', 'another']",
+                                "{0} holds a column named '{1}', and `{0}.{1}` reads a status, never that column (.ok, .reason, .kind and .trace ask whether a value failed) — rename the column to read it: rename[{0}, '{1}', 'another']",
                                 name, field
                             ));
                         }
@@ -5760,6 +5761,21 @@ impl<'a> Lowerer<'a> {
                             "kind" => Meta::Kind,
                             _ => Meta::Trace,
                         };
+                        // a parameter's status is refused (spec, A Parameter
+                        // Has No Status to Ask): a failure never enters a
+                        // function, so its `.ok` is true, its `.reason` and
+                        // `.kind` empty and its `.trace` empty in every copy,
+                        // and a branch that handles its failure handles one
+                        // that went past the function. Magpie's door and
+                        // crow's ClickHouse driver each had one, and the
+                        // failure went on unhandled (Vijay, 2026-12-19). A
+                        // column's `.ok` asks its rows, and stays.
+                        if self.pass == Pass::Final && !column_named && which != Meta::Valid && meta_decided(&base.ty())
+                            && let Some(param) = self.parameter_asked(&base)
+                        {
+                            let refusal = status_refusal(&param, field);
+                            self.refuse(refusal);
+                        }
                         decided_meta(Expr::Meta { base: Box::new(base), which })
                     }
                     _ => {
@@ -9375,6 +9391,19 @@ fn reads_a_field(e: &A) -> bool {
         A::Call { callee, .. } => matches!(callee.as_ref(), A::FieldAccess { .. } | A::Call { .. }) && reads_a_field(callee),
         _ => false,
     }
+}
+
+/// Why a parameter's `.ok`, `.reason`, `.kind` or `.trace` is refused: what
+/// it always answers, and where the failure can be asked instead.
+fn status_refusal(param: &str, field: &str) -> String {
+    let always = match field {
+        "ok" => "true",
+        "trace" => "[]",
+        _ => "''",
+    };
+    format!(
+        "'{param}' is a parameter, and a parameter never holds a failure — a call handed one is that failure, and the body never runs — so `{param}.{field}` is always {always}: check the value where the caller makes it"
+    )
 }
 
 fn local_named(e: &Expr) -> Option<String> {

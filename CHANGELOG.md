@@ -9,6 +9,17 @@ history says the rest.
 
 ### Breaking
 
+- A parameter's `.ok`, `.reason`, `.kind` and `.trace` are refused
+  before the program runs, in both modes: a failure never enters a
+  function (a call handed one is that failure, and its body never runs),
+  so the check could never fire, and the failure it was written for had
+  gone past the function to its caller. Ask where the value is made,
+  before the call. A helper whose parameter a copy holds as a parsed
+  value (whose `.ok` asks for JSON's null) keeps its check. Magpie's HTTP
+  door, asking its reply's parameter, never answered a refused request;
+  crow's ClickHouse driver asked an exchange's answer the same way (its
+  connection is let go after any failed exchange, so nothing came of
+  it), and now asks where the exchange is made.
 - A part's declarations are inlined under its path and the name joined
   by `·` (`sim·clock·head`, `greet·loud`), never by an underscore, a mark
   no name a program writes holds. An app with parts reports its parts'

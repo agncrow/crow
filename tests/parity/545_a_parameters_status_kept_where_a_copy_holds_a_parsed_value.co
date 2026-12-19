@@ -1,0 +1,19 @@
+--- a parameter's status is refused only where every copy of the function
+--- answers it one way: a helper handed a parsed value in one call and text
+--- in another keeps its check, the parsed value's `.ok` asking for JSON's
+--- null (spec, A Parameter Has No Status to Ask)
+fn sure[v]
+    if not v.ok
+        return 'none'
+    return '`v`'
+
+j = json['{"a": 1, "b": null}']
+log[sure[j.a]]
+log[sure[j.b]]
+log[sure['text']]
+
+--- a failure handed to a function is the call's value: the guard is asked
+--- where the value is made
+n = int['x']
+if not n.ok
+    log['not a number: `n.reason`']

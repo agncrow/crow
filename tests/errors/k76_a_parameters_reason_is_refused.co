@@ -1,0 +1,9 @@
+--- every status of a parameter is refused, `.reason` as `.ok`: a record
+--- handed to a function did not fail, or the function would not run
+struct Reply [code, text]
+
+fn said[r]
+    log[r.reason]
+    return r.text
+
+log[said[Reply[200, 'fine']]]
