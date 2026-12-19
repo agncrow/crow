@@ -3645,6 +3645,21 @@ impl Emitter {
                     *s = format!("({}).to_html()", s);
                 }
             }
+            // one of a group of functions is its name, taken by value: a
+            // loop's item over a record's list of them is a borrow, handed
+            // as its copy (E0308: raven's actions, a desk's rules each
+            // called by name)
+            if matches!(params.get(i), Some(Ty::Fns(_))) {
+                if let Expr::Local(n, _) | Expr::Move(n, _) = Emitter::raw(a) {
+                    if self.borrowed(n) {
+                        if let Some(s) = arg_strs.get_mut(i) {
+                            if !s.ends_with(".clone()") {
+                                *s = format!("{}.clone()", s);
+                            }
+                        }
+                    }
+                }
+            }
             // an empty list where the function takes numbers as a tensor (a
             // numeric literal at another call typed the parameter)
             if matches!(Emitter::raw(a), Expr::ListLit(items, _) if items.is_empty()) && matches!(params.get(i), Some(Ty::Tensor(..))) {

@@ -4138,7 +4138,10 @@ impl<'a> Lowerer<'a> {
                 return None;
             }
             let held = self.ctx.vars.get(xs).map(|t| t.payload().clone());
-            let kindless = matches!(&held, Some(Ty::List(e)) if **e == Ty::Unknown);
+            // (a map of no kind too: its value read by a key and met by a
+            // number gives its values the kind — `load lt limits[t]` of a
+            // `map[]` nothing set had been a map of text, `i64 < String`)
+            let kindless = matches!(&held, Some(Ty::List(e) | Ty::Map(_, e)) if **e == Ty::Unknown);
             let param = self.ctx.functions.get(&self.current_fn).is_some_and(|sig| sig.params.iter().any(|(p, _)| p == xs));
             if let Some((holder, field, depth)) = self.v.list_from.get(&(self.current_fn.clone(), xs.clone())).cloned()
                 && (kindless || held == Some(Ty::Unknown))
@@ -4201,22 +4204,28 @@ impl<'a> Lowerer<'a> {
     }
 
     fn items_are(&mut self, place: &(String, Option<String>), kind: Ty) {
-        let list = Ty::List(Box::new(kind));
+        let list = Ty::List(Box::new(kind.clone()));
         let kindless = |t: &Ty| matches!(t, Ty::List(e) if **e == Ty::Unknown);
+        // (a map of no kind, read by a key: its values take the kind)
+        let open_map = |t: &Ty| matches!(t, Ty::Map(_, v) if **v == Ty::Unknown);
+        let filled = |t: &Ty| match t {
+            Ty::Map(k, _) => Ty::Map(*k, Box::new(kind.clone())),
+            _ => list.clone(),
+        };
         let (name, field) = place;
         match field {
             None => {
                 if let Some(sig) = self.ctx.functions.get_mut(&self.current_fn)
                     && let Some((_, t)) = sig.params.iter_mut().find(|(p, _)| p == name)
                 {
-                    if kindless(t) {
-                        *t = list.clone();
+                    if kindless(t) || open_map(t) {
+                        *t = filled(t);
                     }
-                    if self.ctx.vars.get(name).is_some_and(kindless) {
-                        self.ctx.vars.insert(name.clone(), list);
+                    if let Some(v) = self.ctx.vars.get(name).filter(|v| kindless(v) || open_map(v)).cloned() {
+                        self.ctx.vars.insert(name.clone(), filled(&v));
                     }
-                } else if self.ctx.vars.get(name).is_some_and(kindless) {
-                    self.ctx.vars.insert(name.clone(), list);
+                } else if let Some(v) = self.ctx.vars.get(name).filter(|v| kindless(v) || open_map(v)).cloned() {
+                    self.ctx.vars.insert(name.clone(), filled(&v));
                 }
             }
             Some(field) => {
@@ -9359,6 +9368,11 @@ fn items_filled(t: &Ty, depth: usize, list: &Ty) -> Option<Ty> {
     match (t, depth) {
         (Ty::Unknown, 0) => Some(list.clone()),
         (Ty::List(e), 0) if **e == Ty::Unknown => Some(list.clone()),
+        // (a map of no kind whose value meets a number: a map of that kind)
+        (Ty::Map(k, v), 0) if **v == Ty::Unknown => match list {
+            Ty::List(item) => Some(Ty::Map(*k, item.clone())),
+            _ => None,
+        },
         (Ty::List(e), d) if d > 0 => items_filled(e, d - 1, list).map(|e| Ty::List(Box::new(e))),
         (Ty::Map(k, v), d) if d > 0 => items_filled(v, d - 1, list).map(|v| Ty::Map(*k, Box::new(v))),
         _ => None,

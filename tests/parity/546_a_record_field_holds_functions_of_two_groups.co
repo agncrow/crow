@@ -1,0 +1,32 @@
+--- a record's field that holds a list of functions is made with one
+--- group in one place and another group in another: the field holds one
+--- of either, and each is called by name (raven's actions: a desk's rules,
+--- its tests' and its example's)
+use sys
+
+struct Action [name, rules]
+
+fn short[change]
+    if len[trim[change]] lt 3
+        return 'too short'
+    return ''
+
+fn shouting[change]
+    if upper[change] eq change
+        return 'all capitals'
+    return ''
+
+fn quiet[change]
+    if lower[change] eq change
+        return 'no capitals'
+    return ''
+
+fn called[f, arg]
+    name = str[describe[f].params[0].name]
+    return str[json[apply[f, json['{`encode[name]`: `encode[arg]`}']]]]
+
+a = Action['first', [short, shouting]]
+b = Action['second', [quiet]]
+for act in [a, b]
+    for i in range[len[act.rules]]
+        log['`act.name` `i`: `called[act.rules[i], \'ABC\']`']

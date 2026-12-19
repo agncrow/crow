@@ -295,6 +295,12 @@ impl Ty {
             // (a record or none of the record's own kind: a function handed
             // a `Node` and a `Chain` had one version for both)
             (Ty::OptRecord(a), Ty::Record(b)) | (Ty::Record(b), Ty::OptRecord(a)) => a == b,
+            // functions of a group are named, and a place that holds one of
+            // a group holds one of another: it holds one of both (a field a
+            // record is made with from two lists of functions — raven's
+            // actions, whose tests and example each make a desk with rules
+            // of their own)
+            (Ty::Fns(_), Ty::Fns(_)) => true,
             _ => false,
         }
     }
@@ -303,6 +309,16 @@ impl Ty {
         if self == other { return self.clone(); }
         match (self, other) {
             (Ty::Unknown, t) | (t, Ty::Unknown) => t.clone(),
+            (Ty::Fns(a), Ty::Fns(b)) => {
+                let mut all = a.clone();
+                for n in b {
+                    if !all.contains(n) {
+                        all.push(n.clone());
+                    }
+                }
+                all.sort();
+                Ty::Fns(all)
+            }
             (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => Ty::Float,
             // markup mixed with text is text: nothing a string holds makes it markup
             (Ty::Markup, Ty::Str) | (Ty::Str, Ty::Markup) => Ty::Str,

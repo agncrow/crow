@@ -1,0 +1,25 @@
+--- a loop over a record's list of functions hands each item to a function
+--- that calls it by name: compiled, the item had been the borrow of the
+--- name, which the function takes as its own (E0308; raven's
+--- lead-assignment)
+use sys
+
+struct Action [name, rules]
+
+fn starts_a[change]
+    if starts[change, 'a']
+        return 'starts with a'
+    return ''
+
+fn ends_c[change]
+    if ends[change, 'c']
+        return 'ends with c'
+    return ''
+
+fn called[f, arg]
+    name = str[describe[f].params[0].name]
+    return str[json[apply[f, json['{`encode[name]`: `encode[arg]`}']]]]
+
+a = Action['one', [starts_a, ends_c]]
+for r in a.rules
+    log['said: `called[r, \'abc\']`']

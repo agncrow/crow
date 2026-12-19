@@ -5522,6 +5522,17 @@ pub(crate) fn expand_module_imports_checked(
             })
         })
         .collect();
+    // (a test's call of a function the program dropped, or one handing a
+    // function only the tests use, types nothing the program holds: a
+    // package imported by its own name from its example had its tests'
+    // calls type the example's copies, and a group naming a test's own
+    // helper was refused as an undefined function — raven's context,
+    // actions and evals examples)
+    let held: std::collections::BTreeSet<&str> = out
+        .iter()
+        .filter_map(|s| if let ast::Stmt::FnDecl { name, .. } = s { Some(name.as_str()) } else { None })
+        .collect();
+    let tested: TestedCalls = tested.into_iter().filter(|(f, types)| held.contains(f.as_str()) && types.iter().all(|t| fns_held(t, &held))).collect();
     TESTED_BY_PARTS.with(|t| *t.borrow_mut() = tested);
     // an entry that does not import ui keeps its top-level variables plain
     // however its parts' state is held: a script that imports a part runs
@@ -5561,6 +5572,18 @@ pub(crate) fn expand_module_imports_checked(
 /// project's `.crow/schema`, once a file of it has been expanded.
 pub(crate) fn schema_dir() -> Option<std::path::PathBuf> {
     SCHEMA_DIR.with(|d| d.borrow().clone())
+}
+
+/// Whether every function a type names (a group's, `Ty::Fns`) is one the
+/// program holds.
+fn fns_held(t: &type_infer::Ty, held: &std::collections::BTreeSet<&str>) -> bool {
+    use type_infer::Ty as T;
+    match t {
+        T::Fns(names) => names.iter().all(|n| held.contains(n.as_str())),
+        T::List(x) | T::Column(x) | T::Result(x) | T::Map(_, x) => fns_held(x, held),
+        T::Fn(params, ret) => params.iter().all(|p| fns_held(p, held)) && fns_held(ret, held),
+        _ => true,
+    }
 }
 
 /// What the tests of the entry expanded last's parts call the parts'

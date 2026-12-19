@@ -1,0 +1,23 @@
+--- an empty map nothing sets, its value read by a key and met by a
+--- number: its values are numbers, as a list's items met by one are
+--- (raven's flow: a runtime's per-tenant limits, made `map[]` and set only
+--- by `limit`, a function this program never calls; compiled the map had
+--- been one of text, `i64 < String`)
+struct Runtime [name, limits]
+
+fn open[name]
+    return Runtime[name, map[]]
+
+fn under[rt, tenant, load]
+    if tenant in rt.limits
+        return load lt rt.limits[tenant]
+    return true
+
+fn room[limits, tenant, load]
+    if tenant in limits
+        return load + limits[tenant] gt 5
+    return true
+
+rt = open['queue']
+log[under[rt, 'acme', 3]]
+log[room[map[], 'acme', 3]]

@@ -742,6 +742,9 @@ pub fn fits(v: &Ty, slot: &Ty) -> bool {
         (Ty::Frame(_), Ty::Frame(_)) => true,
         (Ty::Record(a), Ty::OptRecord(b)) | (Ty::OptRecord(a), Ty::Record(b)) => a == b,
         (Ty::Fn(..), Ty::Fn(..)) => true,
+        // one of a group in a slot of a wider group: both are the
+        // function's name, and the slot's dispatch names every member
+        (Ty::Fns(a), Ty::Fns(b)) => a.iter().all(|n| b.contains(n)),
         _ => false,
     }
 }

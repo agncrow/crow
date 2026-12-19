@@ -287,6 +287,22 @@ history says the rest.
 
 ### Fixed
 
+- A record's field holding a list of functions may hold one group's in
+  one record and another group's in another (Raven's actions: a desk's
+  rules from its tests and from its example); it had been refused as "a
+  field holds one kind" (parity 546).
+- A loop over a record's list of functions that hands each item on to a
+  function builds compiled; the item had been handed as a borrow where
+  the function takes it owned, E0308 (parity 547).
+- A package imported by its own name from its own directory (its
+  example) no longer has its tests' calls type the example's functions:
+  a test's helper named in a group had been "undefined" (Raven's
+  context, actions and evals examples; tests/package_own_example.rs).
+- An empty map whose values are read by a key and met by a number holds
+  numbers, as a list's items met by one do: a `map[]` nothing set had
+  been a map of text compiled, and `load lt limits[t]` did not build,
+  `i64 < String` (Raven's flow, a runtime's tenant limits; parity 548).
+
 - A select whose options a render renames in place shows the program's
   choice: Myna's Settings lists the themes with the one kept first and
   empties the choice after a pick, and the select, still focused, went on
