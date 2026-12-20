@@ -303,6 +303,21 @@ history says the rest.
   tests `a_reference_without_numpy_answers_the_rest`,
   `the_reference_is_asked_of_a_python_with_numpy` and
   `a_reference_that_cannot_run_fails_the_check`.
+- A top-level variable named like one of the program's functions is
+  refused whatever the program's packages import. A package that imported `sys`
+  had switched the check off for every program using it, and a variable
+  so named handed to the package was an internal error ("the lowered
+  program disagrees with itself"; Raven's flow example). Inside functions
+  the check reads as before, parameters included
+  (tests/function_named_variable_beside_package.rs).
+- `describe` answers a function's comment as text: backticks in it (a
+  comment quoting a call) had been read as the program's own code, in the
+  scope of the function describing it (parity 549).
+- A package's main file, read alone as a part of its own example, no
+  longer lends its functions' comments to the example's functions of the
+  same name: Raven's flow example's own `work` had been described with
+  the package's comment on its `work`, and refused ("'work' takes no named
+  arguments") (tests/package_own_example.rs).
 - A record's field holding a list of functions may hold one group's in
   one record and another group's in another (Raven's actions: a desk's
   rules from its tests and from its example); it had been refused as "a

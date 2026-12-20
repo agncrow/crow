@@ -1,0 +1,16 @@
+--- a function whose comment quotes code in backticks is described with
+--- the comment as text: the backticks had been read as the program's own
+--- code, in the scope of the function describing it ("'drain' takes no
+--- named arguments", "undefined variable 'most'"; raven's flow, where a
+--- package's comment on its `work` had been lent to the program's `work`)
+use sys
+
+--- `drain[rt, most = 10]`: every run that is due, until none is left
+fn drain[rt, most = 10]
+    return rt + most
+
+fn told[f]
+    return str[describe[f].doc]
+
+log[told[drain]]
+log[drain[1]]

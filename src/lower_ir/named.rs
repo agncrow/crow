@@ -85,7 +85,7 @@ impl<'a> Lowerer<'a> {
                 }
                 if name == DESCRIBE {
                     let text = self.description(f);
-                    return Ok(Some(self.lower_expr(&A::Call { callee: Box::new(A::Ident(JSON.to_string())), args: vec![A::Str(text)] })?));
+                    return Ok(Some(self.lower_expr(&A::Call { callee: Box::new(A::Ident(JSON.to_string())), args: vec![A::Str(Self::written_literally(&text))] })?));
                 }
                 let a = self.bound_arguments(&args[1])?;
                 return Ok(Some(self.applied(f, &a)?));
@@ -133,7 +133,7 @@ impl<'a> Lowerer<'a> {
             let texts: Vec<(String, String)> = candidates.iter().map(|c| (c.clone(), self.description(c))).collect();
             let out = self.dispatch(x, &candidates, result, init, &|me, cand| {
                 let text = texts.iter().find(|(c, _)| c == cand).map(|(_, t)| t.clone()).unwrap_or_default();
-                me.lower_expr(&A::Call { callee: Box::new(A::Ident(JSON.to_string())), args: vec![A::Str(text)] })
+                me.lower_expr(&A::Call { callee: Box::new(A::Ident(JSON.to_string())), args: vec![A::Str(Self::written_literally(&text))] })
             })?;
             return Ok(Some(out));
         }
@@ -238,6 +238,16 @@ impl<'a> Lowerer<'a> {
             }
             return;
         }
+    }
+
+    /// A description written into the program as text that is not read
+    /// for code: a function's comment often quotes code in backticks
+    /// (`` `work[rt, most = 0]` ``), which a string read as interpolation
+    /// had lowered as the program's own calls, in the scope of the function
+    /// describing it ("'work' takes no named arguments", "undefined
+    /// variable 'most'").
+    fn written_literally(text: &str) -> String {
+        text.replace('`', "\\`")
     }
 
     /// A function's description as `describe` answers it: JSON text.

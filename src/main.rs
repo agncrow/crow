@@ -5491,9 +5491,21 @@ pub(crate) fn expand_module_imports_checked(
     // hands `revise` copied for none), and checking its files alone had
     // been half of a program's build
     let dependency = |path: &std::path::PathBuf| ex.written.get(path).unwrap_or(path).components().any(|c| c.as_os_str() == "crow_modules");
+    // (each part read alone notes its functions' comments under their own
+    // names, as an entry's are: kept, a package's `work` had lent its
+    // comment to its example's own `work`, and `describe` read the
+    // package's backticks as the example's code — "'work' takes no named
+    // arguments", raven's flow example; the program's comments are put
+    // back once the parts are validated)
+    let docs = FN_DOCS.with(|d| d.borrow().clone());
     for path in ex.done.keys().filter(|p| !dependency(p)) {
-        validate_part_alone_from(path, ex.written.get(path).map(|d| d.as_path()))?;
+        let checked = validate_part_alone_from(path, ex.written.get(path).map(|d| d.as_path()));
+        if checked.is_err() {
+            FN_DOCS.with(|d| *d.borrow_mut() = docs.clone());
+        }
+        checked?;
     }
+    FN_DOCS.with(|d| *d.borrow_mut() = docs);
     // (after each part is validated alone: its functions that hand a
     // function value nothing in it types are the program's to lower, reached
     // or not, as one file's are)

@@ -861,8 +861,18 @@ impl<'a> Lowerer<'a> {
         // (nor does the standard library's own source, checked alone — the
         // one kind of file that imports `sys` — whose functions are tested
         // as the program: `chunk = chunk[…]` in encode.co's tests; inlined
-        // into a program, a module's function is skipped above)
-        if crate::modules::is_crow_fn(&self.current_fn) || !self.ctx.functions.contains_key(name) || self.ctx.derives.contains(name) || self.ctx.bare_modules.contains("sys") {
+        // into a program, a module's function is skipped above. That reading
+        // stands inside functions, where packages that import `sys` keep the
+        // names they were released with, Magpie's local `tail` beside its
+        // `tail` among them; the program's own top level is checked
+        // whatever it imports: a package importing `sys` had switched the
+        // check off for every program using it, and a variable named like
+        // the program's function, handed to the package, was an internal
+        // error compiled — raven's flow example's `triage`)
+        // (a parameter is checked with its function's header, before its
+        // body is entered: it is inside the function all the same)
+        let inside = self.current_fn != "<main>" || what == "parameter";
+        if crate::modules::is_crow_fn(&self.current_fn) || !self.ctx.functions.contains_key(name) || self.ctx.derives.contains(name) || (inside && self.ctx.bare_modules.contains("sys")) {
             return;
         }
         // (named as its file writes it: a part's function is prefixed where
