@@ -2079,8 +2079,9 @@ fn without_run_dir(out: &str, run_dir: &Path) -> String {
 /// to tests/self/reference.py. A case it answers otherwise is a finding
 /// (`wrong`); one refused that it answers is listed in `answerable.txt`
 /// (a refusal may be the spec's: a kind the spec does not mix). Answers
-/// what the reference said of its count, and the number wrong.
-fn consult_reference(dir: &Path, cases: &[Case], seen: &HashMap<String, Seen>, refused: &HashMap<String, String>, findings: &mut Vec<Finding>) -> Referred {
+/// what the reference said of its count, and the number wrong. `python`
+/// runs it (`reference_python`).
+fn consult_reference(dir: &Path, cases: &[Case], seen: &HashMap<String, Seen>, refused: &HashMap<String, String>, findings: &mut Vec<Finding>, python: &str) -> Referred {
     let reference = Path::new("tests/self/reference.py");
     if !reference.is_file() {
         return Referred { said: "no tests/self/reference.py here: the spec's answers were not asked".to_string(), ..Referred::default() };
@@ -2105,12 +2106,9 @@ fn consult_reference(dir: &Path, cases: &[Case], seen: &HashMap<String, Seen>, r
     if std::fs::write(&input, &lines).is_err() {
         return Referred { said: format!("cannot write {}", input.display()), ..Referred::default() };
     }
-    // (`CROW_SELF_PYTHON` names a Python with more of the libraries the
-    // reference asks — pyarrow, scipy — than the one on the path)
-    let python = std::env::var("CROW_SELF_PYTHON").ok().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "python3".to_string());
-    let out = match Command::new(&python).arg("-E").arg(reference).arg(&input).stdin(Stdio::null()).output() {
+    let out = match Command::new(python).arg("-E").arg(reference).arg(&input).stdin(Stdio::null()).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        Ok(o) => return Referred { said: format!("the reference failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")), ..Referred::default() },
+        Ok(o) => return Referred { said: format!("the reference failed under {} ({}): {}", python, o.status, String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")), ..Referred::default() },
         Err(e) => return Referred { said: format!("no {} to ask the reference: {}", python, e), ..Referred::default() },
     };
     let by_id: HashMap<&str, &Case> = cases.iter().map(|c| (c.id.as_str(), c)).collect();
@@ -2138,24 +2136,35 @@ fn consult_reference(dir: &Path, cases: &[Case], seen: &HashMap<String, Seen>, r
             Some("needs") => {
                 needs.insert(text("id"), text("library"));
             }
-            _ => said = format!("{} answered, {} with no answer of its own", v.get("answered").unwrap_or(&serde_json::Value::Null), v.get("skipped").unwrap_or(&serde_json::Value::Null)),
+            _ => said = format!("{} answered by {}, {} with no answer of its own", v.get("answered").unwrap_or(&serde_json::Value::Null), python, v.get("skipped").unwrap_or(&serde_json::Value::Null)),
         }
     }
     let _ = std::fs::write(dir.join("answerable.txt"), &answerable);
     if !answerable.is_empty() {
         said = format!("{}; {} refused that it answers (answerable.txt)", said, answerable.lines().count());
     }
-    let libraries: BTreeSet<&String> = needs.values().collect();
-    if !libraries.is_empty() {
-        said = format!("{}; {} cases need {} this machine lacks", said, needs.len(), libraries.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(" and "));
+    Referred { said, wrong, ran: true, answered, needs, python: python.to_string() }
+}
+
+/// The Python the reference is asked with: the one `CROW_SELF_PYTHON`
+/// names, else the first `python3` on the path that has numpy (by which
+/// the spec holds math's reductions, linear algebra and transforms), else
+/// the first `python3`. (Homebrew's Python 3.15, ahead of macOS's own on
+/// the path from 2026-11-20, had no numpy: the reference stopped at its
+/// first use of it, and the check ran a month with no right answers.)
+fn reference_python(named: Option<String>, path: Option<std::ffi::OsString>) -> String {
+    if let Some(p) = named.filter(|p| !p.trim().is_empty()) {
+        return p;
     }
-    Referred { said, wrong, ran: true, answered, needs }
+    let found: Vec<PathBuf> = path.iter().flat_map(std::env::split_paths).map(|d| d.join("python3")).filter(|p| p.is_file()).collect();
+    let has_numpy = |p: &&PathBuf| Command::new(p).args(["-E", "-c", "import numpy"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    found.iter().find(has_numpy).or(found.first()).map_or_else(|| "python3".to_string(), |p| p.display().to_string())
 }
 
 /// What the reference said of a run's cases.
 #[derive(Default)]
 struct Referred {
-    /// A line for the run's report.
+    /// A line for the run's report: what it answered, or why it did not run.
     said: String,
     wrong: usize,
     /// Whether the reference ran at all (python3, and the script here).
@@ -2164,6 +2173,35 @@ struct Referred {
     answered: HashSet<String>,
     /// The cases it would answer with a library this machine lacks, by case.
     needs: BTreeMap<String, String>,
+    /// The Python it ran under.
+    python: String,
+}
+
+impl Referred {
+    /// What the run says of the reference last, below its count of
+    /// findings, and whether the reference lets the run pass. One that
+    /// could not run fails it, the reason its last line: it had been a line
+    /// in the middle of the report, and the check passed for a month with
+    /// no right answers (2026-12-19). A library its Python lacks fails
+    /// nothing, as the check does not depend on numpy or pyarrow (Vijay,
+    /// 2026-12-19): each is named with the number of cases skipped for it.
+    fn last_words(&self) -> (Vec<String>, bool) {
+        if !self.ran {
+            return (vec![format!("no case was held to the spec's answer: {}", self.said)], false);
+        }
+        let mut lacking: BTreeMap<&str, usize> = BTreeMap::new();
+        for library in self.needs.values() {
+            *lacking.entry(library.as_str()).or_default() += 1;
+        }
+        let words = lacking
+            .iter()
+            .map(|(library, &n)| {
+                let skipped = if n == 1 { "1 case the reference answers with it was".to_string() } else { format!("{} cases the reference answers with it were", n) };
+                format!("{} is not installed in {}: {} skipped (CROW_SELF_PYTHON names a Python that has it)", library, self.python, skipped)
+            })
+            .collect();
+        (words, true)
+    }
 }
 
 /// A case's output as two cases compare: the lines a failure names and the
@@ -2487,6 +2525,9 @@ pub fn cmd_self_check(args: &[String]) -> i32 {
     // agreement-only guard); and the builtins no case reached at its run
     let mut agreement_now: Option<BTreeMap<String, String>> = None;
     let mut not_called = unexercised;
+    // (what the reference said, for the run's last words: a run that lowers
+    // only does not ask it)
+    let mut reference: Option<Referred> = None;
 
     if !lower_only {
         // batches: the cases that lower, by the modules they import
@@ -2707,8 +2748,13 @@ pub fn cmd_self_check(args: &[String]) -> i32 {
         // computes — a builtin, an operator, an index read or written, a
         // value shown — from the spec's words, without Crow's runtime, and
         // names each case that answers otherwise
-        let referred = consult_reference(&dir, &cases, &agreed_seen, &refused_by, &mut findings);
-        println!("reference: {} wrong", referred.wrong);
+        let python = reference_python(std::env::var("CROW_SELF_PYTHON").ok(), std::env::var_os("PATH"));
+        let referred = consult_reference(&dir, &cases, &agreed_seen, &refused_by, &mut findings, &python);
+        if referred.ran {
+            println!("reference: {} wrong", referred.wrong);
+        } else {
+            println!("reference: did not run");
+        }
         if !referred.said.is_empty() {
             println!("  {}", referred.said);
         }
@@ -2799,6 +2845,7 @@ pub fn cmd_self_check(args: &[String]) -> i32 {
                 (row, why)
             }).collect());
         }
+        reference = Some(referred);
         // a live case against a server the check started answers without
         // failing (agreeing alike is not enough: two modes that cannot
         // reach the server agree); one whose server did not start leaves
@@ -2903,6 +2950,12 @@ pub fn cmd_self_check(args: &[String]) -> i32 {
             eprintln!("--bless writes the whole list: run it without --only and --lower-only");
             return 1;
         }
+        // (a run the reference did not answer holds none of its findings:
+        // known.txt written from it would strike them)
+        if let Some(r) = reference.as_ref().filter(|r| !r.ran) {
+            eprintln!("--bless writes what the reference found, and it did not run: {}", r.said);
+            return 1;
+        }
         for (list, now) in &lists {
             if let Some(now) = now {
                 match list.write(now) {
@@ -2953,7 +3006,12 @@ pub fn cmd_self_check(args: &[String]) -> i32 {
         println!("  GONE  {:<14} {} — fixed: strike it from {}", c, i, known_path().display());
     }
     println!("\n{} new, {} known, {} gone, {} off the lists ({:.1}s)", new.len(), now.len() - new.len(), gone.len(), listed_off, start.elapsed().as_secs_f64());
-    if new.is_empty() && gone.is_empty() && listed_off == 0 {
+    // (what the reference left unasked, or why it did not run, last)
+    let (last, answered) = reference.as_ref().map_or((Vec::new(), true), Referred::last_words);
+    for line in &last {
+        println!("{}", line);
+    }
+    if new.is_empty() && gone.is_empty() && listed_off == 0 && answered {
         0
     } else {
         1
@@ -3610,6 +3668,140 @@ mod tests {
         assert!(src.contains("log[self_pass_0[self_may_0[1, false]]]"), "{}", src);
         assert_eq!(starts.len(), 1);
         assert!(src.contains("log['§§c0']"), "{}", src);
+    }
+
+    /// A reference run where numpy is missing answers every case that does
+    /// not need it, and names the ones that do: it does not stop at the
+    /// first. It had stopped at the first `zeros` case, and the self-check
+    /// lost all 13,333 of its answers (2026-12-19). These are the cases of
+    /// the ten rows that stopped it, argmax's and argmin's (which had been
+    /// taken for rows with no reference at all), and one that needs no
+    /// library.
+    #[test]
+    fn a_reference_without_numpy_answers_the_rest() {
+        if !Command::new("python3").args(["-E", "-c", ""]).status().is_ok_and(|s| s.success()) {
+            eprintln!("no python3 here: the reference is not asked");
+            return;
+        }
+        let needing: [(&str, &[&str]); 12] = [
+            ("math.zeros", &["int"]),
+            ("math.ones", &["int"]),
+            ("math.full", &["int", "float"]),
+            ("math.eye", &["int"]),
+            ("math.diag", &["vector"]),
+            ("math.det", &["vector"]),
+            ("math.triu", &["vector"]),
+            ("math.tril", &["vector"]),
+            ("math.hamming", &["int"]),
+            ("math.hanning", &["int"]),
+            ("math.argmax", &["vector"]),
+            ("math.argmin", &["vector"]),
+        ];
+        let mut lines = String::new();
+        for (what, args) in needing {
+            lines.push_str(&format!("{}\n", serde_json::json!({ "id": format!("row/{}/base", what), "what": what, "args": args, "seen": "0", "end": "" })));
+        }
+        lines.push_str(&format!("{}\n", serde_json::json!({ "id": "shape/str/int", "what": "str", "args": ["int"], "seen": "3", "end": "" })));
+        let input = std::env::temp_dir().join(format!("crow_reference_{}.jsonl", std::process::id()));
+        std::fs::write(&input, lines).expect("written");
+        // (numpy hidden from the import, whether this Python has it or not)
+        let hidden = "import runpy, sys\nsys.modules['numpy'] = None\nsys.argv = ['reference.py', sys.argv[1]]\nrunpy.run_path('tests/self/reference.py', run_name='__main__')";
+        let out = Command::new("python3").args(["-E", "-c", hidden]).arg(&input).stdin(Stdio::null()).output().expect("python3 runs");
+        let _ = std::fs::remove_file(&input);
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success(), "the reference stopped: {}", String::from_utf8_lossy(&out.stderr));
+        let said: Vec<serde_json::Value> = said.lines().map(|l| serde_json::from_str(l).expect("a JSON line")).collect();
+        for (what, _) in needing {
+            let id = format!("row/{}/base", what);
+            assert!(said.contains(&serde_json::json!({ "kind": "needs", "id": id, "library": "numpy" })), "{} not named as needing numpy: {:?}", id, said);
+        }
+        assert!(said.contains(&serde_json::json!({ "kind": "answered", "id": "shape/str/int" })), "{:?}", said);
+        assert_eq!(said.last(), Some(&serde_json::json!({ "answered": 1, "skipped": 12 })), "{:?}", said);
+        assert!(!said.iter().any(|v| v["kind"] == "wrong"), "{:?}", said);
+    }
+
+    /// A stand-in for a Python, at `dir/python3`: a shell script that does
+    /// what `body` says whatever it is asked.
+    #[cfg(unix)]
+    fn stand_in_python(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).expect("made");
+        let python = dir.join("python3");
+        std::fs::write(&python, format!("#!/bin/sh\n{}\n", body)).expect("written");
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).expect("made runnable");
+        python
+    }
+
+    /// The reference is asked of the Python `CROW_SELF_PYTHON` names, else
+    /// of the first `python3` on the path that has numpy, else of the first
+    /// `python3`. (Homebrew's, first on this Mac's path, had none, and
+    /// macOS's after it had.)
+    #[cfg(unix)]
+    #[test]
+    fn the_reference_is_asked_of_a_python_with_numpy() {
+        let root = std::env::temp_dir().join(format!("crow_pythons_{}", std::process::id()));
+        let (without, with, none) = (root.join("without"), root.join("with"), root.join("none"));
+        // (each imports numpy, or not, by its exit status)
+        stand_in_python(&without, "exit 1");
+        stand_in_python(&with, "exit 0");
+        std::fs::create_dir_all(&none).expect("made");
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs).ok();
+        let shown = |p: &PathBuf| p.join("python3").display().to_string();
+        assert_eq!(reference_python(None, path(&[&none, &without, &with])), shown(&with));
+        assert_eq!(reference_python(None, path(&[&with, &without])), shown(&with));
+        assert_eq!(reference_python(None, path(&[&without])), shown(&without));
+        assert_eq!(reference_python(None, path(&[&none])), "python3");
+        assert_eq!(reference_python(None, None), "python3");
+        assert_eq!(reference_python(Some("/opt/py/bin/python".to_string()), path(&[&with])), "/opt/py/bin/python");
+        assert_eq!(reference_python(Some(" ".to_string()), path(&[&without, &with])), shown(&with));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A reference that cannot run fails the check, the reason the run's
+    /// last line; one whose Python lacks a library passes, each library
+    /// named with the number of cases skipped for it (Vijay, 2026-12-19).
+    /// A reference that stopped had been one line in the middle of the
+    /// report, and the check passed a month with no right answers.
+    #[cfg(unix)]
+    #[test]
+    fn a_reference_that_cannot_run_fails_the_check() {
+        let root = std::env::temp_dir().join(format!("crow_referred_{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("made");
+        let ask = |python: &Path| {
+            let mut findings = Vec::new();
+            consult_reference(&root, &[], &HashMap::new(), &HashMap::new(), &mut findings, &python.display().to_string())
+        };
+        // a reference that stops
+        let stops = ask(&stand_in_python(&root.join("stops"), "echo 'Traceback (most recent call last):' >&2\necho \"AttributeError: 'NoneType' object has no attribute 'full'\" >&2\nexit 1"));
+        let (words, passes) = stops.last_words();
+        assert!(!passes);
+        let last = words.last().expect("a last line");
+        assert!(last.contains("AttributeError: 'NoneType' object has no attribute 'full'") && last.contains("stops/python3"), "{}", last);
+        // no Python to run it
+        let (words, passes) = ask(&root.join("nowhere/python3")).last_words();
+        assert!(!passes);
+        assert!(words.last().is_some_and(|w| w.contains("nowhere/python3")), "{:?}", words);
+        // a Python that lacks numpy and pyarrow: what it answers holds, and
+        // each library is named with the cases skipped for it
+        let lacking = ask(&stand_in_python(
+            &root.join("lacking"),
+            "echo '{\"kind\": \"needs\", \"id\": \"a\", \"library\": \"numpy\"}'\necho '{\"kind\": \"needs\", \"id\": \"b\", \"library\": \"numpy\"}'\necho '{\"kind\": \"needs\", \"id\": \"c\", \"library\": \"pyarrow\"}'\necho '{\"kind\": \"answered\", \"id\": \"d\"}'\necho '{\"answered\": 1, \"skipped\": 3}'",
+        ));
+        let (words, passes) = lacking.last_words();
+        assert!(passes);
+        let python = root.join("lacking/python3").display().to_string();
+        assert_eq!(
+            words,
+            vec![
+                format!("numpy is not installed in {}: 2 cases the reference answers with it were skipped (CROW_SELF_PYTHON names a Python that has it)", python),
+                format!("pyarrow is not installed in {}: 1 case the reference answers with it was skipped (CROW_SELF_PYTHON names a Python that has it)", python),
+            ]
+        );
+        assert!(lacking.answered.contains("d"));
+        // one that answers all it is asked says nothing more
+        let (words, passes) = ask(&stand_in_python(&root.join("whole"), "echo '{\"answered\": 0, \"skipped\": 0}'")).last_words();
+        assert!(passes && words.is_empty(), "{:?}", words);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Every value of the catalog is one the language takes, shown alone

@@ -287,6 +287,22 @@ history says the rest.
 
 ### Fixed
 
+- `crow check --self` holds its cases to the spec's answers again where
+  the `python3` on the path has no numpy. `tests/self/reference.py`
+  stopped at its first use of numpy that did not ask whether numpy was
+  there (ten of math's rows: `numpy.diag(_matrix(x))` reads `numpy.diag`
+  before `_matrix` asks), and the check passed anyway, one line in the
+  middle of its report saying so. On a Mac where Homebrew's Python 3.15
+  came first on the path, that lasted from 2026-11-20 to 2026-12-19. A
+  library the reference's Python lacks now skips only the cases that need
+  it, and the run's last lines name each missing library and how many
+  cases were skipped for it. The reference is asked of the first
+  `python3` on the path that has numpy (`CROW_SELF_PYTHON` still names
+  another), and a reference that cannot run at all (no Python, or a
+  script that stops) fails the check, the reason its last line. Unit
+  tests `a_reference_without_numpy_answers_the_rest`,
+  `the_reference_is_asked_of_a_python_with_numpy` and
+  `a_reference_that_cannot_run_fails_the_check`.
 - A record's field holding a list of functions may hold one group's in
   one record and another group's in another (Raven's actions: a desk's
   rules from its tests and from its example); it had been refused as "a

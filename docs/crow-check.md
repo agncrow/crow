@@ -400,9 +400,13 @@ its fact holds then; a gradient, by the derivative worked by hand; a
 model's reply, by what the check's model says back; and a token, signed
 again with Python's `hmac` and `base64`. A case answered
 otherwise is a finding, `wrong`; one the reference has no answer for is
-skipped, never guessed. `CROW_SELF_PYTHON` names the Python to ask (by
-default `python3` on the path): one with numpy, scipy and pyarrow
-answers every case that needs them.
+skipped, never guessed. `CROW_SELF_PYTHON` names the Python to ask; by
+default it is the first `python3` on the path that has numpy, else the
+first `python3`. The check does not depend on numpy or pyarrow: where the
+Python lacks one, the cases that need it are skipped, and the run's last
+lines name each library missing and how many cases were skipped for it.
+A reference that cannot run at all — no Python, or a script that stops —
+fails the check, the reason its last line.
 
 A disagreement, a crash, a hang, a build the Rust compiler refuses, or an
 internal error in any of them is a finding. Every finding is written to

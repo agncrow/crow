@@ -1199,12 +1199,19 @@ which run here only.
 - `crow check --self` holds its cases to the right answer, not only to
   each other: a case's `refer` names what it computes, the agreed outputs
   go to `target/crow_self/answers.jsonl`, and `tests/self/reference.py`
-  (run `python3 -E`: numpy lives in the user's site-packages, which `-I`
-  hides) answers from the spec — libm for a number's functions, numpy for
+  (run `-E`: numpy lives in the user's site-packages, which `-I` hides)
+  answers from the spec — libm for a number's functions, numpy for
   math's reductions, Rust's float display — skipping what it has no answer
-  for, never guessing. A value is written into a case as its text, so
-  `big` is `2 ^ 100`: `2 ^ 100 ^ 3` is `2 ^ (100 ^ 3)`. The `pair/` family
-  varies two of a row's parameters at once over `PAIRED` (edges: 0, a
+  for, never guessing. It runs under `CROW_SELF_PYTHON`, else the first
+  `python3` on the PATH that has numpy: Homebrew's Python 3.15, first on
+  this Mac's PATH from 2026-11-20, has none, and the reference had stopped
+  at its first use of numpy while the check passed for a month. A library
+  the reference lacks is a stand-in (`Lacking`) whose every use skips the
+  case (`Needs`), named with its count in the run's last lines; a
+  reference that cannot run fails the check (Vijay, 2026-12-19). A value
+  is written into a case as its text, so `big` is `2 ^ 100`:
+  `2 ^ 100 ^ 3` is `2 ^ (100 ^ 3)`. The `pair/` family varies two of a
+  row's parameters at once over `PAIRED` (edges: 0, a
   negative, past the end, past 64 bits, a float, empty text, `[]`, a
   vector, a matrix, a value that can fail): one at a time had never met
   `slice[m, -1, 3]` of a matrix. The check runs servers of its own on the

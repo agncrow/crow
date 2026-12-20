@@ -36,11 +36,6 @@ warnings.simplefilter("ignore")  # (numpy's warnings on an empty mean: the answe
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(0)
 
-try:  # (the spec holds math's reductions to numpy's; without it they are not asked)
-    import numpy
-except ImportError:  # pragma: no cover
-    numpy = None
-
 
 class Err(Exception):
     """The call fails: an error value or a stop, either shows as one."""
@@ -51,12 +46,35 @@ class Skip(Exception):
 
 
 class Needs(Skip):
-    """A reference this machine lacks the library for (numpy, scipy): the
+    """A reference this machine lacks the library for (numpy, pyarrow): the
     case is not answered here, and its builtin is not one with no answer."""
 
     def __init__(self, library):
         super().__init__(library)
         self.library = library
+
+
+class Lacking:
+    """A library this machine lacks, in its module's place: any use of it
+    is `Needs`, so the case that uses it goes unanswered here and every
+    other case is answered. (With `None` in numpy's place, each use had to
+    ask first, and a question asked inside an argument came too late:
+    `numpy.diag(_matrix(x))` reads `numpy.diag` before `_matrix` asks. Ten
+    of math's rows did not ask in time, the reference stopped at the first
+    `zeros` case, and the self-check had none of its 13,333 answers:
+    2026-12-19.)"""
+
+    def __init__(self, library):
+        self.library = library
+
+    def __getattr__(self, name):
+        raise Needs(self.library)
+
+
+try:  # (the spec holds math's reductions to numpy's; without it they are not asked)
+    import numpy
+except ImportError:  # pragma: no cover
+    numpy = Lacking("numpy")
 
 
 class L(list):
@@ -879,8 +897,6 @@ def math_unary(name):
 
 def reduced(name):
     def g(x):
-        if numpy is None:
-            raise Needs("numpy")
         if isinstance(x, bool):
             raise Skip()
         if isinstance(x, L) and x and all(isinstance(b, bool) for b in x):
@@ -902,16 +918,12 @@ def reduced(name):
 def f_linspace(a, b, n):
     if not (is_num(a) and is_num(b) and is_int(n)) or n < 0 or n > 1000:
         raise Skip()
-    if numpy is None:
-        raise Needs("numpy")
     return T([float(v) for v in numpy.linspace(float(a), float(b), n)], [n])
 
 
 def f_arange(a, b, step):
     if not all(is_num(v) and not isinstance(v, bool) for v in (a, b, step)):
         raise Skip()
-    if numpy is None:
-        raise Needs("numpy")
     if step == 0:
         raise Err()
     count = (float(b) - float(a)) / float(step)
@@ -2473,8 +2485,6 @@ E1 = {
 
 def _series(x):
     """A 1D series of numbers: a tensor of one axis, a list of numbers."""
-    if numpy is None:
-        raise Needs("numpy")
     t = as_tensor(x) if not (isinstance(x, L) and not x) else T([], [0])
     if t is None or len(t.shape) != 1 or isinstance(x, bool):
         raise Skip()
@@ -2489,8 +2499,6 @@ def _paired(x, y):
 
 
 def _tensor_of(x):
-    if numpy is None:
-        raise Needs("numpy")
     t = as_tensor(x)
     if t is None or isinstance(x, bool):
         raise Skip()
@@ -2534,8 +2542,6 @@ def close(seen, expected):
 
 def _np(x):
     """A tensor's numbers as a numpy array of its shape."""
-    if numpy is None:
-        raise Needs("numpy")
     if isinstance(x, bool):
         raise Skip()
     t = as_tensor(x) if not (isinstance(x, L) and not x) else T([], [0])
@@ -2577,7 +2583,7 @@ def f_argext(pick):
         a = _np(x).ravel()
         if a.size == 0 or numpy.isnan(a).any():
             raise Skip()
-        return int(pick(a))
+        return int(getattr(numpy, pick)(a))
     return g
 
 
@@ -2808,8 +2814,8 @@ E3 = {
     "math.floor": _each(math.floor),
     "math.ceil": _each(math.ceil),
     "math.round": _each(round_half_away),
-    "math.argmax": f_argext(numpy.argmax) if numpy is not None else _skip,
-    "math.argmin": f_argext(numpy.argmin) if numpy is not None else _skip,
+    "math.argmax": f_argext("argmax"),
+    "math.argmin": f_argext("argmin"),
     "math.argsort": f_argsort,
     "math.topk": f_topk,
     "math.unique": f_unique,
