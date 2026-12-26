@@ -345,6 +345,13 @@ impl<K: std::fmt::Display, T: CrowDisplay> CrowDisplay for std::collections::BTr
     }
 }
 
+/// The int a float with nothing after its point is, where 64 bits hold it:
+/// 2^63 is one past them, and `as` answers the one before it.
+pub fn whole(x: f64) -> Option<i64> {
+    const BEYOND: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    (x.fract() == 0.0 && (-BEYOND..BEYOND).contains(&x)).then_some(x as i64)
+}
+
 /// fmt[] kernel for numbers — the single implementation both execution modes
 /// use. Sentinels mark unset named parameters: decimals < 0, width <= 0,
 /// align "" (auto: numbers right, strings left).
@@ -365,8 +372,8 @@ pub fn crow_fmt_f64(
     }
     let mut s = if decimals >= 0 {
         format!("{:.*}", decimals as usize, val)
-    } else if val == (val as i64) as f64 && val.is_finite() {
-        format!("{}", val as i64)
+    } else if let Some(n) = whole(val) {
+        n.to_string()
     } else {
         val.to_string()
     };
@@ -640,5 +647,16 @@ mod tests {
         m.insert("age".to_string(), 3i64);
         m.insert("count".to_string(), 7i64);
         assert_eq!(m.crow_fmt(), "[age = 3, count = 7]");
+    }
+
+    /// `fmt` of a float of 2^63 writes it as `str` does: it is one past the
+    /// ints, and had been written as the last of them
+    #[test]
+    fn fmt_of_a_float_past_the_ints_keeps_its_digits() {
+        let fmt = |x: f64| crow_fmt_f64(x, -1, false, 0, "", " ", false);
+        assert_eq!(fmt(9_223_372_036_854_775_808.0), Ok("9223372036854776000".to_string()));
+        assert_eq!(fmt(-9_223_372_036_854_775_808.0), Ok("-9223372036854775808".to_string()));
+        assert_eq!(fmt(3.0), Ok("3".to_string()));
+        assert_eq!(fmt(2.5), Ok("2.5".to_string()));
     }
 }

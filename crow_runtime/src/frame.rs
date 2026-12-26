@@ -116,8 +116,8 @@ impl Column {
             Column::Float(v) => {
                 let val = v[row];
                 if val.is_nan() { "nan".to_string() }
-                else if val == (val as i64) as f64 && val.is_finite() {
-                    format!("{}", val as i64)
+                else if let Some(n) = crate::display::whole(val) {
+                    n.to_string()
                 } else {
                     format!("{}", val)
                 }
@@ -3149,6 +3149,15 @@ mod numbers_tests {
         assert_eq!(lines[3], format!("{}...  日本", "é".repeat(17)));
         assert_eq!(lines[4], format!("{}né   x", " ".repeat(18)));
         assert!(f.to_string().ends_with("[2 rows x 2 cols]"));
+    }
+
+    /// A float of 2^63 in a cell shows as it does alone: it is one past the
+    /// ints, and had shown as the last of them
+    #[test]
+    fn a_float_past_the_ints_shows_its_own_digits() {
+        let f = Column::Float(vec![9_223_372_036_854_775_808.0, -9_223_372_036_854_775_808.0, 9_007_199_254_740_992.0, 2.0]);
+        let shown: Vec<String> = (0..4).map(|i| f.fmt_cell(i, true)).collect();
+        assert_eq!(shown, vec!["9223372036854776000", "-9223372036854775808", "9007199254740992", "2"]);
     }
 }
 

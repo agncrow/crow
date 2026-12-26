@@ -899,7 +899,7 @@ pub fn join_words(items: &[String], sep: &str) -> String {
 
 pub fn join_floats(v: &[f64], sep: &str) -> String {
     v.iter()
-        .map(|&x| if x == (x as i64) as f64 && x.is_finite() { (x as i64).to_string() } else { x.to_string() })
+        .map(|&x| crate::display::whole(x).map_or_else(|| x.to_string(), |n| n.to_string()))
         .collect::<Vec<String>>()
         .join(sep)
 }

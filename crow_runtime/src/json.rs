@@ -144,11 +144,10 @@ pub fn tensor_to_json(t: &crate::tensor::CrowTensor) -> serde_json::Value {
         // a matrix is a list of its rows
         return serde_json::Value::Array(t.rows().iter().map(tensor_to_json).collect());
     }
-    const BEYOND: f64 = 9_223_372_036_854_775_808.0; // 2^63
     serde_json::Value::Array(
         t.to_vec()
             .iter()
-            .map(|&f| if f.fract() == 0.0 && (-BEYOND..BEYOND).contains(&f) { serde_json::json!(f as i64) } else { float_to_json(f) })
+            .map(|&f| crate::display::whole(f).map_or_else(|| float_to_json(f), |n| serde_json::json!(n)))
             .collect(),
     )
 }
@@ -291,6 +290,18 @@ mod tests {
         assert_eq!(len(&serde_json::json!(7)), 0);
         assert_eq!(len(&serde_json::Value::Null), 0);
     }
+
+    /// A list of parsed numbers encodes a float of 2^63 as that number: read
+    /// as an int it had been written one less
+    #[test]
+    fn a_parsed_float_past_the_ints_is_encoded_as_it_is() {
+        let v: serde_json::Value = serde_json::from_str("[9223372036854775808.0, 2.0, 2.5]").unwrap();
+        assert_eq!(v.to_json().to_string(), "[9.223372036854776e+18,2,2.5]");
+        // and a moment is read of a number a moment holds
+        let far: serde_json::Value = serde_json::from_str("1e300").unwrap();
+        assert!(read_moment(&far, "").is_err());
+        assert_eq!(read_moment(&serde_json::json!(1.5), "").unwrap().ms, 1500);
+    }
 }
 
 /// What a parsed value holds, as the stop that reads it as another kind
@@ -395,7 +406,7 @@ fn whole_or_float(n: &serde_json::Value) -> serde_json::Value {
         return n.clone();
     }
     let f = n.as_f64().unwrap_or(0.0);
-    if f == (f as i64) as f64 && f.is_finite() { serde_json::json!(f as i64) } else { float_to_json(f) }
+    crate::display::whole(f).map_or_else(|| float_to_json(f), |n| serde_json::json!(n))
 }
 
 /// A parsed value read as text, where its use takes text: text itself, a
