@@ -1,0 +1,45 @@
+--- A collecting loop whose body writes its variable (`for p in ps`, then
+--- `p.n = p.n + 1000`) writes the item it walks, a copy of the list's own.
+--- Compiled, the variable could not be written: a loop over a list the program
+--- wrote down where it is walked did not build.
+struct P[n]
+
+fn records[ps]
+    out = for p in ps
+        p.n = p.n + 1000
+        p
+    return out
+ps = [P[1], P[2]]
+log[records[ps]]
+log[ps]
+fn first_up[rows]
+    out = for xs in rows
+        xs[0] = xs[0] + 1
+        xs
+    return out
+log[first_up[push[push[[], [1, 2]], [3, 4]]]]
+fn again[ns]
+    out = for n in ns
+        n = n + 1
+        n * 2
+    return out
+log[again[[1, 2, 3]]]
+fn maps[ms]
+    out = for m in ms
+        m['k'] = 5
+        m
+    return out
+log[maps[[map[k = 1], map[k = 2]]]]
+fn nested[ps]
+    out = for p in ps
+        for i in range[3]
+            p.n = p.n + i
+        p.n
+    return out
+log[nested[[P[1], P[2]]]]
+fn plain[xs]
+    out = for x in xs
+        y = x * 2
+        y + 1
+    return out
+log[plain[[1, 2, 3]]]

@@ -369,9 +369,10 @@ pub fn deferred_positions(name: &str, argc: usize) -> Vec<usize> {
     fn_params(name, argc).into_iter().filter(|(_, s)| s.deferred).map(|(i, _)| i).collect()
 }
 
-/// The range of the int a row answers, for the width pass (int_width):
-/// which rule reads its arguments' ranges into its answer's. Any other
-/// row's int is 64-bit.
+/// The range of the int a row answers — of each int, where it answers a
+/// list of positions or counts (`argsort`) — for the width pass
+/// (int_width): which rule reads its arguments' ranges into its answer's.
+/// Any other row's int is 64-bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntRange {
     /// Any 64-bit int.
@@ -845,10 +846,16 @@ pub enum TakesBig {
 }
 
 impl Kind {
+    /// The kind's type as a program knows it. An int is an int however large
+    /// it grows: a row that answers one of any size — a numeral past 64 bits,
+    /// `round` of a decimal — is typed as any other, and the width pass holds
+    /// its answer as it needs (`grown`). (Inference had known two kinds of
+    /// int, and one of the second met a float, or a map's key, as a value of
+    /// neither: `n = 100000000000000000000` / `n = n / 2.0` did not build
+    /// compiled; parity 635.)
     pub fn ty(self) -> Ty {
         match self {
-            Kind::Int | Kind::Whole => Ty::Int,
-            Kind::Big => Ty::Big,
+            Kind::Int | Kind::Whole | Kind::Big => Ty::Int,
             Kind::Decimal => Ty::Decimal,
             Kind::Fraction => Ty::Fraction,
             Kind::Float => Ty::Float,
@@ -871,7 +878,7 @@ impl Kind {
             Kind::Lists => Ty::List(Box::new(Ty::List(Box::new(Ty::Str)))),
             Kind::Words | Kind::Texts => Ty::List(Box::new(Ty::Str)),
             Kind::Ints => Ty::List(Box::new(Ty::Int)),
-            Kind::Bigs => Ty::List(Box::new(Ty::Big)),
+            Kind::Bigs => Ty::List(Box::new(Ty::Int)),
             Kind::Floats => Ty::List(Box::new(Ty::Float)),
             Kind::Fractions => Ty::List(Box::new(Ty::Fraction)),
             Kind::Decimals => Ty::List(Box::new(Ty::Decimal)),
@@ -902,6 +909,16 @@ impl Kind {
             // (a record of any kind: the row's record argument's, which
             // the rules read)
             Kind::Record => Ty::Unknown,
+        }
+    }
+
+    /// The type a row's answer is held as: `ty`, but an int of any size as
+    /// the growing int the row gives (int_width).
+    pub fn grown(self) -> Ty {
+        match self {
+            Kind::Big => Ty::Big,
+            Kind::Bigs => Ty::List(Box::new(Ty::Big)),
+            k => k.ty(),
         }
     }
 
@@ -2601,7 +2618,7 @@ pub static ROWS: &[Row] = &[
     row!("math.argmin", "math", "argmin", crow_runtime::math::argmin, (Tensor) -> Int, never),
     Row { shape: Shape::Same(0), ..row!("math.cumsum", "math", "cumsum", crow_runtime::math::cumsum, (Tensor) -> Tensor, never) },
     Row { shape: Shape::Same(0), ..row!("math.cumprod", "math", "cumprod", crow_runtime::math::cumprod, (Tensor) -> Tensor, never) },
-    row!("math.argsort", "math", "argsort", crow_runtime::math::argsort, (Tensor) -> Ints, never),
+    Row { range: IntRange::Count, ..row!("math.argsort", "math", "argsort", crow_runtime::math::argsort, (Tensor) -> Ints, never) },
     Row { shape: Shape::Dims(&[Dim::Open]), ..row!("math.topk", "math", "topk", crow_runtime::math::topk, (Tensor, Int) -> Tensor, stops) },
     Row { shape: Shape::Dims(&[Dim::Open]), ..row!("math.unique", "math", "unique", crow_runtime::math::unique, (Tensor) -> Tensor, never) },
     Row { tape: tape!(Choose, crow_runtime::autograd::where_), shape: Shape::Broadcast(&[0, 1, 2]), props: &[Prop::Mask(0), Prop::Differentiable], ..row!("math.where", "math", "where", crow_runtime::math::where_, (Tensor, Tensor, Tensor) -> Tensor, stops) },
@@ -2877,7 +2894,7 @@ pub static ROWS: &[Row] = &[
     row!("sys.vectors_of", "sys", "vectors_of", crow_runtime::sys::vectors_of, (Column, Int, Int) -> Floats, stops),
     row!("sys.vector_width", "sys", "vector_width", crow_runtime::sys::vector_width, (Column) -> Int, stops),
     row!("sys.text_bytes_of", "sys", "text_bytes_of", crow_runtime::sys::text_bytes_of, (Column, Int, Int) -> Bytes, stops),
-    row!("sys.text_ends_of", "sys", "text_ends_of", crow_runtime::sys::text_ends_of, (Column, Int, Int) -> Ints, stops),
+    Row { range: IntRange::Count, ..row!("sys.text_ends_of", "sys", "text_ends_of", crow_runtime::sys::text_ends_of, (Column, Int, Int) -> Ints, stops) },
     row!("sys.present_of", "sys", "present_of", crow_runtime::sys::present_of, (Column, Int, Int) -> Bytes, stops),
     row!("sys.missing_in", "sys", "missing_in", crow_runtime::sys::missing_in, (Column, Int, Int) -> Int, stops),
     Row { cells: Some(Kind::Int), ..row!("sys.ints_column", "sys", "ints_column", crow_runtime::sys::ints_column, (Ints, Bytes) -> Column, stops) },

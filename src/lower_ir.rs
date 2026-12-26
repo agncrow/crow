@@ -2975,6 +2975,9 @@ impl<'a> Lowerer<'a> {
                     self.check_top_write(&root);
                 }
                 let expr = self.lower_expr(value)?;
+                if let Ty::Record(r) | Ty::OptRecord(r) = held.payload() {
+                    self.note_grown(&format!("struct {}", r), field, &expr);
+                }
                 if self.pass == Pass::Final && self.refuse_nothing_in_place(&format!("the field '{}'", field), &expr) {
                     return Ok(Vec::new());
                 }
@@ -3015,6 +3018,9 @@ impl<'a> Lowerer<'a> {
                     self.check_top_write(&root);
                 }
                 let expr = self.lower_expr(value)?;
+                if let Some(root) = target_root(object) {
+                    self.put_grown(&root, &expr);
+                }
                 if self.pass == Pass::Final {
                     let place = match target_root(object) {
                         Some(root) => format!("an item of '{}'", crate::lower::shown(&root)),
@@ -3412,6 +3418,7 @@ impl<'a> Lowerer<'a> {
                     other => other,
                 };
                 let walks = walked(&it);
+                self.put_grown(var, &it);
                 let it = self.decided(it, Decision::Loop);
                 let mut prelude = std::mem::take(&mut self.pre);
                 let walking = self.walk_field(var, &it);
@@ -3517,6 +3524,8 @@ impl<'a> Lowerer<'a> {
                     self.settled_return(e);
                 }
                 let x = self.lower_expr(e)?;
+                let of = self.current_fn.clone();
+                self.note_grown(&of, "", &x);
                 // a value a guard knows has failed hands back its failure:
                 // its value's type (a frame's columns) is none of the
                 // function's
@@ -4338,8 +4347,57 @@ impl<'a> Lowerer<'a> {
         cols.cols.iter().map(|(c, t)| (c.clone(), t.payload().crow_name(), reasons.get(c).cloned().unwrap_or_default())).collect()
     }
 
+    /// Whether `e`'s value may hold an int past 64 bits that the program
+    /// wrote down or rounded an exact number to: a row that answers an int
+    /// of any size (a numeral past 64 bits is one, `__whole`), or a place
+    /// one was put (`put_grown`). A list written down with such an int in it
+    /// is a list of ints (spec, Numbers That Keep Every Digit): `[n, e]` of
+    /// a key's numbers. An int the program computed to that size is known
+    /// only as it runs, and stops there (spec, Lists).
+    fn holds_grown(&self, e: &Expr) -> bool {
+        let put = |of: &str, name: &str| self.ctx.grown_ints.contains(&(of.to_string(), name.to_string()));
+        match e {
+            Expr::Local(v, _) | Expr::Move(v, _) => put(&self.current_fn, v),
+            Expr::Load(v, _) | Expr::Derived(v, _) => put("", v),
+            Expr::Field { base, name, .. } => match base.ty().payload() {
+                Ty::Record(r) | Ty::OptRecord(r) => put(&format!("struct {}", r), name),
+                _ => self.holds_grown(base),
+            },
+            Expr::Index { base, .. } => self.holds_grown(base),
+            Expr::Convert { expr, .. } | Expr::Unary { expr, .. } => self.holds_grown(expr),
+            Expr::Binary { op, l, r, .. } if matches!(op.as_str(), "add" | "sub" | "mul" | "div" | "mod" | "pow") => self.holds_grown(l) || self.holds_grown(r),
+            Expr::Call { target: Target::User(f), .. } => put(f, ""),
+            Expr::Call { target: Target::Row(row), args, .. } => {
+                matches!(row.ret, crate::table::Kind::Big | crate::table::Kind::Bigs) || ((row.ret.generic() || row.big.is_some()) && args.iter().any(|a| self.holds_grown(a)))
+            }
+            Expr::ListLit(items, _) => items.iter().any(|i| self.holds_grown(i)),
+            Expr::MapLit(pairs, _) => pairs.iter().any(|(_, v)| self.holds_grown(v)),
+            Expr::ForExpr { body, .. } => matches!(body.last(), Some(Stmt::Do(x)) if self.holds_grown(x)),
+            _ => false,
+        }
+    }
+
+    /// Notes that a place holds such an int, where `e` does: a function's
+    /// local (`of` the function, by name; a fact or a derivation, of ""), its
+    /// answer (named ""), a record's field (of `struct S`). The passes that
+    /// type the program note them, each round reading what the last one did;
+    /// the lowering that is kept only reads them, so a list is one kind in
+    /// both.
+    fn note_grown(&mut self, of: &str, name: &str, e: &Expr) {
+        if self.pass != Pass::Final && self.holds_grown(e) {
+            self.ctx.grown_ints.insert((of.to_string(), name.to_string()));
+        }
+    }
+
+    /// The same, for a variable where the lowering stands.
+    fn put_grown(&mut self, name: &str, e: &Expr) {
+        let of = if self.is_fact(name) && self.sees_facts() { String::new() } else { self.current_fn.clone() };
+        self.note_grown(&of, name, e);
+    }
+
     fn assign(&mut self, name: &str, expr: Expr) -> Stmt {
         let expr = self.held_to_shape(name, expr);
+        self.put_grown(name, &expr);
         if let Some(f) = gradient_of_call(&expr) {
             self.grad_of.insert(name.to_string(), f);
         }
@@ -5970,10 +6028,9 @@ impl<'a> Lowerer<'a> {
                         (Expr::Const(Const::Int(b), _), Expr::Const(Const::Int(x), _)) if *x >= 0 => (*b as f64).abs().powf(*x as f64) > (1u64 << 53) as f64,
                         _ => false,
                     },
-                    // (a row that answers a growing int: a numeral past 64
-                    // bits is one, `__whole`)
-                    Expr::Call { target: Target::Row(row), .. } => matches!(row.ret, crate::table::Kind::Big),
-                    other => matches!(other.ty().payload(), Ty::Big),
+                    // (a numeral past 64 bits, a rounding of an exact
+                    // number, and what holds one)
+                    other => matches!(other.ty().payload(), Ty::Int) && self.holds_grown(other),
                 };
                 let ty = match &ty {
                     Ty::Tensor(e, dims) if matches!(e.as_ref(), Ty::Int) && dims.as_ref().is_none_or(|d| d.len() <= 1) && out.iter().any(past) => Ty::List(Box::new(Ty::Int)),
@@ -6057,6 +6114,7 @@ impl<'a> Lowerer<'a> {
                 if it.ty().is_result() {
                     self.saw_refusal(&Decision::Loop);
                 }
+                self.put_grown(var, &it);
                 let before = std::mem::take(&mut self.pre);
                 let walking = self.walk_field(var, &it);
                 self.scopes.push([var.clone()].into_iter().collect());
@@ -6898,6 +6956,10 @@ impl<'a> Lowerer<'a> {
                 };
                 fields.push(field);
             }
+            let named: Vec<String> = self.ctx.structs.get(&name).map(|sig| sig.fields.iter().map(|(f, _)| f.clone()).collect()).unwrap_or_default();
+            for (f, x) in named.iter().zip(&fields) {
+                self.note_grown(&format!("struct {}", name), f, x);
+            }
             self.check_call(&name, args, &checks);
             self.scan_call(callee, args, &types);
             // a test's record, for what only tests type (`type_clicks`)
@@ -7563,6 +7625,10 @@ impl<'a> Lowerer<'a> {
             if self.pass == Pass::Final {
                 self.call_lines.entry((current.clone(), resolved.clone())).or_insert(self.v.line);
                 self.calls.entry(current).or_default().insert(resolved.clone());
+            }
+            let taken: Vec<String> = self.ctx.functions.get(&resolved).map(|sig| sig.params.iter().map(|(p, _)| p.clone()).collect()).unwrap_or_default();
+            for (p, x) in taken.iter().zip(&lowered) {
+                self.note_grown(&resolved, p, x);
             }
             return Ok(Expr::Call { target: Target::User(resolved), args: lowered, ty, propagates });
         }

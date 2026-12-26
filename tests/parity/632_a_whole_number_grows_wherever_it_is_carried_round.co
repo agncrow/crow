@@ -1,0 +1,203 @@
+--- An int never stops for its size, in either mode (spec, Numbers That Keep
+--- Every Digit): the compiler keeps one in 64 bits only where it can show it
+--- stays there. Each program here grew one it had thought shown: a loop left by
+--- a counter that waits on another, or whose bound the loop moves; a number
+--- handed to a function and taken back round after round, through a record, a
+--- list or the calls of a recursion; a power of ten met with a float; a
+--- function called both by name and as a value; the items of a frame's column,
+--- of a map's keys, of a function's answer; and a number the memory module
+--- keeps between calls. Both modes had stopped, `a whole number past 64 bits
+--- where an int is held in 64 bits`, or the compiled program alone, `integer
+--- overflow in an addition`.
+use math
+use frame
+use memory
+
+--- the counter waits on another
+fn slow[step, limit]
+    total = 0
+    i = 0
+    k = 0
+    while i lt 3
+        total = total + step
+        k = k + 1
+        if k gt limit
+            i = i + 1
+    return total
+log[slow[1000000000000000000, 20]]
+fn skips[step, limit]
+    total = 0
+    i = 0
+    k = 0
+    while i lt 3
+        total = total + step
+        k = k + 1
+        if k lt limit
+            continue
+        i = i + 1
+    return total
+log[skips[1000000000000000000, 20]]
+
+--- the bound moves
+fn moving[step]
+    total = 0
+    n = 3
+    i = 0
+    while i lt n
+        total = total + step
+        i = i + 1
+        if i lt 20
+            n = n + 1
+    return total
+log[moving[1000000000000000000]]
+
+--- handed round and round: a record, a list, a list made anew, a number
+struct Sum[total]
+fn add_to[a, step]
+    for i in range[3]
+        a.total = a.total + step
+    return a
+fn records[]
+    a = Sum[0]
+    k = 0
+    while k lt 10
+        a = add_to[a, 1000000000000000000]
+        k = k + 1
+    return a.total
+log[records[]]
+fn first_up[xs, step]
+    for i in range[3]
+        xs[0] = xs[0] + step
+    return xs
+fn lists[]
+    xs = push[push[[], 0], 7]
+    k = 0
+    while k lt 10
+        xs = first_up[xs, 1000000000000000000]
+        k = k + 1
+    return xs
+log[lists[]]
+fn tally[xs, step]
+    out = []
+    for x in xs
+        out = push[out, x + step]
+    return out
+fn made_anew[]
+    xs = [0, 5]
+    k = 0
+    while k lt 12
+        xs = tally[xs, 1000000000000000000]
+        k = k + 1
+    return xs
+log[made_anew[]]
+fn bump[t]
+    return t + 1000000000000000000
+fn numbers[]
+    t = 0
+    for i in range[30]
+        t = bump[t]
+    return t
+log[numbers[]]
+
+--- down a recursion, and back up a tree
+fn dig[n, depth]
+    best = n
+    if depth lt 12
+        r = dig[n + 1000000000000000000, depth + 1]
+        if r gt best
+            best = r
+    return best
+log[dig[0, 0]]
+struct Node[v, kids]
+fn walk[n]
+    best = n.v
+    for k in n.kids
+        r = walk[k] * 2
+        if r gt best
+            best = r
+    return best
+leaf = Node[3000000000000000000, []]
+log[walk[Node[1, [Node[1, [leaf]], leaf]]]]
+
+--- below a float
+limits = [9000000000000000000.0, 2.5]
+i = 1
+while i lt limits[0]
+    i = i * 3
+log[i]
+i = 1
+j = 0
+while i lt 1000000000000000000000000000000.0
+    j = i
+    i = i * 10
+log[i, j]
+
+--- called by name and as a value
+fn times[n]
+    return n * 1000000000 / 1000000000
+fn apply[f, x]
+    return f[x]
+log[times[5], apply[times, 4000000000000000000]]
+fn square[x]
+    return x * x / x
+log[apply[square, 4000000000], apply[square, 4000000000000]]
+fn count_up[xs]
+    t = 0
+    for x in xs
+        t = t + x
+    return t * 1000 / 1000
+fn apply_to_list[f, xs]
+    return f[xs]
+log[apply_to_list[count_up, [30000000000000000, 1, 2]]]
+fn sums[rows]
+    out = for r in rows
+        t = 0
+        for x in r
+            t = t + x
+        t * 1000 / 1000
+    return out
+fn apply_to_rows[f, rows]
+    return f[rows]
+log[apply_to_rows[sums, push[push[[], push[push[[], 30000000000000000], 1]], push[push[[], 2], 3]]]]
+
+--- a column's cells, a map's keys, positions, a list's items
+df = frame.new[qty = [3000000, 4000000], name = ['a', 'b']]
+big = for q in df.qty
+    q * 10000000000000
+log[big]
+fn scaled[df]
+    out = for q in df.qty
+        q * 10000000000000
+    return out
+log[scaled[df]]
+fn cells_total[df]
+    t = 0
+    for q in df.qty
+        t = t + q
+    return t * 4
+log[cells_total[frame.new[qty = [3000000000000000000, 1000000000000000000]]]]
+t = 0
+m = map[a = 1, b = 2]
+for k in keys[m]
+    t = t + m[k]
+log[t * 1000000000000000000]
+fn start[n]
+    return n * 1000
+ks = [3000000000000000000, 5, 7]
+for k in ks
+    log[start[k]]
+log[sort[ks][2] * 1000, reverse[ks][2] * 1000, push[ks, 1][0] * 1000]
+fn places[xs]
+    t = 0
+    for i in argsort[xs]
+        t = t + i
+    return t * 4611686018427387904
+log[places[[3.0, 1.0, 2.0]]]
+
+--- kept between calls
+struct Count[n]
+fn up[c, by]
+    return Count[c.n + by]
+revise['parity 632', Count[4000000000000000000], up, 4000000000000000000]
+r = recall['parity 632', Count[0]]
+log[r.n * 10]

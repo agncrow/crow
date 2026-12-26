@@ -19,10 +19,17 @@
 //! a recursion's answer summing its own calls, `make[depth - 1]`) — moves
 //! by e at most as many times as its statement runs: the rounds of one entry
 //! of its loop where the loop's block sets it afresh, a `for`'s count where
-//! no loop holds that `for`, and else fewer than 2^ROUNDS (no part of a
-//! program runs 2^48 times). A place whose range passes 64 bits grows;
-//! places a list or a map flows between share one range, since they share
-//! one representation.
+//! no loop holds that `for` and what it sums is gone when its function ends,
+//! and else fewer than 2^ROUNDS (no part of a program runs 2^48 times). A
+//! place whose range passes 64 bits grows; places a list or a map flows
+//! between share one range, since they share one representation.
+//!
+//! A value the pass does not see written is any 64-bit int, never none: a
+//! function handed as a value takes what the program calls it with through
+//! the value, a column's cells and a row's list of ints are their data's, a
+//! control writes its fact, a stored record holds what another run wrote.
+//! What is read and has no range once the places settle is of that kind too
+//! (`unwritten`).
 use crate::ir::{Block, Const, Expr, PathStep, Program, Stmt, Target, Ty};
 use std::collections::{BTreeSet, HashMap};
 
@@ -36,9 +43,22 @@ const COUNT: i128 = 1 << 48;
 const ROUNDS: u32 = 48;
 /// Past this, a bound is no bound (and no arithmetic on it overflows).
 const INF: i128 = 1 << 100;
-/// How many times a place's range may grow before the side that grows is
-/// taken as unbounded (the rounds then end).
+/// How many times a place's range may grow before it climbs the ladder of
+/// bounds (`thresholds_of`).
 const WIDENINGS: u32 = 12;
+/// How many times more it may, before it climbs the widths alone (`WIDTHS`),
+/// each once, and is then unbounded: a program that writes many constants
+/// has a rung for each, and the climb had outlasted the rounds.
+const RUNGS: u32 = 40;
+/// The bounds a range climbs to last: a byte's, a character's, a count's, a
+/// float's whole numbers' and an int's.
+const WIDTHS: [i128; 13] = [0, 1, 1 << 8, 1 << 16, 1 << 31, 1 << 32, 1 << 48, 1 << 49, 1 << 53, 1 << 62, (1 << 63) - 1, 1 << 63, 1 << 64];
+/// How many rounds the places may take to settle. Past them every place is
+/// taken as unbounded: a range still growing bounds nothing.
+const SETTLING: usize = 2000;
+/// A whole number a control or an event hands a program: a page's numbers
+/// are floats, whole within 2^53.
+const PAGE: Iv = Iv { lo: -(1 << 53), hi: 1 << 53 };
 
 /// The values an int may hold, both ends included; `lo > hi` is a place
 /// nothing has written yet.
@@ -94,6 +114,11 @@ impl Iv {
         Iv::new(self.lo + o.lo, self.hi + o.hi)
     }
 
+    /// The part of the range inside another.
+    fn within(self, o: Iv) -> Iv {
+        Iv { lo: self.lo.max(o.lo), hi: self.hi.min(o.hi) }
+    }
+
     fn neg(self) -> Iv {
         if self.is_empty() {
             return self;
@@ -119,19 +144,23 @@ impl Iv {
         self.lo.abs().max(self.hi.abs())
     }
 
-    /// A quotient rounded toward zero: no larger than the dividend, and
-    /// within the corners where the divisor holds no zero.
+    /// A quotient rounded toward zero: within the corners of the dividend by
+    /// the divisors below zero, and by those above it (a division by zero
+    /// stops). A dividend past every bound stays past them.
     fn div(self, o: Iv) -> Iv {
-        if self.is_empty() || o.is_empty() {
-            return Iv::EMPTY;
+        let mut out = Iv::EMPTY;
+        for o in [o.within(Iv { lo: -INF, hi: -1 }), o.within(Iv { lo: 1, hi: INF })] {
+            if self.is_empty() || o.is_empty() {
+                continue;
+            }
+            let d = |a: i128, b: i128| if a.abs() >= INF { if (a < 0) == (b < 0) { INF } else { -INF } } else { a / b };
+            let c = [d(self.lo, o.lo), d(self.lo, o.hi), d(self.hi, o.lo), d(self.hi, o.hi)];
+            // (between the ends lies the quotient by any divisor between
+            // them, nearer to none the larger the divisor)
+            out = out.join(Iv::new(c.iter().copied().min().unwrap_or(-INF), c.iter().copied().max().unwrap_or(INF)));
         }
-        if o.lo <= 0 && o.hi >= 0 {
-            let m = self.mag();
-            return Iv::new(-m, m);
-        }
-        let d = |a: i128, b: i128| if b == 0 { 0 } else { a / b };
-        let c = [d(self.lo, o.lo), d(self.lo, o.hi), d(self.hi, o.lo), d(self.hi, o.hi)];
-        Iv::new(c.iter().copied().min().unwrap_or(-INF), c.iter().copied().max().unwrap_or(INF))
+        // (a divisor known to be zero: nothing is answered)
+        if out.is_empty() && !self.is_empty() && !o.is_empty() { Iv::point(0) } else { out }
     }
 
     /// A remainder: smaller than the divisor, with the dividend's sign.
@@ -194,6 +223,44 @@ impl Iv {
     }
 }
 
+/// What the sums of a place do to it, all their rounds together: what they
+/// add moves it, and those that multiply it first (`b = b * 2 + bit`) scale
+/// what it held. (Each such sum had been bounded alone: four of them in one
+/// loop's branches, or one beside a plain sum, stopped compiled; parity 635.)
+#[derive(Clone, Copy)]
+struct Drift {
+    moved: Iv,
+    /// The product of every factor, each as many times as its sum is taken.
+    scale: i128,
+    /// Whether a factor is negative.
+    turns: bool,
+}
+
+impl Drift {
+    const NONE: Drift = Drift { moved: Iv { lo: 0, hi: 0 }, scale: 1, turns: false };
+
+    /// Where a place that starts within `start` can come to be: each part of
+    /// it — the start, and each term as it was added — is multiplied by the
+    /// factors that came after it, no more than all of them.
+    fn from(self, start: Iv) -> Iv {
+        // (a place no write has started yet starts where the sum's own read
+        // finds it: nothing, which this round's other writes fill)
+        if start.is_empty() {
+            return Iv::EMPTY;
+        }
+        if self.scale == 1 && !self.turns {
+            return start.add(self.moved);
+        }
+        let by = |x: i128| x.checked_mul(self.scale).map(sat).unwrap_or(if x < 0 { -INF } else { INF });
+        if self.turns {
+            // (a part of either sign, turned any number of times)
+            let m = by(start.mag()).saturating_add(by(-self.moved.lo)).saturating_add(by(self.moved.hi));
+            return Iv::new(-m, m);
+        }
+        Iv::new(by(start.lo.min(0)).saturating_add(by(self.moved.lo)), by(start.hi.max(0)).saturating_add(by(self.moved.hi)))
+    }
+}
+
 /// Where an int is held.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum Place {
@@ -250,6 +317,7 @@ fn settle(program: &Program) -> (Widths, Walk) {
         base: HashMap::new(),
         drifts: HashMap::new(),
         grown: HashMap::new(),
+        started: HashMap::new(),
         parent: HashMap::new(),
         made: 0,
         changed: false,
@@ -264,20 +332,36 @@ fn settle(program: &Program) -> (Widths, Walk) {
         soft: Default::default(),
         accs: HashMap::new(),
         acc_parts: HashMap::new(),
+        unbounded: false,
+        cyclic: cyclic(program),
+        carried: Default::default(),
+        fed: Default::default(),
+        unwritten: Default::default(),
     };
+    // (a function nothing the program runs calls writes nowhere: what it
+    // hands the ones it calls had been any int, and a loop it shared a
+    // helper with counted in growing ones)
+    let runs = reached(program);
     // writes only widen a range, and a range that keeps growing is taken as
     // unbounded: the rounds end
-    for _ in 0..400 {
+    let mut settled = false;
+    for _ in 0..SETTLING {
         w.changed = false;
         w.made = 0;
         w.drifts.clear();
+        w.unwritten.clear();
         for part in &program.parts {
             for f in &part.facts {
+                w.enter("");
+                // (a call in a fact's default hands its arguments on, as any
+                // call does: a function a default alone called had had no
+                // range for its parameter)
+                w.calls_in(&f.default);
                 let r = w.iv_of(&f.default);
                 w.widen_base(&Place::Fact(f.name.clone()), r);
                 w.flow(&Place::Fact(f.name.clone()), &f.default);
             }
-            for f in &part.fns {
+            for f in part.fns.iter().filter(|f| runs.contains(&f.name)) {
                 w.body(&f.name, &f.body);
             }
             // a derivation is a function of no parameters, read by name
@@ -289,9 +373,13 @@ fn settle(program: &Program) -> (Widths, Walk) {
             }
             w.body("", &part.main);
         }
-        if !w.changed {
+        if !w.changed && !w.fill_unwritten() {
+            settled = true;
             break;
         }
+    }
+    if !settled {
+        w.unbounded = true;
     }
     if std::env::var("CROW_WIDTH_DEBUG").is_ok() {
         let mut all: Vec<(&Place, &Iv)> = w.range.iter().collect();
@@ -315,6 +403,23 @@ fn settle(program: &Program) -> (Widths, Walk) {
     (Widths { wide }, w)
 }
 
+/// A range that has grown `n` times, from `cur` to `next`: one that keeps
+/// growing moves to the next of a ladder of bounds (counts, 32, 48, 53, 63
+/// and 64 bits, and the program's own constants), then to none.
+fn climbed(n: u32, cur: Iv, next: Iv, thresholds: &[i128]) -> Iv {
+    if n <= WIDENINGS || cur.is_empty() {
+        return next;
+    }
+    if n > WIDENINGS + RUNGS {
+        let above = |x: i128| WIDTHS.iter().copied().find(|b| *b >= x).unwrap_or(INF);
+        return Iv { lo: if next.lo < cur.lo { -above(-next.lo) } else { next.lo }, hi: if next.hi > cur.hi { above(next.hi) } else { next.hi } };
+    }
+    Iv {
+        lo: if next.lo < cur.lo { thresholds.iter().rev().copied().find(|b| *b <= next.lo).unwrap_or(-INF) } else { next.lo },
+        hi: if next.hi > cur.hi { thresholds.iter().copied().find(|b| *b >= next.hi).unwrap_or(INF) } else { next.hi },
+    }
+}
+
 /// The name a derivation's places go by (no function is named so).
 fn derive_fn(name: &str) -> String {
     format!("derive {}", name)
@@ -325,20 +430,19 @@ fn test_fn(i: usize) -> String {
     format!("test {}", i)
 }
 
+fn is_test_fn(name: &str) -> bool {
+    name.starts_with("test ")
+}
+
 /// Arithmetic of 64-bit ints whose answer may not fit them: `2 ^ 100`, a
 /// product of two counts.
 fn wide_arith(walk: &mut Walk, e: &Expr) -> bool {
     match e {
-        Expr::Binary { op, ty, .. } if matches!(op.as_str(), "add" | "sub" | "mul" | "pow") && matches!(ty.payload(), Ty::Int) => !walk.iv_of(e).fits(),
         // (a division passes 64 bits at -2^63 / -1 alone: where the dividend
-        // is known negative to there and the divisor holds no 0, the corners
-        // say so — `(-2^63) / -1` had stopped compiled where the interpreter
-        // answered 2^63; a dividend of any 64-bit int keeps the division in
-        // 64 bits, its one overflow a stop in both modes)
-        Expr::Binary { op, l, r, ty } if op == "div" && matches!(ty.payload(), Ty::Int) => {
-            let (a, b) = (walk.iv_of(l), walk.iv_of(r));
-            a.hi < 0 && !(b.lo <= 0 && b.hi >= 0) && !walk.iv_of(e).fits()
-        }
+        // may be the one and the divisor the other, the corners say so. It
+        // had stopped compiled where the interpreter answers 2^63: parity
+        // 367 the two written down, 635 the two held in variables)
+        Expr::Binary { op, ty, .. } if matches!(op.as_str(), "add" | "sub" | "mul" | "pow" | "div") && matches!(ty.payload(), Ty::Int) => !walk.iv_of(e).fits(),
         // (a shift whose answer may pass 64 bits: its form that grows)
         Expr::Call { target: Target::Row(row), .. } if row.id == "bits.shift" => !walk.iv_of(e).fits(),
         _ => false,
@@ -400,10 +504,11 @@ struct Walk {
     range: HashMap<Place, Iv>,
     /// What the writes that are no sum put in each place: where a sum starts.
     base: HashMap<Place, Iv>,
-    /// This round's drift of each place its sums move (each sum's added).
-    drifts: HashMap<Place, Iv>,
-    /// How many times each place's range has grown.
+    /// What this round's sums do to each place, together.
+    drifts: HashMap<Place, Drift>,
+    /// How many times each place's range has grown, and its start.
     grown: HashMap<Place, u32>,
+    started: HashMap<Place, u32>,
     /// Places joined so they share one range (a list flowed between them).
     parent: HashMap<Place, Place>,
     made: usize,
@@ -445,6 +550,21 @@ struct Walk {
     accs: HashMap<String, u32>,
     /// Every part an accumulator's writes have added, in every pass.
     acc_parts: HashMap<(String, String), Iv>,
+    /// The places did not settle within the rounds they have: no range they
+    /// hold is one (`SETTLING`).
+    unbounded: bool,
+    /// The functions a call of which can reach another call of the same.
+    cyclic: std::collections::HashSet<String>,
+    /// The places (roots) a list of whose ints comes round to the function
+    /// that sums into it: a fact's or a record's field's, one a call hands a
+    /// function that hands it back (`xs = bump[xs]`), one a recursion makes.
+    /// What each run adds is added to what the last one left, so no loop of
+    /// the function bounds the sum.
+    carried: std::collections::HashSet<Place>,
+    /// The places (roots) a write the pass sees reaches.
+    fed: std::collections::HashSet<Place>,
+    /// The places (roots) an int was read from this round that hold no range.
+    unwritten: BTreeSet<Place>,
 }
 
 impl Walk {
@@ -460,8 +580,71 @@ impl Walk {
     }
 
     fn get(&self, p: &Place) -> Iv {
+        if self.unbounded {
+            return Iv::TOP;
+        }
         let r = self.root(p);
         self.range.get(&r).copied().unwrap_or(Iv::EMPTY)
+    }
+
+    /// A place's range where an int is read from it. One nothing has given a
+    /// range is noted: read once the places have settled, it holds what the
+    /// pass does not see written (`fill_unwritten`).
+    fn read(&mut self, p: &Place) -> Iv {
+        let r = self.get(p);
+        if !r.is_empty() {
+            return r;
+        }
+        if self.frozen {
+            return Iv::I64;
+        }
+        let root = self.root(p);
+        self.unwritten.insert(root);
+        r
+    }
+
+    /// The places read that nothing gave a range, given any 64-bit int: the
+    /// ones no write reaches first, since the others' ranges follow from
+    /// theirs (`y = n % 10` of a parameter `n` nothing is seen to hand on).
+    /// Whether there was one.
+    fn fill_unwritten(&mut self) -> bool {
+        let all: Vec<Place> = std::mem::take(&mut self.unwritten).into_iter().collect();
+        let unfed: Vec<Place> = all.iter().filter(|p| !self.fed.contains(p)).cloned().collect();
+        let fill = if unfed.is_empty() { all } else { unfed };
+        for p in &fill {
+            self.widen_base(p, Iv::I64);
+        }
+        !fill.is_empty()
+    }
+
+    /// Ints the pass does not see, written into a place: of `iv` (of any
+    /// size where the type is one that grows), and so the ints inside a list
+    /// or a map, at every depth.
+    fn unknown(&mut self, at: &Place, ty: &Ty, iv: Iv) {
+        match ty.payload() {
+            Ty::Int => self.widen_base(at, iv),
+            Ty::Big => self.widen_base(at, Iv::TOP),
+            Ty::List(i) | Ty::Map(_, i) => self.unknown(&Place::Items(Box::new(at.clone())), i, iv),
+            _ => {}
+        }
+    }
+
+    /// A record the pass does not see made — one another run stored — written
+    /// into the fields of its kind, and of the records inside it.
+    fn unknown_record(&mut self, ty: &Ty, seen: &mut std::collections::HashSet<String>) {
+        match ty.payload() {
+            Ty::Record(s) | Ty::OptRecord(s) => {
+                if !seen.insert(s.clone()) {
+                    return;
+                }
+                for (f, t) in self.structs.get(s).cloned().unwrap_or_default() {
+                    self.unknown(&Place::Field(s.clone(), f), &t, Iv::I64);
+                    self.unknown_record(&t, seen);
+                }
+            }
+            Ty::List(i) | Ty::Map(_, i) => self.unknown_record(i, seen),
+            _ => {}
+        }
     }
 
     fn base_of(&self, p: &Place) -> Iv {
@@ -476,21 +659,13 @@ impl Walk {
             return;
         }
         let r = self.root(p);
+        self.fed.insert(r.clone());
         let cur = self.range.get(&r).copied().unwrap_or(Iv::EMPTY);
-        let mut next = cur.join(iv);
+        let next = cur.join(iv);
         if next != cur {
             let n = self.grown.entry(r.clone()).or_insert(0);
             *n += 1;
-            // a range that keeps growing moves to the next of a ladder of
-            // bounds (counts, 32, 48, 53, 63 and 64 bits), then to none
-            if *n > WIDENINGS && !cur.is_empty() {
-                if next.lo < cur.lo {
-                    next.lo = self.thresholds.iter().rev().copied().find(|b| *b <= next.lo).unwrap_or(-INF);
-                }
-                if next.hi > cur.hi {
-                    next.hi = self.thresholds.iter().copied().find(|b| *b >= next.hi).unwrap_or(INF);
-                }
-            }
+            let next = climbed(*n, cur, next, &self.thresholds);
             self.changed = true;
             self.range.insert(r, next);
         } else if !self.range.contains_key(&r) {
@@ -498,14 +673,25 @@ impl Walk {
         }
     }
 
-    /// A write that is no sum: its place's start, and its range.
+    /// A write that is no sum: its place's start, and its range. (A start
+    /// that moved is a round to walk again, its range as it was or not: the
+    /// sums that begin there end elsewhere. Unnoticed, `t = bump[t]` settled
+    /// before `t`'s own loop had been added to what the last call left, and
+    /// stopped compiled; parity 632.)
     fn widen_base(&mut self, p: &Place, iv: Iv) {
         if self.frozen {
             return;
         }
         let r = self.root(p);
         let cur = self.base.get(&r).copied().unwrap_or(Iv::EMPTY);
-        self.base.insert(r, cur.join(iv));
+        let next = cur.join(iv);
+        if next != cur {
+            let n = self.started.entry(r.clone()).or_insert(0);
+            *n += 1;
+            let next = climbed(*n, cur, next, &self.thresholds);
+            self.changed = true;
+            self.base.insert(r, next);
+        }
         self.widen(p, iv);
     }
 
@@ -522,8 +708,10 @@ impl Walk {
         let ib = self.range.remove(&rb).unwrap_or(Iv::EMPTY);
         let ba = self.base.get(&ra).copied().unwrap_or(Iv::EMPTY);
         let bb = self.base.remove(&rb).unwrap_or(Iv::EMPTY);
-        if self.soft.remove(&rb) {
-            self.soft.insert(ra.clone());
+        for set in [&mut self.soft, &mut self.carried, &mut self.fed] {
+            if set.remove(&rb) {
+                set.insert(ra.clone());
+            }
         }
         self.parent.insert(rb, ra.clone());
         self.range.insert(ra.clone(), ia.join(ib));
@@ -541,6 +729,9 @@ impl Walk {
         match e {
             Expr::Local(v, _) | Expr::Move(v, _) => Some(self.local(v)),
             Expr::Load(f, _) => Some(Place::Fact(f.clone())),
+            // (a list made of a column's cells, a tensor's numbers or a
+            // parsed value's items holds theirs, which no place does)
+            Expr::Convert { expr, .. } if holds_ints(e.ty_ref()) && !holds_ints(expr.ty_ref()) && !written_down(expr) => None,
             Expr::Convert { expr, .. } => self.place_of(expr),
             // (a record made where it is read — `Box[…].v` — lends no type:
             // its own is read, or its field had read as any 64-bit int)
@@ -566,9 +757,44 @@ impl Walk {
         if !holds_ints(e.ty_ref()) {
             return;
         }
-        let Some(from) = self.place_of(e) else { return };
-        self.flow_items(to, &from, e.ty_ref().map(|t| t.payload().clone()).unwrap_or(Ty::Unknown));
+        let ty = e.ty_ref().map(|t| t.payload().clone()).unwrap_or(Ty::Unknown);
+        let Some(from) = self.place_of(e) else {
+            self.unknown(to, &ty, unseen(e));
+            return;
+        };
+        self.flow_items(to, &from, ty.clone());
         self.made_items(&from, e);
+        if self.lasts(to) || self.lasts(&from) {
+            self.mark_carried(to, &ty);
+        }
+    }
+
+    /// Whether what a place holds is there when the function that reads it
+    /// runs again: a fact, a record's field, the answer of a function that
+    /// can call itself.
+    fn lasts(&self, p: &Place) -> bool {
+        match p {
+            Place::Fact(_) | Place::Field(..) => true,
+            Place::Ret(f) => self.cyclic.contains(f),
+            Place::Items(of) => self.lasts(of),
+            Place::Local(..) | Place::Made(_) => false,
+        }
+    }
+
+    /// The lists of a place, at every depth, come round to the function that
+    /// sums into them (`carried`).
+    fn mark_carried(&mut self, p: &Place, ty: &Ty) {
+        if self.frozen {
+            return;
+        }
+        if let Ty::List(inner) | Ty::Map(_, inner) = ty.payload() {
+            let items = Place::Items(Box::new(p.clone()));
+            let r = self.root(&items);
+            if self.carried.insert(r) {
+                self.changed = true;
+            }
+            self.mark_carried(&items, inner);
+        }
     }
 
     /// A list handed to a parameter: the parameter's items hold what the
@@ -581,9 +807,13 @@ impl Walk {
         if !holds_ints(e.ty_ref()) {
             return;
         }
-        let Some(from) = self.place_of(e) else { return };
+        let ty = e.ty_ref().map(|t| t.payload().clone()).unwrap_or(Ty::Unknown);
+        let Some(from) = self.place_of(e) else {
+            self.unknown(to, &ty, unseen(e));
+            return;
+        };
         self.made_items(&from, e);
-        self.flow_items_into(to, &from, e.ty_ref().map(|t| t.payload().clone()).unwrap_or(Ty::Unknown));
+        self.flow_items_into(to, &from, ty);
     }
 
     fn flow_items_into(&mut self, to: &Place, from: &Place, ty: Ty) {
@@ -595,6 +825,10 @@ impl Walk {
                 if self.soft.contains(&self.root(&b)) {
                     self.mark_soft(&a);
                 }
+            } else {
+                // (a list the function hands back is handed to it again: its
+                // sums go on from where the last call left them)
+                self.mark_carried(to, &Ty::List(inner.clone()));
             }
             self.flow_items_into(&a, &b, *inner);
         }
@@ -684,6 +918,7 @@ impl Walk {
                 // 64-bit multiply that overflowed compiled; Rosetta Code,
                 // Bell numbers)
                 false => {
+                    let mut seen = row.params.is_empty();
                     let de = depth(e.ty_ref());
                     // (an int is an item only where the row takes one: `set`'s
                     // key and `slice`'s positions are not held — a key past
@@ -696,24 +931,30 @@ impl Walk {
                     // what the map holds: unjoined, a function answering a
                     // map's growing values had narrowed them to 64 bits)
                     let of_a_map = |n: usize| matches!(row.ret, crate::table::Kind::List) && kinds.as_ref().is_some_and(|k| matches!(k.get(n), Some(crate::table::Kind::MapRef | crate::table::Kind::MapOf)));
+                    // (and a map made of a list of keys and one of values
+                    // holds the values: unjoined, its ints had no range)
+                    let into_a_map = matches!(row.ret, crate::table::Kind::MapOf);
+                    let ty = e.ty_ref().map(|t| t.payload().clone()).unwrap_or(Ty::Unknown);
                     for (n, a) in args.iter().enumerate() {
                         let da = depth(a.ty_ref());
-                        if holds_ints(a.ty_ref()) && (same_shape(a.ty_ref(), e.ty_ref()) || of_a_map(n)) && da == de {
-                            if let Some(p) = self.place_of(a) {
-                                let ty = e.ty_ref().map(|t| t.payload().clone()).unwrap_or(Ty::Unknown);
-                                self.flow_items(at, &p, ty);
-                                self.made_items(&p, a);
-                            }
+                        if holds_ints(a.ty_ref()) && (same_shape(a.ty_ref(), e.ty_ref()) || of_a_map(n) || into_a_map) && da == de {
+                            seen = true;
+                            self.flow(at, a);
                         } else if holds_ints(a.ty_ref()) && de == da + 1 {
+                            seen = true;
                             self.flow(&items, a);
                         } else if holds_ints(a.ty_ref()) && da == de + 1 {
                             // (a list of lists made into one list of their items)
-                            if let Some(p) = self.place_of(a) {
-                                let ty = e.ty_ref().map(|t| t.payload().clone()).unwrap_or(Ty::Unknown);
-                                self.flow_items(at, &Place::Items(Box::new(p.clone())), ty);
-                                self.made_items(&p, a);
+                            seen = true;
+                            match self.place_of(a) {
+                                Some(p) => {
+                                    self.flow_items(at, &Place::Items(Box::new(p.clone())), ty.clone());
+                                    self.made_items(&p, a);
+                                }
+                                None => self.unknown(at, &ty, unseen(a)),
                             }
                         } else if is_int(a.ty_ref()) && item_of(e.ty_ref()) && an_item(n) {
+                            seen = true;
                             self.write(&items, a);
                         }
                     }
@@ -722,10 +963,24 @@ impl Walk {
                     // read as fitting anywhere, and `p ^ 70` overflowed
                     // compiled; Rosetta Code, Least common multiple)
                     if matches!(row.ret, crate::table::Kind::Keys) && item_of(e.ty_ref()) {
+                        seen = true;
                         self.widen_base(&items, Iv::I64);
+                    }
+                    // (and a list of ints no argument gave — a sort's order,
+                    // a column's cells read as ints — holds what the row
+                    // answers: unranged, a sum of them had read as 0, and a
+                    // product of that sum stopped compiled; parity 632)
+                    if !seen {
+                        let iv = match row.range {
+                            crate::table::IntRange::Count | crate::table::IntRange::Position => row_iv(row, &[]),
+                            _ => Iv::I64,
+                        };
+                        self.unknown(at, &ty, iv);
                     }
                 }
             },
+            // (a form's list, whose items nothing here says)
+            Expr::Call { target: Target::Runtime(_) | Target::Module(..), ty, .. } | Expr::Effect { ty, .. } => self.unknown(at, ty, Iv::I64),
             _ => {}
         }
     }
@@ -739,12 +994,75 @@ impl Walk {
                 let iv = self.iv_of(x);
                 acc.join(iv)
             }),
-            _ => match self.place_of(list) {
-                Some(p) => {
-                    self.made_items(&p, list);
-                    self.get(&Place::Items(Box::new(p)))
+            _ => self.items_at(list, 1),
+        }
+    }
+
+    /// The range of the ints `depth` lists inside a list. Once the places
+    /// have settled, a list made where it is used is no place that has one,
+    /// so its ints are read from what makes it (`sort[xs][0] * 1000` had
+    /// read none, and stopped compiled; parity 632).
+    fn items_at(&mut self, list: &Expr, depth: usize) -> Iv {
+        if self.frozen {
+            return self.made_at(list, depth);
+        }
+        match self.place_of(list) {
+            Some(mut p) => {
+                self.made_items(&p, list);
+                for _ in 0..depth {
+                    p = Place::Items(Box::new(p));
                 }
-                None => Iv::TOP,
+                self.read(&p)
+            }
+            None => unseen(list),
+        }
+    }
+
+    /// `items_at` of settled places.
+    fn made_at(&mut self, list: &Expr, depth: usize) -> Iv {
+        if depth == 0 {
+            return self.iv_of(list);
+        }
+        match list {
+            Expr::ListLit(items, _) => items.iter().fold(Iv::EMPTY, |acc, x| acc.join(self.made_at(x, depth - 1))),
+            Expr::MapLit(pairs, _) => pairs.iter().fold(Iv::EMPTY, |acc, (_, x)| acc.join(self.made_at(x, depth - 1))),
+            Expr::ForExpr { body, .. } => {
+                let mut ys = Vec::new();
+                tails_in(body, &mut ys);
+                ys.into_iter().fold(Iv::EMPTY, |acc, y| acc.join(self.made_at(y, depth - 1)))
+            }
+            Expr::Index { base, .. } if holds_ints(base.ty_ref()) => self.made_at(base, depth + 1),
+            Expr::Convert { expr, .. } if holds_ints(expr.ty_ref()) || written_down(expr) => self.made_at(expr, depth),
+            Expr::Call { target: Target::Row(row), args, .. } => {
+                if row.props.contains(&crate::table::Prop::Range) {
+                    // (its items lie between its bounds)
+                    return args.iter().fold(Iv::point(0), |acc, a| acc.join(self.iv_of(a))).within(Iv::I64);
+                }
+                let kinds = crate::table::kinds_of(row.params, args.len());
+                let mut out = Iv::EMPTY;
+                for (n, a) in args.iter().enumerate() {
+                    let held = crate::int_width::depth(a.ty_ref());
+                    let whole = crate::int_width::depth(list.ty_ref());
+                    if holds_ints(a.ty_ref()) && held + depth >= whole && !matches!(row.ret, crate::table::Kind::Keys) {
+                        out = out.join(self.made_at(a, held + depth - whole));
+                    } else if is_int(a.ty_ref()) && depth == 1 && kinds.as_ref().is_none_or(|k| matches!(k.get(n), Some(crate::table::Kind::Item | crate::table::Kind::ItemRef))) {
+                        out = out.join(self.iv_of(a));
+                    }
+                }
+                match (out.is_empty(), row.range) {
+                    (false, _) => out,
+                    (true, crate::table::IntRange::Count | crate::table::IntRange::Position) => row_iv(row, &[]),
+                    (true, _) => Iv::I64,
+                }
+            }
+            _ => match self.place_of(list) {
+                Some(Place::Made(_)) | None => unseen(list),
+                Some(mut p) => {
+                    for _ in 0..depth {
+                        p = Place::Items(Box::new(p));
+                    }
+                    self.read(&p)
+                }
             },
         }
     }
@@ -754,24 +1072,20 @@ impl Walk {
             Expr::Const(Const::Int(n), _) => Iv::point(*n as i128),
             Expr::Const(Const::Bool(_), _) => Iv::BOOL,
             Expr::Const(..) => Iv::I64,
+            // (a value of another kind has no range: a float, a text)
+            _ if e.ty_ref().is_some_and(|t| !matches!(t.payload(), Ty::Int | Ty::Big | Ty::Bool | Ty::Unknown | Ty::Json)) && matches!(e, Expr::Local(..) | Expr::Move(..) | Expr::Load(..) | Expr::Derived(..) | Expr::Field { .. } | Expr::Index { .. } | Expr::Call { target: Target::User(_), .. }) => Iv::EMPTY,
             Expr::Local(v, _) | Expr::Move(v, _) => self.local_iv(v),
-            Expr::Load(f, _) => self.get(&Place::Fact(f.clone())),
-            Expr::Derived(d, _) => self.get(&Place::Ret(derive_fn(d))),
+            Expr::Load(f, _) => self.read(&Place::Fact(f.clone())),
+            Expr::Derived(d, _) => self.read(&Place::Ret(derive_fn(d))),
             // (a record made where it is read — `Box[…].v` — lends no type:
             // its own is read, or its field had read as any 64-bit int)
             Expr::Field { base, name, .. } => match Some(base.ty()).as_ref().map(|t| t.payload()) {
-                Some(Ty::Record(s) | Ty::OptRecord(s)) => self.get(&Place::Field(s.clone(), name.clone())),
+                Some(Ty::Record(s) | Ty::OptRecord(s)) => self.read(&Place::Field(s.clone(), name.clone())),
                 // (a frame's column, a parsed value's field: 64-bit cells)
                 _ => Iv::I64,
             },
             Expr::Index { base, .. } => match base.ty_ref().map(|t| t.payload()) {
-                Some(Ty::List(_)) | Some(Ty::Map(..)) => match self.place_of(base) {
-                    Some(p) => {
-                        self.made_items(&p, base);
-                        self.get(&Place::Items(Box::new(p)))
-                    }
-                    None => Iv::TOP,
-                },
+                Some(Ty::List(_)) | Some(Ty::Map(..)) => self.items_at(base, 1),
                 // a tensor's numbers are floats: a whole one within 2^53
                 Some(Ty::Tensor(..)) => Iv::new(-(1 << 53), 1 << 53),
                 _ => Iv::I64,
@@ -816,7 +1130,7 @@ impl Walk {
                     ivs.push(self.iv_of(a));
                 }
                 match target {
-                    Target::User(g) => self.get(&Place::Ret(g.clone())),
+                    Target::User(g) => self.read(&Place::Ret(g.clone())),
                     // (a sum is bounded by its items, not by the list)
                     Target::Row(row) if row.range == crate::table::IntRange::Sum => {
                         let items = args.first().map_or(Iv::TOP, |a| self.items_iv(a));
@@ -834,23 +1148,32 @@ impl Walk {
     }
 
     /// A local's range where the walk stands.
-    fn local_iv(&self, v: &str) -> Iv {
+    fn local_iv(&mut self, v: &str) -> Iv {
         match self.cur.get(v) {
             Some(r) => *r,
-            None => self.get(&self.local(v)),
+            None => {
+                let p = self.local(v);
+                self.read(&p)
+            }
         }
     }
 
     /// A function's body (a derivation's, a test's, the top level's),
     /// walked from no local known.
     fn body(&mut self, name: &str, b: &Block) {
-        self.fun = name.to_string();
+        self.enter(name);
         self.accs = accumulators(name, b);
+        self.block(b);
+    }
+
+    /// The walk stands at the start of a function, no local known.
+    fn enter(&mut self, name: &str) {
+        self.fun = name.to_string();
+        self.accs.clear();
         self.cur.clear();
         self.written.clear();
         self.rels.clear();
         self.bounds.clear();
-        self.block(b);
     }
 
     /// The locals a condition names, narrowed to where it holds (`truth`)
@@ -937,7 +1260,7 @@ impl Walk {
                             self.widen(&place, r);
                             r
                         }
-                        None => self.write_as(&place, expr, true),
+                        None => self.write_as(&place, expr, true, false),
                     };
                     self.cur.insert(var.clone(), r);
                 }
@@ -962,7 +1285,7 @@ impl Walk {
                             self.widen(&place, r);
                             r
                         }
-                        None => self.write_as(&place, expr, true),
+                        None => self.write_as(&place, expr, true, false),
                     };
                     self.cur.insert(var.clone(), r);
                 }
@@ -1089,14 +1412,12 @@ impl Walk {
                 // by a constant moves at most from its least to the bound
                 // (from the counter's value where the loop starts: its place's
                 // range holds what the loop itself makes of it)
-                let entry = cmp.as_ref().and_then(|(l, op, r)| {
+                let start = cmp.as_ref().and_then(|(l, op, r)| {
                     let (counter, bound, up) = counter_of(l, op, r)?;
                     if !steps_only(body, &counter, up) {
                         return None;
                     }
-                    let c = *self.cur.get(&counter)?;
-                    let b = self.iv_of(&bound);
-                    Some(c.join(b).sub(c.join(b)).count_bits() + 1)
+                    Some((*self.cur.get(&counter)?, bound))
                 });
                 let fresh = std::mem::take(&mut self.pending_fresh);
                 // what the body assigns comes round again: its place's range;
@@ -1108,6 +1429,14 @@ impl Walk {
                 }
                 self.rels.retain(|(a, b, _)| !assigned.contains(a) && !assigned.contains(b));
                 self.bounds.retain(|v, _| !assigned.contains(v));
+                // (to the bound's most in any round: one the body moves,
+                // `n = n + 1` under `i lt n`, had been read where the loop
+                // starts, and the sum taken in the loop held in 64 bits;
+                // parity 632)
+                let entry = start.map(|(c, bound)| {
+                    let span = c.join(self.iv_of(&bound));
+                    span.sub(span).count_bits() + 1
+                });
                 // the condition runs before every round, so what it hands a
                 // call is what the body leaves too: read before the reset, a
                 // call took the value from before the loop, and `while not
@@ -1131,41 +1460,7 @@ impl Walk {
                 let item = crate::type_infer::TypeContext::loop_item(iter.ty_ref().cloned().unwrap_or(Ty::Unknown));
                 self.types.insert((self.fun.clone(), var.clone()), item);
                 let place = self.local(var);
-                let (r, rounds) = match iter {
-                    Expr::Call { target: Target::Row(row), args, .. } if row.props.contains(&crate::table::Prop::Range) => {
-                        let r = self.range_items(args, &place);
-                        (r, r.sub(r).count_bits() + 1)
-                    }
-                    _ => {
-                        let r = match self.place_of(iter) {
-                            Some(p) => {
-                                self.made_items(&p, iter);
-                                self.get(&Place::Items(Box::new(p)))
-                            }
-                            None => Iv::I64,
-                        };
-                        (r, 48)
-                    }
-                };
-                // (a vector of whole numbers walked — a literal's, `for a in
-                // [2, 3]` — gives its numbers too: the variable had had no
-                // range, read as any 64-bit int, and `a * a * a * 10 ^ 18`
-                // overflowed compiled where it grows; Rosetta Code, Euclid–
-                // Mullin sequence. A literal walked where it is written is
-                // its items; another vector's numbers are floats, whole
-                // within 2^53, as its index reads them)
-                let ints_vector = matches!(iter.ty_ref().map(|t| t.payload()), Some(Ty::Tensor(t, d)) if matches!(t.as_ref(), Ty::Int) && d.as_ref().is_none_or(|d| d.len() <= 1));
-                let r = if ints_vector && !matches!(iter, Expr::ListLit(..)) { Iv::new(-(1 << 53), 1 << 53) } else { r };
-                let walks_ints = ints_vector || matches!(iter.ty_ref().map(|t| t.payload()), Some(Ty::List(t)) if matches!(t.as_ref(), Ty::Int | Ty::Big)) || matches!(iter, Expr::Call { target: Target::Row(_), .. });
-                if walks_ints {
-                    self.widen_base(&place, r);
-                }
-                if let Some(p) = self.place_of(iter)
-                    && let Some(Ty::List(inner)) = iter.ty_ref().map(|t| t.payload().clone())
-                    && holds_ints(Some(&inner))
-                {
-                    self.flow_items(&place, &Place::Items(Box::new(p)), *inner);
-                }
+                let (r, rounds) = self.walked(iter, &place);
                 // a sum in a loop no other loop holds is bounded by its rounds
                 let outermost = self.loops.is_empty();
                 let fresh = std::mem::take(&mut self.pending_fresh);
@@ -1179,7 +1474,7 @@ impl Walk {
                 self.bounds.retain(|v, _| !assigned.contains(v));
                 let (outside, written_outside, rels_outside) = (self.cur.clone(), self.written.clone(), self.rels.clone());
                 let bounds_outside = self.bounds.clone();
-                if walks_ints {
+                if let Some(r) = r {
                     self.cur.insert(var.clone(), r);
                 }
                 self.loops.push(LoopCtx { rounds: if outermost { Some(rounds) } else { None }, entry: Some(rounds), fresh });
@@ -1194,18 +1489,65 @@ impl Walk {
         }
     }
 
+    /// What a loop over `iter` gives its variable, at `place`: the range of
+    /// the ints it walks, none where its items are no ints, and the bits its
+    /// count of rounds needs. A loop over lists of ints gives it each list's.
+    /// (A vector of whole numbers gives its numbers: a literal walked where
+    /// it is written its own — `for a in [2, 3]` had had no range, and
+    /// `a * a * a * 10 ^ 18` overflowed compiled where it grows; Rosetta
+    /// Code, Euclid–Mullin sequence — another's within 2^53, as its index
+    /// reads them. A column's cells are any 64-bit ints: the variable had had
+    /// no range there either; parity 632.)
+    fn walked(&mut self, iter: &Expr, place: &Place) -> (Option<Iv>, u32) {
+        if let Expr::Call { target: Target::Row(row), args, .. } = iter
+            && row.props.contains(&crate::table::Prop::Range)
+        {
+            let r = self.range_items(args, place);
+            self.widen_base(place, r);
+            return (Some(r), r.sub(r).count_bits() + 1);
+        }
+        let item = crate::type_infer::TypeContext::loop_item(iter.ty());
+        if holds_ints(Some(&item)) {
+            match self.place_of(iter) {
+                Some(p) => {
+                    self.made_items(&p, iter);
+                    self.flow_items(place, &Place::Items(Box::new(p)), item.payload().clone());
+                }
+                None => self.unknown(place, &item, unseen(iter)),
+            }
+        }
+        if !is_int(Some(&item)) {
+            return (None, ROUNDS);
+        }
+        let r = match iter {
+            Expr::ListLit(..) => self.items_iv(iter),
+            _ if matches!(iter.ty().payload(), Ty::List(_)) => self.items_at(iter, 1),
+            _ => unseen(iter),
+        };
+        self.widen_base(place, r);
+        (Some(r), ROUNDS)
+    }
+
     /// A write of `e` into `dest`, and the range it writes: a local this
     /// straight line set already (or a condition bounds) is its value's
     /// range — `v = carry`, then `v = v + a[i]` — a sum that comes round a
     /// loop moves by its rounds, any other write is its value's range.
     fn write(&mut self, dest: &Place, e: &Expr) -> Iv {
-        self.write_as(dest, e, false)
+        self.write_as(dest, e, false, false)
+    }
+
+    /// An argument written into the parameter it is handed to: a sum there
+    /// (`dig[n + 1]` in `dig`) comes round by the calls, which no loop the
+    /// call stands in bounds (each had been held to the loop's rounds, and a
+    /// recursion a dozen calls deep stopped compiled; parity 632).
+    fn hand(&mut self, dest: &Place, e: &Expr) -> Iv {
+        self.write_as(dest, e, false, true)
     }
 
     /// `write`, `straight` where the statement assigns a local of the
     /// function walked (a local the walk knows — written before in the
     /// line, or bounded by its loop's condition — is its value's range).
-    fn write_as(&mut self, dest: &Place, e: &Expr, straight: bool) -> Iv {
+    fn write_as(&mut self, dest: &Place, e: &Expr, straight: bool, handed: bool) -> Iv {
         if self.reads_soft(e) {
             self.mark_soft(dest);
         }
@@ -1224,9 +1566,13 @@ impl Walk {
         let written = local.as_ref().is_some_and(|v| self.written.contains(v));
         let narrowed = !written && local.as_ref().is_some_and(|v| self.bound_toward(v, e));
         let known = straight && (written || narrowed);
-        if !known && let Some(r) = self.summed(dest, e) {
+        // (what the place holds after a sum is what all its sums leave it,
+        // the ones further on in the loop too: `y = total * 1000` read after
+        // the first of two had been held to that one's, and refused past 64
+        // bits in both modes; parity 635)
+        if !known && let Some(r) = self.summed(dest, e, handed) {
             self.widen(dest, r);
-            return r;
+            return if r.is_empty() { r } else { self.get(dest) };
         }
         let r = self.iv_of(e);
         // (a write a condition bounds moves away from its other side: that
@@ -1288,11 +1634,36 @@ impl Walk {
         any
     }
 
-    /// The bits of the rounds a sum into `dest` is taken: one entry's of the
-    /// loop around it where the statements before that loop set `dest`
-    /// afresh, the outermost `for`'s over a known count, else ROUNDS.
-    fn sum_rounds(&self, dest: &Place) -> u32 {
-        let Some(ctx) = self.loops.last() else { return ROUNDS };
+    /// Whether what a place holds is gone when the function walked ends, so
+    /// that its own loops bound a sum taken there: a local, and a list of
+    /// its own none of its calls hand back to it. The top level, and a test,
+    /// run once.
+    fn own(&self, dest: &Place) -> bool {
+        if self.fun.is_empty() || is_test_fn(&self.fun) {
+            return true;
+        }
+        let mut base = dest;
+        while let Place::Items(of) = base {
+            base = of;
+        }
+        match base {
+            Place::Local(f, _) if *f != self.fun => false,
+            Place::Local(..) | Place::Made(_) => matches!(dest, Place::Local(..)) || !self.carried.contains(&self.root(dest)),
+            _ => false,
+        }
+    }
+
+    /// The bits of the rounds a sum into `dest` is taken: none in no loop,
+    /// where it is taken once; one entry's of the loop around it where the
+    /// statements before that loop set `dest` afresh; the outermost `for`'s
+    /// over a known count; else ROUNDS. (What outlives the function is summed
+    /// by every call of it: a field a function's `for` adds to had been held
+    /// to one call's rounds, and the tenth call stopped compiled; parity 632.)
+    fn sum_rounds(&self, dest: &Place, handed: bool) -> u32 {
+        if handed || !self.own(dest) {
+            return ROUNDS;
+        }
+        let Some(ctx) = self.loops.last() else { return 0 };
         if let Place::Local(f, v) = dest
             && *f == self.fun
             && ctx.fresh.contains(v)
@@ -1334,20 +1705,21 @@ impl Walk {
     /// e`, `xs[i] = xs[j] - e`, `set[m, k, m[k] + 1]` (through the temporary
     /// the lowering made), a fact a handler adds to, `make[depth - 1]` of a
     /// function's own parameter — moves by e each time it runs, as many
-    /// times as `sum_rounds` says at most: its range is where the writes
-    /// that are no sum start it, moved by every sum's drift this round.
-    /// None for a write of any other shape.
-    fn summed(&mut self, dest: &Place, e: &Expr) -> Option<Iv> {
+    /// times as `sum_rounds` says at most; one that multiplies what `dest`
+    /// holds by a constant and adds to that scales it as many (`b = b * 2 +
+    /// bit`). Its range is where the writes that are no sum start it, moved
+    /// by every sum's drift this round. None for a write of any other shape.
+    fn summed(&mut self, dest: &Place, e: &Expr, handed: bool) -> Option<Iv> {
         // (the value of a sum that can fail, unwrapped where it is held:
         // `others = unwrap _t2`)
         if let Expr::Convert { how: crate::ir::Convert::Unwrap | crate::ir::Convert::Known, expr, .. } = e {
-            return self.summed(dest, expr);
+            return self.summed(dest, expr, handed);
         }
         // a temporary the lowering made for the value is the value
         if let Expr::Local(v, _) | Expr::Move(v, _) = e
             && let Some(def) = self.temps.get(&(self.fun.clone(), v.clone())).cloned()
         {
-            return self.summed(dest, &def);
+            return self.summed(dest, &def, handed);
         }
         let Expr::Binary { op, .. } = e else { return None };
         if !matches!(op.as_str(), "add" | "sub") {
@@ -1377,45 +1749,14 @@ impl Walk {
                 _ => None,
             }
         };
-        let factors: Vec<Option<i128>> = parts.iter().map(|(x, neg)| if *neg { None } else { scaled(x, self) }).collect();
-        if factors.iter().filter(|f| f.is_some()).count() == 1 {
-            let c = factors.iter().flatten().next().copied().unwrap_or(1).abs();
-            let others: Vec<(Expr, bool)> = parts.iter().zip(&factors).filter(|(_, f)| f.is_none()).map(|((x, neg), _)| ((*x).clone(), *neg)).collect();
-            if others.iter().any(|(x, _)| self.reads_place(x, dest)) {
-                return None;
-            }
-            let mut step = Iv::point(0);
-            for (x, neg) in &others {
-                let r = self.iv_of(x);
-                step = if *neg { step.sub(r) } else { step.add(r) };
-            }
-            // after N rounds: c^N times what it started at and N steps
-            let bits = self.sum_rounds(dest);
-            if bits == ROUNDS {
-                self.mark_soft(dest);
-            }
-            let n: i128 = if bits >= 100 { INF } else { 1i128 << bits };
-            let mut m: i128 = 1;
-            let mut k = 0i128;
-            while k < n && m < INF {
-                m = m.checked_mul(c.max(1)).map(sat).unwrap_or(INF);
-                k += 1;
-                if c <= 1 {
-                    break;
-                }
-            }
-            let start = self.base_of(dest);
-            if start.is_empty() {
-                return Some(Iv::EMPTY);
-            }
-            let mag = m.checked_mul(start.mag().saturating_add(n.saturating_mul(step.mag()))).map(sat).unwrap_or(INF);
-            return Some(Iv::new(-mag, mag));
-        }
-        let own: Vec<bool> = parts.iter().map(|(x, neg)| !neg && self.read_place(x).is_some_and(|p| self.root(&p) == d)).collect();
-        if own.iter().filter(|o| **o).count() != 1 {
+        let own = |x: &Expr, me: &Self| me.read_place(x).is_some_and(|p| me.root(&p) == d);
+        // (what `dest` held, as it was or multiplied by a constant: once)
+        let factors: Vec<Option<i128>> = parts.iter().map(|(x, neg)| if *neg { None } else if own(x, self) { Some(1) } else { scaled(x, self) }).collect();
+        if factors.iter().flatten().count() != 1 {
             return None;
         }
-        let others: Vec<(Expr, bool)> = parts.iter().zip(&own).filter(|(_, o)| !**o).map(|((x, neg), _)| ((*x).clone(), *neg)).collect();
+        let factor = factors.iter().flatten().next().copied().unwrap_or(1);
+        let others: Vec<(Expr, bool)> = parts.iter().zip(&factors).filter(|(_, f)| f.is_none()).map(|((x, neg), _)| ((*x).clone(), *neg)).collect();
         if others.iter().any(|(x, _)| self.reads_place(x, dest)) {
             return None;
         }
@@ -1424,17 +1765,21 @@ impl Walk {
             let r = self.iv_of(x);
             step = if *neg { step.sub(r) } else { step.add(r) };
         }
-        let bits = self.sum_rounds(dest);
+        let bits = self.sum_rounds(dest, handed);
         if bits == ROUNDS && self.loops.last().is_none_or(|c| c.rounds != Some(ROUNDS)) {
             self.mark_soft(dest);
         }
-        let moved = step.drift(bits);
-        let total = self.drifts.get(&d).copied().unwrap_or(Iv::point(0)).add(moved);
-        self.drifts.insert(d.clone(), total);
-        let start = self.base_of(dest);
-        // (a place no write has started yet starts where the sum's own
-        // read finds it: nothing, which this round's other writes fill)
-        Some(if start.is_empty() { Iv::EMPTY } else { start.add(total) })
+        let mut total = self.drifts.get(&d).copied().unwrap_or(Drift::NONE);
+        total.moved = total.moved.add(step.drift(bits));
+        // (a factor of 2 or more, as many times as the sum is taken)
+        let mut left: i128 = if factor.abs() >= 2 { 1i128 << bits.min(100) } else { 0 };
+        while left > 0 && total.scale < INF {
+            total.scale = total.scale.checked_mul(factor.abs()).map(sat).unwrap_or(INF);
+            left -= 1;
+        }
+        total.turns |= factor < 0;
+        self.drifts.insert(d, total);
+        Some(total.from(self.base_of(dest)))
     }
 
     /// The range of an answer that adds the function's own answers to other
@@ -1523,7 +1868,10 @@ impl Walk {
         let mut ty: Option<Ty> = self.types.get(&(self.fun.clone(), var.to_string())).map(|t| t.payload().clone());
         for p in path {
             let (next_place, next_ty) = match (p, &ty) {
-                (PathStep::Field(f), Some(Ty::Record(s))) => {
+                // (through a record-or-none link too: the field a link's
+                // record holds had been written nowhere, and a sum of it
+                // stopped compiled; parity 633)
+                (PathStep::Field(f), Some(Ty::Record(s) | Ty::OptRecord(s))) => {
                     let fty = self.structs.get(s).and_then(|fs| fs.iter().find(|(n, _)| n == f)).map(|(_, t)| t.payload().clone());
                     (Place::Field(s.clone(), f.clone()), fty)
                 }
@@ -1539,113 +1887,309 @@ impl Walk {
     /// The calls inside an expression: each argument flows into its
     /// parameter; a record made writes its fields.
     fn calls_in(&mut self, e: &Expr) {
-        let mut calls: Vec<(String, Vec<Expr>)> = Vec::new();
-        crate::ir::visit_expr(e, &mut |x| {
-            if let Expr::Call { target: Target::User(g), args, .. } = x {
-                calls.push((g.clone(), args.clone()));
-            }
-        });
-        let mut records: Vec<(String, Vec<Expr>)> = Vec::new();
-        crate::ir::visit_expr(e, &mut |x| {
-            if let Expr::RecordLit { name, fields } = x {
-                records.push((name.clone(), fields.clone()));
-            }
-        });
-        for (name, fields) in records {
-            let Some(declared) = self.structs.get(&name).cloned() else { continue };
-            for ((f, _), v) in declared.iter().zip(&fields) {
-                let place = Place::Field(name.clone(), f.clone());
-                if is_int(v.ty_ref()) {
-                    self.write(&place, v);
+        let (mut parts, mut loops) = (Vec::new(), Vec::new());
+        parts_of(e, &mut parts, &mut loops);
+        // (the functions named inside it that a form calls with arguments the
+        // walk sees, each by where it is named)
+        let mut by_form: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for x in &parts {
+            match x {
+                Expr::RecordLit { name, fields } => {
+                    let Some(declared) = self.structs.get(name).cloned() else { continue };
+                    for ((f, _), v) in declared.iter().zip(fields) {
+                        let place = Place::Field(name.clone(), f.clone());
+                        if is_int(v.ty_ref()) {
+                            self.write(&place, v);
+                        }
+                        self.flow(&place, v);
+                    }
                 }
-                self.flow(&place, v);
+                Expr::Call { target: Target::User(g), args, .. } => self.handed_to(g, 0, args),
+                // (a call held for an event takes what it was written with,
+                // as the page sends it back, and the event's own value for a
+                // parameter past those)
+                Expr::Deferred { name, args } => {
+                    self.handed_to(name, 0, args);
+                    self.unseen_params(name, args.len(), PAGE);
+                }
+                // (a handler named alone takes the event's value)
+                Expr::Tree { attrs, .. } => {
+                    for (_, a) in attrs {
+                        if let Expr::FnRef(f, _) = a {
+                            by_form.insert(a as *const Expr as usize);
+                            self.unseen_params(f, 0, PAGE);
+                        }
+                    }
+                }
+                _ => {}
             }
-        }
-        // (and a form that calls a function by its name with the arguments
-        // after it: each flows into the parameter it is handed to)
-        let mut by_name: Vec<(String, Vec<Expr>)> = Vec::new();
-        crate::ir::visit_expr(e, &mut |x| {
+            // (and a form that calls a function by its name with the
+            // arguments after it: each flows into the parameter it is handed
+            // to)
             if let Some((f, skipped, rest)) = called_by_name(x) {
-                let mut handed: Vec<Expr> = vec![Expr::Const(Const::Unit, Ty::Unit); skipped];
-                handed.extend(rest.iter().cloned());
-                by_name.push((f.to_string(), handed));
+                self.handed_to(f, skipped, rest);
             }
-        });
-        calls.extend(by_name);
-        for (g, args) in calls {
-            let Some(params) = self.fns.get(g.as_str()).cloned() else { continue };
-            for (p, a) in params.iter().zip(&args) {
-                let place = Place::Local(g.clone(), p.clone());
-                if is_int(a.ty_ref()) {
-                    // (a parameter is the callee's: never this line's write)
-                    self.write(&place, a);
-                }
-                self.flow_into(&place, a);
+            if let Some(at) = form_fn(x) {
+                by_form.insert(at as *const Expr as usize);
             }
+            self.from_outside(x);
         }
         // (and a form that applies a function to each item of a list it
         // walks — `any[xs, p]`: the parameter takes each item, as a loop's
         // variable does; a list of growing ints had been handed, item by
         // item, to a parameter held in 64 bits, and the compiled program
         // did not build)
-        let mut applied: Vec<(String, usize, Expr)> = Vec::new();
-        crate::ir::visit_expr(e, &mut |x| {
-            if let Some((f, at, list)) = applied_to_items(x) {
-                applied.push((f, at, list.clone()));
-            }
-        });
-        for (g, at, list) in applied {
+        for x in &parts {
+            let Some((g, at, list)) = applied_to_items(x) else { continue };
             let Some(p) = self.fns.get(g.as_str()).and_then(|ps| ps.get(at)).cloned() else { continue };
-            let item = crate::type_infer::TypeContext::loop_item(list.ty_ref().cloned().unwrap_or(Ty::Unknown));
+            let item = crate::type_infer::TypeContext::loop_item(list.ty());
             if !is_int(Some(&item)) {
                 continue;
             }
-            let Some(lp) = self.place_of(&list) else { continue };
-            self.made_items(&lp, &list);
-            let items = Place::Items(Box::new(lp));
-            let r = self.get(&items);
             let place = Place::Local(g.clone(), p);
-            if self.soft.contains(&self.root(&items)) {
-                self.mark_soft(&place);
-            }
+            let r = match self.place_of(list) {
+                Some(lp) => {
+                    self.made_items(&lp, list);
+                    let items = Place::Items(Box::new(lp));
+                    if self.soft.contains(&self.root(&items)) {
+                        self.mark_soft(&place);
+                    }
+                    self.read(&items)
+                }
+                None => unseen(list),
+            };
             self.widen_base(&place, r);
         }
-        // (a collecting loop's body: its assignments and calls)
-        if let Expr::ForExpr { var, iter, body, .. } = e {
-            let place = self.local(var);
-            let r = match iter.as_ref() {
-                Expr::Call { target: Target::Row(row), args, .. } if row.props.contains(&crate::table::Prop::Range) => Some(self.range_items(args, &place)),
-                _ => self.place_of(iter).map(|p| {
-                    self.made_items(&p, iter);
-                    self.get(&Place::Items(Box::new(p)))
-                }),
-            };
-            if let Some(r) = r
-                && is_int(Some(&crate::type_infer::TypeContext::loop_item(iter.ty_ref().cloned().unwrap_or(Ty::Unknown))))
+        // a function handed on as a value is called through it, with what
+        // no call the walk sees hands it: any 64-bit int. (Its parameter had
+        // held what its calls by name handed it and no more, and a larger
+        // one stopped compiled; one no call by name reaches had had no
+        // range, and a sum of its ints read as 0; parity 632.)
+        for x in &parts {
+            if let Expr::FnRef(f, _) = x
+                && !by_form.contains(&(*x as *const Expr as usize))
             {
-                self.widen_base(&place, r);
+                self.unseen_params(f, 0, Iv::I64);
             }
-            let mut assigned = assigned_in(body);
-            assigned.insert(var.clone());
-            for v in &assigned {
-                self.cur.remove(v);
-                self.written.remove(v);
-            }
-            self.rels.retain(|(a, b, _)| !assigned.contains(a) && !assigned.contains(b));
-            self.bounds.retain(|v, _| !assigned.contains(v));
-            let (outside, written_outside, rels_outside) = (self.cur.clone(), self.written.clone(), self.rels.clone());
-            let bounds_outside = self.bounds.clone();
-            if let Some(r) = r {
-                self.cur.insert(var.clone(), r);
-            }
-            self.loops.push(LoopCtx { rounds: None, entry: None, fresh: Default::default() });
-            self.block(body);
-            self.loops.pop();
-            self.cur = outside;
-            self.written = written_outside;
-            self.rels = rels_outside;
-            self.bounds = bounds_outside;
         }
+        for l in loops {
+            self.collected(l);
+        }
+    }
+
+    /// Arguments handed to a function's parameters, from the parameter at
+    /// `first` on.
+    fn handed_to(&mut self, g: &str, first: usize, args: &[Expr]) {
+        let Some(params) = self.fns.get(g).cloned() else { return };
+        for (p, a) in params.iter().skip(first).zip(args) {
+            let place = Place::Local(g.to_string(), p.clone());
+            if is_int(a.ty_ref()) {
+                // (a parameter is the callee's: never this line's write)
+                self.hand(&place, a);
+            }
+            self.flow_into(&place, a);
+        }
+    }
+
+    /// A function's parameters, from the one at `first` on, given ints of
+    /// `iv` that no call the walk sees hands them.
+    fn unseen_params(&mut self, f: &str, first: usize, iv: Iv) {
+        for p in self.fns.get(f).cloned().unwrap_or_default().into_iter().skip(first) {
+            if let Some(ty) = self.types.get(&(f.to_string(), p.clone())).cloned() {
+                self.unknown(&Place::Local(f.to_string(), p), &ty, iv);
+            }
+        }
+    }
+
+    /// What a builtin writes that the program does not: a control its fact,
+    /// a store the record another run left under the name.
+    fn from_outside(&mut self, x: &Expr) {
+        let (name, args, ty) = match x {
+            Expr::Call { target: Target::Row(row), args, ty, .. } => (row.name, args, ty),
+            Expr::Call { target: Target::Runtime(n) | Target::Module(_, n), args, ty, .. } => (n.as_str(), args, ty),
+            Expr::Effect { name, args, ty, .. } => (name.as_str(), args, ty),
+            _ => return,
+        };
+        let bare = name.rsplit('.').next().unwrap_or(name);
+        let mut stored = false;
+        for r in crate::table::rows_named(bare) {
+            for prop in r.props {
+                match prop {
+                    // (its fact had held what the program alone gave it, and
+                    // a slider moved past that stopped the page compiled)
+                    crate::table::Prop::Binds(i) => {
+                        if let Some(Expr::Load(fact, ty)) = args.get(*i) {
+                            let place = Place::Fact(fact.clone());
+                            self.unknown(&place, ty, PAGE);
+                            self.mark_soft(&place);
+                        }
+                    }
+                    crate::table::Prop::Does(crate::effects::Effect::Memory | crate::effects::Effect::MemoryWrite) => stored = true,
+                    _ => {}
+                }
+            }
+        }
+        if stored {
+            self.unknown_record(ty, &mut Default::default());
+        }
+    }
+
+    /// A collecting loop, walked as a loop is: its variable, its body's
+    /// assignments and calls.
+    fn collected(&mut self, l: &Expr) {
+        let Expr::ForExpr { var, iter, body, .. } = l else { return };
+        // (the variable's kind: a write to its field had been taken as one to
+        // an item of a list, and the field's sum stopped compiled; parity 632)
+        self.types.insert((self.fun.clone(), var.clone()), crate::type_infer::TypeContext::loop_item(iter.ty()));
+        let place = self.local(var);
+        let (r, _) = self.walked(iter, &place);
+        let mut assigned = assigned_in(body);
+        assigned.insert(var.clone());
+        for v in &assigned {
+            self.cur.remove(v);
+            self.written.remove(v);
+        }
+        self.rels.retain(|(a, b, _)| !assigned.contains(a) && !assigned.contains(b));
+        self.bounds.retain(|v, _| !assigned.contains(v));
+        let (outside, written_outside, rels_outside) = (self.cur.clone(), self.written.clone(), self.rels.clone());
+        let bounds_outside = self.bounds.clone();
+        if let Some(r) = r {
+            self.cur.insert(var.clone(), r);
+        }
+        self.loops.push(LoopCtx { rounds: None, entry: None, fresh: Default::default() });
+        self.block(body);
+        self.loops.pop();
+        self.cur = outside;
+        self.written = written_outside;
+        self.rels = rels_outside;
+        self.bounds = bounds_outside;
+    }
+}
+
+/// An expression and those inside it, each before its parts, but for the
+/// bodies of its collecting loops: those are statements, walked in their own
+/// order, so each such loop is noted in `loops`.
+fn parts_of<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>, loops: &mut Vec<&'e Expr>) {
+    out.push(e);
+    let mut each = |xs: &mut dyn Iterator<Item = &'e Expr>| {
+        for x in xs {
+            parts_of(x, out, loops);
+        }
+    };
+    match e {
+        Expr::Call { args, .. } | Expr::Effect { args, .. } | Expr::Deferred { args, .. } => each(&mut args.iter()),
+        Expr::Convert { expr, .. } | Expr::Unary { expr, .. } => parts_of(expr, out, loops),
+        Expr::Binary { l, r, .. } => each(&mut [l.as_ref(), r.as_ref()].into_iter()),
+        Expr::Index { base, indices, .. } => each(&mut std::iter::once(base.as_ref()).chain(indices)),
+        Expr::Field { base, .. } | Expr::Meta { base, .. } => parts_of(base, out, loops),
+        Expr::Interp(pieces) => each(&mut pieces.iter().filter_map(|p| match p {
+            crate::ir::Piece::Expr(x) => Some(x),
+            _ => None,
+        })),
+        Expr::ListLit(items, _) | Expr::RecordLit { fields: items, .. } => each(&mut items.iter()),
+        Expr::MapLit(pairs, _) => each(&mut pairs.iter().map(|(_, v)| v)),
+        Expr::Tree { attrs, children, .. } => each(&mut attrs.iter().map(|(_, a)| a).chain(children)),
+        Expr::ForExpr { iter, .. } => {
+            parts_of(iter, out, loops);
+            loops.push(e);
+        }
+        Expr::Const(..) | Expr::Local(..) | Expr::Move(..) | Expr::Load(..) | Expr::Derived(..) | Expr::Constant(..) | Expr::FnRef(..) => {}
+    }
+}
+
+/// A list or a map written down, or made by a loop, where it is read: its
+/// items are the program's own (`made_items` reads them).
+fn written_down(e: &Expr) -> bool {
+    match e {
+        Expr::ListLit(..) | Expr::MapLit(..) | Expr::ForExpr { .. } => true,
+        Expr::Convert { expr, .. } => written_down(expr),
+        _ => false,
+    }
+}
+
+/// The range of the ints a list holds that is made of what no place ranges:
+/// a tensor's numbers are floats, whole ones within 2^53, its shape counts;
+/// any other's — a column's cells, a parsed value's items — of 64 bits.
+fn unseen(e: &Expr) -> Iv {
+    match e {
+        Expr::Convert { expr, .. } => unseen(expr),
+        Expr::Field { base, name, .. } if name == "shape" && matches!(base.ty().payload(), Ty::Tensor(..) | Ty::Frame(..)) => Iv::new(0, COUNT),
+        _ if matches!(e.ty().payload(), Ty::Tensor(..)) => PAGE,
+        _ => Iv::I64,
+    }
+}
+
+/// The functions an expression names: one it calls, one it holds as a value
+/// or for an event, one a row it calls is written as.
+fn names_fn(x: &Expr) -> Option<String> {
+    match x {
+        Expr::Call { target: Target::User(g), .. } | Expr::FnRef(g, _) | Expr::Deferred { name: g, .. } => Some(g.clone()),
+        Expr::Call { target: Target::Row(row), .. } | Expr::Effect { row: Some(row), .. } if row.is_crow() => Some(crate::table::crow_fn_name(row)),
+        _ => None,
+    }
+}
+
+/// The functions a run can reach: those the top level, a fact's default, a
+/// derivation or a test names, those they name, and those the program does
+/// not call by name itself — a handler, a view, a builtin written in Crow (a
+/// database's driver is called from Rust).
+fn reached(program: &Program) -> std::collections::HashSet<String> {
+    let bodies: HashMap<&str, &Block> = program.parts.iter().flat_map(|p| p.fns.iter()).map(|f| (f.name.as_str(), &f.body)).collect();
+    let rows: std::collections::HashSet<String> = crate::table::ROWS.iter().filter(|r| r.is_crow()).map(crate::table::crow_fn_name).collect();
+    let mut todo: Vec<String> = Vec::new();
+    let mut note = |x: &Expr| todo.extend(names_fn(x));
+    for part in &program.parts {
+        crate::ir::visit_block(&part.main, &mut note);
+        part.facts.iter().for_each(|f| crate::ir::visit_expr(&f.default, &mut note));
+        part.derives.iter().for_each(|d| crate::ir::visit_block(&d.body, &mut note));
+        part.tests.iter().for_each(|t| crate::ir::visit_block(&t.body, &mut note));
+    }
+    for f in program.parts.iter().flat_map(|p| p.fns.iter()) {
+        if matches!(f.kind, crate::ir::FnKind::Handler | crate::ir::FnKind::View) || rows.contains(crate::ir::copy_base(&f.name)) {
+            todo.push(f.name.clone());
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    while let Some(f) = todo.pop() {
+        if let Some(b) = bodies.get(f.as_str())
+            && out.insert(f)
+        {
+            crate::ir::visit_block(b, &mut |x| todo.extend(names_fn(x)));
+        }
+    }
+    out
+}
+
+/// The functions a call of which can reach a call of the same, by the calls
+/// the program writes and the functions it names: what is left once every
+/// function that calls none of the others left, and every one none of them
+/// calls, is taken away (so one on a path between two such is among them).
+fn cyclic(program: &Program) -> std::collections::HashSet<String> {
+    let mut calls: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    for f in program.parts.iter().flat_map(|p| p.fns.iter()) {
+        let to = calls.entry(f.name.clone()).or_default();
+        crate::ir::visit_block(&f.body, &mut |x| to.extend(names_fn(x)));
+    }
+    loop {
+        let left: std::collections::HashSet<String> = calls.keys().cloned().collect();
+        let called: std::collections::HashSet<String> = calls.values().flatten().cloned().collect();
+        calls.retain(|f, to| called.contains(f) && to.iter().any(|g| left.contains(g)));
+        if calls.len() == left.len() {
+            return left;
+        }
+    }
+}
+
+/// The function a form calls by its name with arguments the walk sees, where
+/// the form names it: `later[f, a]`'s `f`, `any[xs, p]`'s `p`.
+fn form_fn(x: &Expr) -> Option<&Expr> {
+    match x {
+        Expr::Call { target: Target::Runtime(n), args, .. } => {
+            let at = handed_on(n, args).map(|(_, _, start)| start - 1).or_else(|| applied_positions(n, args).map(|(_, _, _, i)| i))?;
+            args.get(at)
+        }
+        Expr::Effect { name, args, .. } => args.get(handed_on(name, args)?.2 - 1),
+        _ => None,
     }
 }
 
@@ -1682,49 +2226,36 @@ fn fresh_before(stmts: &[Stmt]) -> std::collections::HashSet<String> {
     fresh
 }
 
-/// Whether a `while` body moves its counter only by a constant toward its
-/// bound (`i = i + 1` under `i lt n`), exactly once: the rounds of one entry
-/// are then bounded, and the bound holds where it steps.
+/// Whether every round of a `while` body moves its counter toward its bound
+/// (`i = i + 1` under `i lt n`), and nothing in it moves the counter any
+/// other way: the rounds of one entry are then no more than the steps from
+/// where the counter starts to the bound. A step under an `if`, or one a
+/// `continue` goes round, does not count the rounds: a loop that waits
+/// (`if ready` / `i = i + 1`) had been held to its counter's, and a sum
+/// taken as it waited stopped compiled (parity 632).
 fn steps_only(body: &Block, counter: &str, up: bool) -> bool {
-    fn scan(b: &Block, counter: &str, up: bool, steps: &mut u32, other: &mut bool) {
-        for s in b {
-            match s {
-                Stmt::Let { var, expr, .. } | Stmt::Set { var, expr } if var == counter => match expr {
-                    Expr::Binary { op, l, r, .. }
-                        if matches!(l.as_ref(), Expr::Local(n, _) | Expr::Move(n, _) if n == counter)
-                            && matches!(r.as_ref(), Expr::Const(Const::Int(k), _) if *k > 0)
-                            && ((up && op == "add") || (!up && op == "sub")) =>
-                    {
-                        *steps += 1
-                    }
-                    _ => *other = true,
-                },
-                Stmt::SetPath { var, .. } if var == counter => *other = true,
-                Stmt::If { then, els, .. } => {
-                    scan(then, counter, up, steps, other);
-                    if let Some(e) = els {
-                        scan(e, counter, up, steps, other);
-                    }
-                }
-                // a step inside an inner loop may run many times a round
-                Stmt::While { body, .. } | Stmt::For { body, .. } => {
-                    let mut written = false;
-                    crate::ir::visit_stmts(body, &mut |x| {
-                        if let Stmt::Let { var, .. } | Stmt::Set { var, .. } | Stmt::SetPath { var, .. } = x {
-                            written |= var == counter;
-                        }
-                    });
-                    if written {
-                        *other = true;
-                    }
-                }
-                _ => {}
-            }
-        }
+    let step = |s: &Stmt| match s {
+        Stmt::Let { var, expr, .. } | Stmt::Set { var, expr } if var == counter => Some(matches!(expr, Expr::Binary { op, l, r, .. }
+            if matches!(l.as_ref(), Expr::Local(n, _) | Expr::Move(n, _) if n == counter)
+                && matches!(r.as_ref(), Expr::Const(Const::Int(k), _) if *k > 0)
+                && ((up && op == "add") || (!up && op == "sub")))),
+        Stmt::SetPath { var, .. } | Stmt::For { var, .. } if var == counter => Some(false),
+        _ => None,
+    };
+    let mut only = true;
+    crate::ir::visit_stmts(body, &mut |s| only &= step(s).unwrap_or(true));
+    let first = body.iter().position(|s| step(s).is_some());
+    only && first.is_some_and(|k| !body[..k].iter().any(goes_round))
+}
+
+/// Whether a statement can start the loop it stands in on its next round
+/// (a `continue`, but for those of the loops inside it).
+fn goes_round(s: &Stmt) -> bool {
+    match s {
+        Stmt::Continue => true,
+        Stmt::If { then, els, .. } => then.iter().chain(els.iter().flatten()).any(goes_round),
+        _ => false,
     }
-    let (mut steps, mut other) = (0, false);
-    scan(body, counter, up, &mut steps, &mut other);
-    steps == 1 && !other
 }
 
 /// The local an expression reads as it is, if it is one.
@@ -1873,7 +2404,7 @@ fn leaves(b: &Block) -> bool {
 /// The bounds a growing range moves to: a ladder of counts and widths, and
 /// every int the program writes, with its neighbours.
 fn thresholds_of(program: &Program) -> Vec<i128> {
-    let mut out: Vec<i128> = vec![0, 1, 1 << 8, 1 << 16, 1 << 31, 1 << 32, 1 << 48, 1 << 49, 1 << 53, 1 << 62, (1 << 63) - 1, 1 << 63, 1 << 64];
+    let mut out: Vec<i128> = WIDTHS.to_vec();
     let mut note = |x: &Expr| {
         if let Expr::Const(Const::Int(n), _) = x {
             let n = *n as i128;
@@ -2155,7 +2686,11 @@ fn row_iv(row: &crate::table::Row, ivs: &[Iv]) -> Iv {
                     // multiply of it had gone to the growing form, and a
                     // codec written in Crow ran its hash on big ints)
                     let k = (-n.hi).clamp(0, 127) as u32;
-                    r = r.join(Iv::new((a.lo >> k).min(if a.lo < 0 { -1 } else { 0 }), (a.hi >> k).max(0)));
+                    // (an int no bound holds, moved right, has none: INF
+                    // moved had been a bound of 2^40, and `shift[2 ^ 200,
+                    // -60]` was refused past 64 bits; parity 635)
+                    let moved = |x: i128| if x.abs() >= INF { x } else { x >> k };
+                    r = r.join(Iv::new(moved(a.lo).min(if a.lo < 0 { -1 } else { 0 }), moved(a.hi).max(0)));
                 }
                 r
             }
@@ -2284,12 +2819,7 @@ pub fn widen(program: &mut Program) {
         // before its arguments, so the form notes where its function lies)
         let mut by_name: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut swap = |x: &mut Expr| {
-            let named_at = match &*x {
-                Expr::Call { target: Target::Runtime(n), args, .. } => handed_on(n, args).map(|(_, _, start)| start - 1).or_else(|| applied_positions(n, args).map(|(_, _, _, i)| i)).and_then(|i| args.get(i)),
-                Expr::Effect { name, args, .. } => handed_on(name, args).map(|(_, _, start)| start - 1).and_then(|i| args.get(i)),
-                _ => None,
-            }
-            .map(|a| a as *const Expr as usize);
+            let named_at = form_fn(x).map(|a| a as *const Expr as usize);
             if let Some(at) = named_at {
                 by_name.insert(at);
             }
@@ -2325,32 +2855,30 @@ pub fn widen(program: &mut Program) {
     for part in program.parts.iter_mut() {
         for f in part.facts.iter_mut() {
             walk.fun = String::new();
-            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: String::new(), vars: vec![HashMap::new()] };
+            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: String::new(), ret: Ty::Unit, vars: vec![HashMap::new()] };
             let ty = f.ty.clone();
             r.expr(&mut f.default);
             f.default = to_type(std::mem::replace(&mut f.default, Expr::Const(Const::Unit, Ty::Unit)), &ty);
         }
         for f in part.fns.iter_mut() {
             walk.fun = f.name.clone();
-            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: f.name.clone(), vars: vec![f.params.iter().cloned().collect()] };
-            let ret = f.ret.clone();
-            r.block(&mut f.body, &ret);
+            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: f.name.clone(), ret: f.ret.clone(), vars: vec![f.params.iter().cloned().collect()] };
+            r.block(&mut f.body);
         }
         walk.fun = String::new();
         for d in part.derives.iter_mut() {
             walk.fun = derive_fn(&d.name);
-            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: derive_fn(&d.name), vars: vec![HashMap::new()] };
-            let ty = d.ty.clone();
-            r.block(&mut d.body, &ty);
+            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: derive_fn(&d.name), ret: d.ty.clone(), vars: vec![HashMap::new()] };
+            r.block(&mut d.body);
         }
         for (i, test) in part.tests.iter_mut().enumerate() {
             walk.fun = test_fn(i);
-            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: test_fn(i), vars: vec![test.params.iter().cloned().collect()] };
-            r.block(&mut test.body, &Ty::Unit);
+            let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: test_fn(i), ret: Ty::Unit, vars: vec![test.params.iter().cloned().collect()] };
+            r.block(&mut test.body);
         }
         walk.fun = String::new();
-        let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: String::new(), vars: vec![HashMap::new()] };
-        r.block(&mut part.main, &Ty::Unit);
+        let mut r = Retype { w: &w, walk: &mut walk, sigs: &sigs, fun: String::new(), ret: Ty::Unit, vars: vec![HashMap::new()] };
+        r.block(&mut part.main);
     }
 }
 
@@ -2382,6 +2910,9 @@ struct Retype<'a> {
     walk: &'a mut Walk,
     sigs: &'a Sigs,
     fun: String,
+    /// What the function answers: every `return` in it is converted to that,
+    /// one inside a collecting loop too.
+    ret: Ty,
     /// Each block's locals and their types, innermost last.
     vars: Vec<HashMap<String, Ty>>,
 }
@@ -2461,15 +2992,37 @@ impl<'a> Retype<'a> {
         }
     }
 
-    fn block(&mut self, b: &mut Block, ret: &Ty) {
+    fn block(&mut self, b: &mut Block) {
         self.vars.push(HashMap::new());
         for s in b.iter_mut() {
-            self.stmt(s, ret);
+            self.stmt(s);
         }
         self.vars.pop();
     }
 
-    fn stmt(&mut self, s: &mut Stmt, ret: &Ty) {
+    /// A loop's body, its variable an item of what the loop walks, whatever
+    /// else its name is bound to. One the body writes past 64 bits (`i = i *
+    /// 2 ^ 62`) is a local of the body, which begins as the item: held as the
+    /// item is, the write had been refused, in both modes (parity 635). The
+    /// body's scope is left open: the caller reads what it holds, then closes
+    /// it.
+    fn loop_body(&mut self, var: &mut String, iter: &Expr, body: &mut Block) {
+        let item = crate::type_infer::TypeContext::loop_item(iter.ty());
+        self.vars.push(HashMap::new());
+        let want = held(&item, &Place::Local(self.fun.clone(), var.clone()), self.w);
+        let walked = format!("{}·item", var);
+        if want != item && writes(body, var) {
+            self.declare(&walked, item.clone());
+            body.insert(0, Stmt::Let { var: std::mem::replace(var, walked.clone()), ty: item.clone(), expr: Expr::Local(walked, item) });
+        } else {
+            self.declare(var, item);
+        }
+        for s in body.iter_mut() {
+            self.stmt(s);
+        }
+    }
+
+    fn stmt(&mut self, s: &mut Stmt) {
         match s {
             Stmt::Let { var, ty, expr } => {
                 self.expr(expr);
@@ -2499,7 +3052,7 @@ impl<'a> Retype<'a> {
                 // Rosetta Code, Solve a Numbrix puzzle)
                 for p in path.iter() {
                     ty = match (ty.payload(), p) {
-                        (Ty::Record(s), PathStep::Field(f)) => self.sigs.fields.get(&(s.clone(), f.clone())).cloned().unwrap_or(Ty::Unknown),
+                        (Ty::Record(s) | Ty::OptRecord(s), PathStep::Field(f)) => self.sigs.fields.get(&(s.clone(), f.clone())).cloned().unwrap_or(Ty::Unknown),
                         (Ty::List(i), PathStep::Index(_)) | (Ty::Map(_, i), PathStep::Index(_)) => (**i).clone(),
                         (Ty::Tensor(..), PathStep::Index(_)) => Ty::Float,
                         _ => Ty::Unknown,
@@ -2517,7 +3070,7 @@ impl<'a> Retype<'a> {
             }
             Stmt::Return(Some(e)) => {
                 self.expr(e);
-                *e = to_type(take(e), ret);
+                *e = to_type(take(e), &self.ret);
                 // (an adapter of a function handed as a value answers 64
                 // bits: said so)
                 if crate::ir::is_handed(&self.fun) {
@@ -2527,25 +3080,18 @@ impl<'a> Retype<'a> {
             Stmt::Do(e) => self.expr(e),
             Stmt::If { cond, then, els } => {
                 self.expr(cond);
-                self.block(then, ret);
+                self.block(then);
                 if let Some(b) = els {
-                    self.block(b, ret);
+                    self.block(b);
                 }
             }
             Stmt::While { cond, body } => {
                 self.expr(cond);
-                self.block(body, ret);
+                self.block(body);
             }
             Stmt::For { var, iter, body, .. } => {
                 self.expr(iter);
-                self.vars.push(HashMap::new());
-                // the variable is an item of what the loop walks, whatever
-                // else its name is bound to
-                let item = crate::type_infer::TypeContext::loop_item(iter.ty());
-                self.declare(var, item);
-                for s in body.iter_mut() {
-                    self.stmt(s, ret);
-                }
+                self.loop_body(var, iter, body);
                 self.vars.pop();
             }
             _ => {}
@@ -2707,14 +3253,13 @@ impl<'a> Retype<'a> {
                         // the row that keeps every digit: where its answer may
                         // grow (`int[text]`, `floor[x]`), or a big int is
                         // handed to one that keeps it (`abs`, `min`, `max`)
-                        // (`abs` of what is known negative to -2^63 is 2^63:
-                        // its 64-bit row had stopped in both modes; of any
-                        // 64-bit int it stays 64-bit, -2^63's a stop)
+                        // (`abs` of what may be -2^63 may be 2^63: its 64-bit
+                        // row had stopped, in both modes)
                         let abs_grows = row.range == crate::table::IntRange::Abs
                             && row.big.is_some()
                             && args.first().is_some_and(|a| {
                                 let iv = self.walk.iv_of(a);
-                                iv.hi < 0 && !iv.neg().fits()
+                                !row_iv(row, &[iv]).fits()
                             });
                         // (a sum grows where its items' range times the
                         // most items a list holds passes 64 bits)
@@ -2748,7 +3293,7 @@ impl<'a> Retype<'a> {
                                     _ => {}
                                 }
                             }
-                            let answer = big.ret.ty();
+                            let answer = big.ret.grown();
                             *ty = match ty {
                                 Ty::Result(_) => Ty::Result(Box::new(answer)),
                                 _ if matches!(big.fails, crate::table::Fails::Value(_)) => Ty::Result(Box::new(answer)),
@@ -2761,6 +3306,8 @@ impl<'a> Retype<'a> {
                         // k, v]`): an item takes the collection's item type, and
                         // the answer is a collection of it
                         use crate::table::Kind;
+                        // (`map[keys, values]`: its values', the keys being
+                        // `Keys` and no collection the answer holds)
                         let at = kinds.iter().position(|k| matches!(k, Kind::List | Kind::Seq | Kind::MapOf | Kind::MapRef));
                         let mut collection = at.map(|i| args[i].ty().payload().clone());
                         // (a collection made where it is used, its items not yet
@@ -2817,20 +3364,25 @@ impl<'a> Retype<'a> {
                         // may grow past them holds every item as it is — spec,
                         // Numbers That Keep Every Digit: a list's items and a
                         // map's values take one as it is; `push[xs, 2 ^ 100]`
-                        // had stopped where xs's items were 64-bit)
-                        let grows_past = |me: &mut Self, args: &[Expr]| {
-                            args.iter().zip(&kinds).any(|(a, k)| matches!(k, Kind::Item | Kind::ItemRef) && matches!(a.ty().payload(), Ty::Big) && !me.walk.iv_of(a).fits())
-                        };
-                        if let (Some(i), Some(Ty::List(item) | Ty::Map(_, item))) = (at, &collection)
-                            && matches!(item.payload(), Ty::Int)
-                            && grows_past(self, args)
-                        {
-                            let grown = match &collection {
-                                Some(Ty::Map(key, _)) => Ty::Map(*key, Box::new(Ty::Big)),
-                                _ => Ty::List(Box::new(Ty::Big)),
-                            };
-                            args[i] = to_type(take(&mut args[i]), &grown);
-                            collection = Some(grown);
+                        // had stopped where xs's items were 64-bit, and
+                        // `push[rows, push[[], 2 ^ 100]]` where its rows'
+                        // were; parity 635)
+                        if let (Some(i), Some(Ty::List(item) | Ty::Map(_, item))) = (at, collection.clone()) {
+                            let mut grown = (*item).clone();
+                            for (a, k) in args.iter().zip(&kinds) {
+                                let t = a.ty();
+                                if matches!(k, Kind::Item | Kind::ItemRef) && has_big(&t) && (!is_int(Some(&t)) || !self.walk.iv_of(a).fits()) {
+                                    grown = grown_like(&grown, &t);
+                                }
+                            }
+                            if grown != *item {
+                                let made = match &collection {
+                                    Some(Ty::Map(key, _)) => Ty::Map(*key, Box::new(grown)),
+                                    _ => Ty::List(Box::new(grown)),
+                                };
+                                args[i] = to_type(take(&mut args[i]), &made);
+                                collection = Some(made);
+                            }
                         }
                         if let Some(Ty::List(item) | Ty::Map(_, item)) = &collection {
                             // (and a collection of 64-bit ints takes an item
@@ -2848,6 +3400,14 @@ impl<'a> Retype<'a> {
                             let answer = match (&row.ret, &collection) {
                                 (Kind::List, Some(c @ Ty::List(_))) | (Kind::MapOf, Some(c @ Ty::Map(..))) => Some(c.clone()),
                                 (Kind::List, Some(Ty::Map(_, values))) => Some(Ty::List(values.clone())),
+                                // (and a map made of a list of values holds
+                                // them: `map[ks, xs]` of growing ints had
+                                // stayed a map of 64-bit ones, and did not
+                                // build compiled; parity 635)
+                                (Kind::MapOf, Some(Ty::List(values))) => match ty.payload() {
+                                    Ty::Map(key, _) => Some(Ty::Map(*key, values.clone())),
+                                    _ => None,
+                                },
                                 _ => None,
                             };
                             if has_big(item) && let Some(c) = answer {
@@ -2860,6 +3420,12 @@ impl<'a> Retype<'a> {
                             }
                             let takes = kinds.get(i).map(|k| k.takes_big()).unwrap_or(crate::table::TakesBig::Refused);
                             *a = handed(take(a), takes, crate::ir::Who::Row(row.name));
+                        }
+                        // (a row that answers a growing int — a numeral past
+                        // 64 bits, `round` of a decimal — whose call inference
+                        // types an int)
+                        if matches!(row.ret, Kind::Big) {
+                            *ty = big_of(ty);
                         }
                     }
                     // a form that calls a function by its name (`stream[feed,
@@ -2995,6 +3561,16 @@ impl<'a> Retype<'a> {
                         }
                     }
                 }
+                // (in a list of floats it is the nearest one, as an int beside
+                // a float is: `[round[d], 0.5]`, whose rounding can fail, had
+                // been the lowered program disagreeing with itself)
+                if let Ty::List(item) = ty && matches!(item.payload(), Ty::Float) {
+                    for i in items.iter_mut() {
+                        if matches!(i.ty().payload(), Ty::Big) {
+                            *i = to_type(take(i), &Ty::Float);
+                        }
+                    }
+                }
                 // (a literal typed as growing ints holds its whole numbers
                 // grown: a literal returned where the answer's items grow)
                 if let Ty::List(item) = ty && matches!(item.payload(), Ty::Big) {
@@ -3058,12 +3634,7 @@ impl<'a> Retype<'a> {
             }
             Expr::ForExpr { var, iter, body, ty, .. } => {
                 self.expr(iter);
-                self.vars.push(HashMap::new());
-                let item = crate::type_infer::TypeContext::loop_item(iter.ty());
-                self.declare(var, item);
-                for s in body.iter_mut() {
-                    self.stmt(s, &Ty::Unit);
-                }
+                self.loop_body(var, iter, body);
                 // every round's value — each branch's last line — one kind:
                 // grown where any grows
                 let mut tails = Vec::new();
@@ -3208,6 +3779,13 @@ fn small_index(e: Expr) -> Expr {
     } else {
         e
     }
+}
+
+/// Whether a block writes a local, or into it, anywhere inside it.
+fn writes(b: &Block, v: &str) -> bool {
+    let mut any = false;
+    crate::ir::visit_stmts(b, &mut |s| any |= matches!(s, Stmt::Let { var, .. } | Stmt::Set { var, .. } | Stmt::SetPath { var, .. } if var == v));
+    any
 }
 
 fn take(e: &mut Expr) -> Expr {

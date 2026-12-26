@@ -2221,13 +2221,18 @@ impl Emitter {
             (false, false) => "iter",
         };
         // an item that is not Copy is borrowed from what the loop walks; the
-        // body reads it as its own value, as the interpreter's does
+        // body reads it as its own value, as the interpreter's does — and
+        // writes it as one (`for p in ps` / `p.n = p.n + 1` / `p` had not
+        // built, E0594, where the statement loop's had; parity 634)
+        let written = Self::mutated_in(body).contains(var);
+        let own = if written { format!("mut {}", var) } else { var.to_string() };
         let (param, rebind) = if is_copy {
-            (format!("|&{}|", var), String::new())
+            // (a pattern binds a name `mut` behind a reference in brackets)
+            (if written { format!("|&({})|", own) } else { format!("|&{}|", var) }, String::new())
         } else if consumes {
-            (format!("|__item_{}|", var), format!("let {v} = __item_{v}; ", v = var))
+            (format!("|__item_{}|", var), format!("let {} = __item_{}; ", own, var))
         } else {
-            (format!("|__item_{}|", var), format!("let {v} = __item_{v}.clone(); ", v = var))
+            (format!("|__item_{}|", var), format!("let {} = __item_{}.clone(); ", own, var))
         };
         // a parallel loop goes through the runtime, which works the first
         // item where the loop is and shares the rest only where that is

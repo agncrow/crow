@@ -533,6 +533,9 @@ pub struct TypeContext {
     /// (function, parameter, record, the field's place): one no call typed
     /// takes the field's type (`default_open_params`).
     pub fielded: std::collections::BTreeSet<(String, String, String, usize)>,
+    /// The places that hold an int past 64 bits the program wrote down, or
+    /// rounded an exact number to (`Lowerer::note_grown`).
+    pub grown_ints: std::collections::BTreeSet<(String, String)>,
     /// An open parameter a local was first given as it is (`p = params`),
     /// by (function, parameter): what the local settled on, which a
     /// parameter no call typed takes (`default_open_params`).
@@ -713,6 +716,7 @@ impl TypeContext {
             fn_defaults: BTreeMap::new(),
             first_call_line: BTreeMap::new(),
             handed_on: std::collections::BTreeSet::new(),
+            grown_ints: std::collections::BTreeSet::new(),
             fielded: std::collections::BTreeSet::new(),
             copied_kinds: BTreeMap::new(),
             answers_by_use: std::collections::BTreeSet::new(),

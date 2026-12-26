@@ -1,0 +1,122 @@
+--- An int keeps every digit whatever form the program holds it in (spec,
+--- Numbers That Keep Every Digit). Each of these had stopped in one mode or
+--- both, or not built compiled: a sum taken twice in a loop, or scaled as it is
+--- taken; -2^63 divided by -1, and its `abs`; a loop's own variable multiplied;
+--- a `return` inside a collecting loop; a map made of two lists; a list of
+--- lists given a large one; and a numeral past 64 bits, or a rounding of a
+--- decimal, that then meets a float, a list or a map's key.
+use bits
+
+--- a sum taken twice, and one scaled as it is taken
+fn twice[n]
+    total = 0
+    for i in range[n]
+        total = total + 1
+        y = total * 1000
+        total = total + 2 ^ 58
+        if i eq n - 1
+            return y
+    return 0
+log[twice[10], twice[100]]
+fn binary[digits]
+    b = 0
+    for bit in digits
+        b = b * 2 + bit
+    return b
+ones = for i in range[70]
+    1
+log[binary[ones]]
+fn branches[n]
+    b = 3
+    for i in range[n]
+        if i % 2 eq 0
+            b = b * 2 + 1
+        else
+            b = b * 3
+    return b
+log[branches[60]]
+c = 3
+for i in range[7]
+    c = c * -3 + 2 ^ 58
+log[c]
+x = 0
+while x lt 5
+    x = x + 1
+x = x + 2 ^ 62
+log[x * 4]
+x = x + 2 ^ 62
+log[x * 4, x]
+
+--- the lowest number of 64 bits
+k = keys[set[map[], -9223372036854775807, 1]][0]
+fn over[a, b]
+    return a / b
+log[over[k - 1, -1], over[7, 2], over[-7, 2], abs[k - 1], abs[k]]
+log[2 ^ 200 / 10 ^ 13, shift[2 ^ 200, -60], shift[5, 100]]
+
+--- a loop's own variable
+for i in range[3]
+    i = i * 2 ^ 70
+    log[i]
+ys = for y in [1, 2, 3]
+    y = y * 2 ^ 62
+    y * 2
+log[ys]
+for i in range[2]
+    for i in range[2]
+        i = i * 2 ^ 70
+        log[i]
+    log['outer', i]
+
+--- a `return` from a collecting loop
+fn found[n]
+    xs = for i in range[n]
+        if i eq 5
+            return push[[], 1]
+        i * 2
+    return push[xs, 2 ^ 100]
+log[found[3], found[10]]
+
+--- a map of two lists, and lists of lists
+xs = push[push[[], 2 ^ 70], 5]
+m = map[['a', 'b'], xs]
+log[m, m['a'] + 1]
+rows = push[[], [1, 2]]
+rows = push[rows, push[[], 2 ^ 100]]
+log[rows]
+rows[0] = push[[], 2 ^ 90]
+log[rows, rows[0][0] + 1]
+
+--- a numeral past 64 bits, and a rounding of a decimal
+n = 100000000000000000000
+log[n / 8, n % 7, n eq 100000000000000000000, type[n]]
+half = n
+half = half / 2.0
+log[half]
+fn kinds[x, exact]
+    if exact
+        return 100000000000000000000
+    return x * 0.5
+log[kinds[3, true], kinds[3, false]]
+prices = map[a = n]
+prices['b'] = 0.5
+log[prices]
+d = decimal['12.5']
+cents = round[d * 100]
+log[cents, cents / 8.0, floor[fraction[7, 2]] * 1.5]
+log[map[cents = 'by key'], [round[d], 0.5]]
+names = map[1250 = 'found']
+log[names[cents]]
+
+--- and a list written down that holds one is a list of ints
+key = [n, 65537]
+log[key, key[0] + 1, key[1] * 2]
+struct Key[n]
+fn public[k, e]
+    return [k.n, e]
+log[public[Key[n], 3]]
+fn largest[]
+    return n_of[2]
+fn n_of[i]
+    return [100000000000000000000, 200000000000000000000, 300000000000000000000][i]
+log[[largest[], 1]]

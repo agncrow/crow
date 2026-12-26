@@ -1,0 +1,28 @@
+--- A number written through a field that holds a record or none (`n.next.v =
+--- n.next.v + step`) grows as one written on the record itself does. Compiled,
+--- the write had kept it in 64 bits: the program stopped, `integer overflow in
+--- an addition`, or did not build where the field was held as a growing int.
+struct Node[v, next]
+
+fn bump[n, step]
+    n.next.v = n.next.v + step
+    return n
+fn run[]
+    n = Node[1, Node[2, 0]]
+    k = 0
+    while k lt 12
+        n = bump[n, 1000000000000000000]
+        k = k + 1
+    return n.next.v
+log[run[]]
+
+fn grow[n]
+    n.v = n.v * n.v
+    return n
+fn both[]
+    n = Node[10000000000, Node[2, 0]]
+    n = grow[n]
+    n.next.v = 5
+    return n
+r = both[]
+log[r.v, r.next.v]
