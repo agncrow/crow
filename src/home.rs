@@ -575,14 +575,32 @@ fn fetch_runtime(home: &Path) -> Result<(), String> {
     let archive = home.join("tmp").join(&name);
     fetch_verified(&format!("{}/{}", base, name), &archive, &hash)?;
     let into = home.join("runtime").join(version);
-    let _ = std::fs::remove_dir_all(&into);
-    extract(&archive, &into)?;
+    place_runtime(&archive, &into)?;
     let _ = std::fs::remove_file(&archive);
-    if !holds_runtime(&into) {
-        return Err(format!("{} holds no crow_runtime after extraction", into.display()));
-    }
     println!("(o.o) the runtime is at {}", into.display());
     Ok(())
+}
+
+/// The runtime an archive holds, put at `into` whole or not at all. An
+/// extraction cut short in its place, by a full disk or a Ctrl-C, had left
+/// a runtime without most of its files, taken for the release's ever after:
+/// `crow setup` said it was there and every compiled build failed.
+fn place_runtime(archive: &Path, into: &Path) -> Result<(), String> {
+    let part = into.with_file_name(format!(".part-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&part);
+    let placed = extract(archive, &part).and_then(|()| {
+        if !holds_runtime(&part) {
+            return Err(format!("{} holds no crow_runtime", archive.display()));
+        }
+        // (one another crow has placed since stays: a build may be reading it)
+        if holds_runtime(into) {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(into);
+        std::fs::rename(&part, into).map_err(|e| format!("cannot put the runtime at {}: {}", into.display(), e))
+    });
+    let _ = std::fs::remove_dir_all(&part);
+    placed
 }
 
 /// What a generated project's `.cargo/config.toml` says when the runtime
@@ -865,6 +883,32 @@ fn replace(new: &Path, line: &Path, name: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// An archive that cannot be read to its end leaves no runtime, and a
+    /// whole one after it is placed.
+    #[test]
+    fn a_runtime_is_placed_whole_or_not_at_all() {
+        let root = std::env::temp_dir().join(format!("crow_place_runtime_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("from/crow_runtime")).unwrap();
+        std::fs::write(root.join("from/crow_runtime/Cargo.toml"), "[package]\n").unwrap();
+        // (bytes gzip cannot shorten, so that the cut is past the first file)
+        let mut seed = 1u32;
+        let noise: Vec<u8> = (0..400_000).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as u8 }).collect();
+        std::fs::write(root.join("from/vendor"), noise).unwrap();
+        let whole = root.join("whole.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&whole).arg("-C").arg(root.join("from")).args(["crow_runtime", "vendor"]).status().unwrap().success());
+        let bytes = std::fs::read(&whole).unwrap();
+        let cut = root.join("cut.tar.gz");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        let into = root.join("home/runtime/9.9.9");
+        assert!(place_runtime(&cut, &into).is_err());
+        assert!(!into.exists(), "a runtime cut short is none");
+        place_runtime(&whole, &into).unwrap();
+        assert!(holds_runtime(&into) && into.join("vendor").is_file());
+        assert_eq!(std::fs::read_dir(into.parent().unwrap()).unwrap().count(), 1, "nothing is left beside it");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A generated program's lockfile follows the runtime's where a pin
     /// differs, and only there (served 21: Arrow 60.1.0 against 60.0.0)
