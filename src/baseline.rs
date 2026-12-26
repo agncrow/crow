@@ -1720,10 +1720,48 @@ pub fn store_key(file: &str) -> String {
     if key.is_empty() { "main".to_string() } else { key }
 }
 
-fn file_name(key: &str) -> String {
-    let mut s: String = key.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '.' }).collect();
-    while s.contains("..") { s = s.replace("..", "."); }
-    format!("{}.txt", s.trim_matches('.'))
+/// The file of a store that holds a declaration's text, or the one to write
+/// it to: named as the declaration is, its punctuation dots, and numbered
+/// where another's text has that name. Handlers `add` and `Add`, one file to
+/// a Mac's disk, and the pages `/a.b` and `/a/b` had written over each
+/// other at every check: each was new again, and no change in it was told.
+fn file_of(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+    let mut stem: String = key.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '.' }).collect();
+    while stem.contains("..") { stem = stem.replace("..", "."); }
+    let stem = stem.trim_matches('.');
+    let holds = |text: &str| {
+        let after = text.lines().next().and_then(|first| first.strip_prefix(key));
+        after.is_some_and(|rest| rest.is_empty() || rest.starts_with(" (") || rest.starts_with(" →"))
+    };
+    let (mut free, mut n) = (None, 1);
+    loop {
+        let path = dir.join(if n == 1 { format!("{}.txt", stem) } else { format!("{}-{}.txt", stem, n) });
+        match std::fs::read_to_string(&path) {
+            Ok(text) if holds(&text) => return path,
+            Ok(_) => {}
+            Err(_) => { free.get_or_insert(path); }
+        }
+        // (one removed leaves a gap before those that stay)
+        if n >= 9 && let Some(path) = free {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+/// The declaration a store's text is of, read back from its first line:
+/// `handler add (app.co)`, `page / → home`, `layout / (home)`, `reach app.co`.
+/// (A page's path had been read up to its first space or bracket, and a page
+/// of one was new at every check.)
+fn key_of(text: &str) -> Option<&str> {
+    let first = text.lines().next()?;
+    let end = match first.split(' ').next() {
+        Some("page") => first.rfind(" →"),
+        Some("layout" | "states") => first.rfind(" ("),
+        Some("reach") => None,
+        _ => first.find(" ("),
+    };
+    Some(&first[..end.unwrap_or(first.len())])
 }
 
 pub fn load(entry: &str) -> Option<BTreeMap<String, String>> {
@@ -1735,11 +1773,8 @@ pub fn load(entry: &str) -> Option<BTreeMap<String, String>> {
             let p = e.path();
             if p.extension().map_or(false, |x| x == "txt") {
                 if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Some(first) = text.lines().next() {
-                        let key = first.split(" (").next().unwrap_or(first).trim_end_matches(" →").to_string();
-                        // pages: "page / → view" — key is "page /"
-                        let key = if first.starts_with("page ") { format!("page {}", first.split(' ').nth(1).unwrap_or("")) } else { key };
-                        out.insert(key, text);
+                    if let Some(key) = key_of(&text) {
+                        out.insert(key.to_string(), text);
                     }
                 }
             }
@@ -1755,7 +1790,7 @@ pub fn save_all(entry: &str, artifacts: &Artifacts) {
         for e in entries.flatten() { let _ = std::fs::remove_file(e.path()); }
     }
     for (key, text) in &artifacts.entries {
-        std::fs::write(dir.join(file_name(key)), text).ok();
+        std::fs::write(file_of(&dir, key), text).ok();
     }
 }
 
@@ -1763,7 +1798,7 @@ pub fn save_all(entry: &str, artifacts: &Artifacts) {
 pub fn accept(entry: &str, key: &str, now: &str) {
     let dir = store_dir(entry);
     std::fs::create_dir_all(&dir).ok();
-    let path = dir.join(file_name(key));
+    let path = file_of(&dir, key);
     if now.is_empty() { let _ = std::fs::remove_file(path); } else { std::fs::write(path, now).ok(); }
 }
 
@@ -2200,6 +2235,37 @@ mod tests {
         accept(&entry, "handler start", &b.entries["handler start"]);
         let reloaded = load(&entry).unwrap();
         assert_eq!(reloaded["handler start"], b.entries["handler start"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Declarations whose names are one file's name each keep their own
+    /// text: a change in either is told, accepted, and no other's; so is a
+    /// page's whose path holds a space or a bracket.
+    #[test]
+    fn declarations_of_one_file_name_are_each_kept() {
+        let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
+        let program = |add: u32, more: u32| {
+            format!("use web, ui\n\nn = 0\n\nfn add[]\n    n = n + {add}\n\nfn Add[]\n    n = n + {more}\n\nview home[]\n    return div[p['`n`'], button['a', click = add], button['b', click = Add]]\n\npage['/', home]\npage['/a.b', home]\npage['/a/b', home]\npage['/my page (new)', home]\n")
+        };
+        let entry = format!("scratch_baseline_twins_{}.co", std::process::id());
+        let dir = store_dir(&entry);
+        let _ = std::fs::remove_dir_all(&dir);
+        let told = |now: &Artifacts| compare(&load(&entry).unwrap(), now).0.into_iter().map(|c| c.key).collect::<Vec<_>>();
+        let (first, _) = artifacts(&program(1, 10));
+        save_all(&entry, &first);
+        assert_eq!(load(&entry).unwrap(), first.entries);
+        let (second, _) = artifacts(&program(1, 20));
+        assert_eq!(told(&second), ["handler Add"]);
+        accept(&entry, "handler Add", &second.entries["handler Add"]);
+        assert!(told(&second).is_empty());
+        let (third, _) = artifacts(&program(2, 20));
+        assert_eq!(told(&third), ["handler add"]);
+        // one of them gone, the other keeps its file and its text
+        accept(&entry, "handler Add", "");
+        accept(&entry, "handler add", &third.entries["handler add"]);
+        let mut left = third.entries.clone();
+        left.remove("handler Add");
+        assert_eq!(load(&entry).unwrap(), left);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
