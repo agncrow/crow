@@ -2014,7 +2014,9 @@ impl Kahan {
     pub(crate) fn add(&mut self, x: f64) {
         let y = x - self.compensation;
         let t = self.total + y;
-        self.compensation = t - self.total - y;
+        // (an infinite total has nothing to compensate: what was left of it
+        // had made the sum of the next cell a NaN)
+        self.compensation = if t.is_finite() { t - self.total - y } else { 0.0 };
         self.total = t;
     }
 }
@@ -2024,7 +2026,10 @@ impl Kahan {
 /// another for those taken off; a count of the negatives, so a sum of
 /// nothing negative is never below 0; and a count of the equal cells in a
 /// row, so a window whose cells are all one value answers that value
-/// exactly (the compensated total could be off by a bit).
+/// exactly (the compensated total could be off by a bit). A NaN is no cell
+/// to add, as in a group (one had made every later window a NaN), and an
+/// infinite one is counted beside the total, which could not take it off
+/// again; a window of no cells is a NaN.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Roll {
     pub(crate) total: f64,
@@ -2032,17 +2037,18 @@ pub(crate) struct Roll {
     removed: f64,
     pub(crate) count: usize,
     negatives: usize,
+    /// The infinite cells: above 0, and below.
+    infinite: [usize; 2],
     same: usize,
     last: f64,
 }
 
 impl Roll {
     pub(crate) fn add(&mut self, x: f64) {
+        if x.is_nan() {
+            return;
+        }
         self.count += 1;
-        let y = x - self.added;
-        let t = self.total + y;
-        self.added = t - self.total - y;
-        self.total = t;
         if x < 0.0 {
             self.negatives += 1;
         }
@@ -2052,22 +2058,54 @@ impl Roll {
             self.same = 1;
         }
         self.last = x;
+        if x.is_infinite() {
+            self.infinite[usize::from(x < 0.0)] += 1;
+            return;
+        }
+        let y = x - self.added;
+        let t = self.total + y;
+        self.added = t - self.total - y;
+        self.total = t;
     }
 
     pub(crate) fn remove(&mut self, x: f64) {
+        if x.is_nan() {
+            return;
+        }
         self.count -= 1;
+        if x < 0.0 {
+            self.negatives -= 1;
+        }
+        if x.is_infinite() {
+            self.infinite[usize::from(x < 0.0)] -= 1;
+            return;
+        }
         let y = -x - self.removed;
         let t = self.total + y;
         self.removed = t - self.total - y;
         self.total = t;
-        if x < 0.0 {
-            self.negatives -= 1;
+    }
+
+    /// The sum of a window holding an infinite cell: that infinity, and a
+    /// NaN of both.
+    fn endless(&self) -> Option<f64> {
+        match self.infinite {
+            [0, 0] => None,
+            [_, 0] => Some(f64::INFINITY),
+            [0, _] => Some(f64::NEG_INFINITY),
+            _ => Some(f64::NAN),
         }
     }
 
     pub(crate) fn sum(&self) -> f64 {
+        if self.count == 0 {
+            return f64::NAN;
+        }
         if self.same >= self.count {
             return self.last * self.count as f64;
+        }
+        if let Some(sum) = self.endless() {
+            return sum;
         }
         let total = self.total;
         if (self.negatives == 0 && total < 0.0) || (self.negatives == self.count && total > 0.0) {
@@ -2078,8 +2116,14 @@ impl Roll {
     }
 
     pub(crate) fn mean(&self) -> f64 {
+        if self.count == 0 {
+            return f64::NAN;
+        }
         if self.same >= self.count {
             return self.last;
+        }
+        if let Some(sum) = self.endless() {
+            return sum;
         }
         let mean = self.total / self.count as f64;
         if (self.negatives == 0 && mean < 0.0) || (self.negatives == self.count && mean > 0.0) {

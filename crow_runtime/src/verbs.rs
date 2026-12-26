@@ -89,9 +89,12 @@ pub fn welford_var(values: &[f64]) -> f64 {
 /// comes and taken off as it leaves, the squared deviation added with one
 /// rounding (a fused multiply-add, which pandas's kernel compiles to), and
 /// a window whose sum collapsed by more than a thousand epsilons marked
-/// unstable, to be computed afresh.
+/// unstable, to be computed afresh. An infinite cell is counted beside
+/// them (the sums could not take it off again): a window holding one has no
+/// variance.
 #[derive(Default)]
 pub(crate) struct RollVar {
+    infinite: usize,
     nobs: f64,
     mean: f64,
     ssqdm: f64,
@@ -105,7 +108,8 @@ const INV_COND_TOL: f64 = f64::EPSILON * 1e3;
 
 impl RollVar {
     pub(crate) fn add(&mut self, val: f64) {
-        if val.is_nan() {
+        if !val.is_finite() {
+            self.infinite += usize::from(val.is_infinite());
             return;
         }
         let prev_m2 = self.ssqdm;
@@ -122,7 +126,8 @@ impl RollVar {
     }
 
     pub(crate) fn remove(&mut self, val: f64) {
-        if val.is_nan() {
+        if !val.is_finite() {
+            self.infinite -= usize::from(val.is_infinite());
             return;
         }
         let prev_m2 = self.ssqdm;
@@ -146,7 +151,7 @@ impl RollVar {
 
     /// The population variance of what is in the window (`NaN` of nothing).
     pub(crate) fn var(&self) -> f64 {
-        if self.nobs < 1.0 {
+        if self.nobs < 1.0 || self.infinite > 0 {
             f64::NAN
         } else {
             self.ssqdm / self.nobs
@@ -358,11 +363,13 @@ impl CrowFrame {
     }
 
     /// An aggregate over each row's window (`rows[starts[k]..=k]` of its
-    /// partition), the partitions in parallel.
+    /// partition), the partitions in parallel. A NaN is no number to
+    /// aggregate, as in a group; an aggregate of nothing else is a NaN.
     fn aggregate_windows(&self, col: &str, ci: usize, agg: AggFn, members: &[Vec<usize>], starts: &[Vec<usize>], in_partition: &Validity) -> Result<CrowColumn, String> {
         let nrows = self.nrows();
         let column = self.data[ci].as_ref();
         let valid = self.validity[ci].as_ref();
+        let nan = |row: usize| matches!(column, Column::Float(v) if v[row].is_nan());
         if matches!(column, Column::Vectors(..)) && !matches!(agg, AggFn::Count | AggFn::First | AggFn::Last | AggFn::Distinct) {
             return Err(format!("window: {} of column '{}', which holds vectors", agg.word(), col));
         }
@@ -423,7 +430,8 @@ impl CrowFrame {
                 Ok(CrowColumn { data: Arc::new(Column::Int(out)), valid: Arc::new(in_partition.clone()) })
             }
             AggFn::Distinct => {
-                let coded = codes(column, valid);
+                let mut coded = codes(column, valid);
+                coded.iter_mut().enumerate().filter(|(row, _)| nan(*row)).for_each(|(_, code)| *code = u32::MAX);
                 let mut out = vec![0i64; nrows];
                 for (rows, st) in members.iter().zip(starts) {
                     let mut from = 0;
@@ -451,7 +459,7 @@ impl CrowFrame {
             }
             AggFn::First | AggFn::Last => {
                 let mut picks: Vec<Option<usize>> = vec![None; nrows];
-                let present = |row: usize| valid[row];
+                let present = |row: usize| valid[row] && !nan(row);
                 for (rows, st) in members.iter().zip(starts) {
                     // the partition's present cell a window's answer is: the
                     // first at or after its start, or the latest so far
@@ -522,7 +530,9 @@ fn totals(agg: AggFn, xs: &[f64], rows: &[usize], st: &[usize]) -> Vec<(usize, f
                     }
                     var.unstable = false;
                 }
-                if agg == AggFn::Var { var.var() } else { var.var().max(0.0).sqrt() }
+                // (a NaN of no cells stays one: `max` had answered the 0)
+                let v = var.var();
+                if agg == AggFn::Var { v } else if v <= 0.0 { 0.0 } else { v.sqrt() }
             }
         };
         acc.push((row, value));
@@ -533,7 +543,8 @@ fn totals(agg: AggFn, xs: &[f64], rows: &[usize], st: &[usize]) -> Vec<(usize, f
 /// A partition's minimum or maximum over its windows: the positions whose
 /// cell could still be the answer, kept in a queue in the cell's order (a
 /// window had been scanned, and a span of a day over a year of ticks took
-/// its square).
+/// its square). A NaN never enters it: no cell orders with one, and it had
+/// hidden those behind it.
 fn extremes<T: Copy + PartialOrd>(agg: AggFn, xs: &[T], rows: &[usize], st: &[usize]) -> Vec<(usize, T)> {
     let mut acc = Vec::with_capacity(rows.len());
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
@@ -543,10 +554,13 @@ fn extremes<T: Copy + PartialOrd>(agg: AggFn, xs: &[T], rows: &[usize], st: &[us
         while queue.front().is_some_and(|&p| p < st[k]) {
             queue.pop_front();
         }
-        while queue.back().is_some_and(|&p| beaten(xs[rows[p]], x)) {
-            queue.pop_back();
+        if x.partial_cmp(&x).is_some() {
+            while queue.back().is_some_and(|&p| beaten(xs[rows[p]], x)) {
+                queue.pop_back();
+            }
+            queue.push_back(k);
         }
-        queue.push_back(k);
+        // (a window of nothing but NaNs is the NaN it ends on)
         acc.push((row, queue.front().map_or(x, |&p| xs[rows[p]])));
     }
     acc
@@ -616,7 +630,7 @@ impl Ranked {
 /// A partition's medians or percentiles over its windows: the cells ranked
 /// once, each window's cells counted over the ranks, the middle cells found
 /// by rank (a sorted vector had been kept, and every row so far cost a
-/// move of it).
+/// move of it). A NaN is counted nowhere: it has no place in the order.
 fn quantiles(agg: AggFn, xs: &[f64], rows: &[usize], st: &[usize]) -> Vec<(usize, f64)> {
     let n = rows.len();
     let widest = (0..n).map(|k| k + 1 - st[k]).max().unwrap_or(0);
@@ -630,14 +644,16 @@ fn quantiles(agg: AggFn, xs: &[f64], rows: &[usize], st: &[usize]) -> Vec<(usize
             while from < st[k] {
                 let gone = xs[rows[from]];
                 let at = sorted.partition_point(|v| *v < gone);
-                if at < sorted.len() {
+                if at < sorted.len() && !gone.is_nan() {
                     sorted.remove(at);
                 }
                 from += 1;
             }
             let x = xs[row];
-            let at = sorted.partition_point(|v| *v <= x);
-            sorted.insert(at, x);
+            if !x.is_nan() {
+                let at = sorted.partition_point(|v| *v <= x);
+                sorted.insert(at, x);
+            }
             let value = match agg {
                 AggFn::Median => median_sorted(&sorted),
                 AggFn::Percentile(p) => percentile_sorted(&sorted, p as f64 / 100.0),
@@ -661,14 +677,19 @@ fn quantiles(agg: AggFn, xs: &[f64], rows: &[usize], st: &[usize]) -> Vec<(usize
     let mut held = 0usize;
     for (k, &row) in rows.iter().enumerate() {
         while from < st[k] {
-            counts.add(rank_of[from], -1);
-            held -= 1;
+            if !xs[rows[from]].is_nan() {
+                counts.add(rank_of[from], -1);
+                held -= 1;
+            }
             from += 1;
         }
-        counts.add(rank_of[k], 1);
-        held += 1;
+        if !xs[row].is_nan() {
+            counts.add(rank_of[k], 1);
+            held += 1;
+        }
         let at = |i: usize| sorted[counts.kth(i)];
         let value = match agg {
+            _ if held == 0 => f64::NAN,
             AggFn::Median => {
                 if held % 2 == 1 {
                     at(held / 2)
@@ -1790,6 +1811,57 @@ mod tests {
         let n = frame(&[("t", Column::Int(vec![1, 2, 3]), None), ("x", Column::Int(vec![1, 2, 3]), None)]);
         let j = n.join_keys(&m, &["t"], "asof").expect("joined");
         assert_eq!(column(&j, "y"), (Column::Int(vec![0, 10, 20]), vec![false, true, true]));
+    }
+
+    /// A NaN in a window is no number to aggregate, as in a group and in
+    /// pandas: the window answers from its other cells, and the rows after
+    /// the NaN has left are untouched by it (a sum or a mean had been NaN
+    /// for the rest of the frame, and a median or a least cell a wrong
+    /// number); a window of nothing else is NaN. An infinite cell makes its
+    /// windows' sums infinite, and only its own.
+    #[test]
+    fn a_window_skips_a_nan() {
+        let nan = f64::NAN;
+        let f = frame(&[("x", Column::Float(vec![1.0, nan, 3.0, 4.0, 5.0, 6.0, 0.5]), None), ("n", Column::Float(vec![nan, nan, nan, 1.0, 2.0, 2.0, nan]), None)]);
+        let shown = |f: &CrowFrame, col: &str, how: &str, n: i64| match f.window_over(col, how, n, &[], 0.0, "").map(|c| (*c.data).clone()) {
+            Ok(Column::Float(v)) => format!("{:?}", v),
+            Ok(Column::Int(v)) => format!("{:?}", v),
+            other => panic!("{:?}", other),
+        };
+        // (pandas 2.1: Series(x).rolling(3, min_periods = 1))
+        assert_eq!(shown(&f, "x", "sum", 3), "[1.0, 1.0, 4.0, 7.0, 12.0, 15.0, 11.5]");
+        assert_eq!(shown(&f, "x", "mean", 3), "[1.0, 1.0, 2.0, 3.5, 4.0, 5.0, 3.8333333333333335]");
+        assert_eq!(shown(&f, "x", "min", 3), "[1.0, 1.0, 1.0, 3.0, 3.0, 4.0, 0.5]");
+        assert_eq!(shown(&f, "x", "max", 3), "[1.0, 1.0, 3.0, 4.0, 5.0, 6.0, 6.0]");
+        assert_eq!(shown(&f, "x", "median", 3), "[1.0, 1.0, 2.0, 3.5, 4.0, 5.0, 5.0]");
+        assert_eq!(shown(&f, "x", "sum", 0), "[1.0, 1.0, 4.0, 8.0, 13.0, 19.0, 19.5]");
+        for how in ["sum", "mean", "min", "max", "median"] {
+            assert!(shown(&f, "n", how, 2).starts_with("[NaN, NaN, NaN, 1.0, "), "{}: {}", how, shown(&f, "n", how, 2));
+        }
+        assert_eq!(shown(&f, "n", "first", 2), "[NaN, NaN, NaN, 1.0, 1.0, 2.0, 2.0]");
+        assert_eq!(shown(&f, "n", "last", 2), "[NaN, NaN, NaN, 1.0, 2.0, 2.0, 2.0]");
+        assert_eq!(shown(&f, "n", "distinct", 3), "[0, 0, 0, 1, 2, 2, 1]");
+        // (a deviation of no cells is a NaN, as their variance is: it had been 0)
+        assert_eq!(shown(&f, "n", "std", 2), "[NaN, NaN, NaN, 0.0, 0.5, 0.0, 0.0]");
+        assert_eq!(shown(&f, "n", "var", 2), "[NaN, NaN, NaN, 0.0, 0.25, 0.0, 0.0]");
+        // a window past 64 cells is ranked rather than sorted
+        let mut long: Vec<f64> = (0..200).map(f64::from).collect();
+        long[10] = nan;
+        long[150] = nan;
+        let g = frame(&[("x", Column::Float(long.clone()), None)]);
+        let Ok(Column::Float(medians)) = g.window_over("x", "median", 100, &[], 0.0, "").map(|c| (*c.data).clone()) else { panic!("no medians") };
+        for (k, got) in medians.iter().enumerate() {
+            let window: Vec<f64> = long[k.saturating_sub(99)..=k].iter().copied().filter(|x| !x.is_nan()).collect();
+            assert_eq!(*got, median_of(&window), "row {}", k);
+        }
+        let inf = f64::INFINITY;
+        let h = frame(&[("x", Column::Float(vec![1.0, inf, 3.0, -inf, 5.0, 6.0, 7.0]), None)]);
+        assert_eq!(shown(&h, "x", "sum", 2), "[1.0, inf, inf, -inf, -inf, 11.0, 13.0]");
+        assert_eq!(shown(&h, "x", "mean", 3), "[1.0, inf, inf, NaN, -inf, -inf, 6.0]");
+        assert_eq!(shown(&h, "x", "std", 2), "[0.0, NaN, NaN, NaN, NaN, 0.5, 0.5]");
+        let k = frame(&[("k", Column::Int(vec![1; 3]), None), ("x", Column::Float(vec![1.0, inf, 2.0]), None)]);
+        let g = crate::frames::group(&k, "k", &[&["x".to_string(), "sum".to_string()], &["x".to_string(), "mean".to_string()]]).expect("a group");
+        assert_eq!((column(&g, "x_sum").0, column(&g, "x_mean").0), (Column::Float(vec![inf]), Column::Float(vec![inf])));
     }
 
     /// The last present cell of each row's window, and the first, found in
