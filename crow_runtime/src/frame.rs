@@ -2263,6 +2263,10 @@ pub(crate) fn merged_keys(left: &Column, lvalid: &Validity, right: &Column, rval
             picks.iter().map(|&(l, i)| if l { ao[i] } else { bo[i] }).collect(),
         ),
         (Column::Str(a), Column::Str(b)) => Column::Str(picks.iter().map(|&(l, i)| if l { &a[i] } else { &b[i] }).collect()),
+        // (an int side and a float side match by value: their keys are
+        // floats, where text had been written)
+        (Column::Int(a), Column::Float(b)) => Column::Float(picks.iter().map(|&(l, i)| if l { a[i] as f64 } else { b[i] }).collect()),
+        (Column::Float(a), Column::Int(b)) => Column::Float(picks.iter().map(|&(l, i)| if l { a[i] } else { b[i] as f64 }).collect()),
         (a, b) => Column::Str(picks.iter().map(|&(l, i)| if l { a.fmt_cell(i, true) } else { b.fmt_cell(i, true) }).collect()),
     };
     (data, valid)

@@ -936,13 +936,12 @@ impl CrowFrame {
                     },
                 }
             }
+            // (every row of the right, one with no key too: it matches
+            // nothing, and had been left out where a left join keeps it)
             if is_right {
-                for (row, hit) in matched_right.iter().enumerate() {
-                    let keyed = if rvals.is_some() { rvalid[row] } else { key_of(&rcodes, row).is_some() };
-                    if !hit && keyed {
-                        left_indices.push(None);
-                        right_indices.push(Some(row));
-                    }
+                for (row, _) in matched_right.iter().enumerate().filter(|(_, hit)| !**hit) {
+                    left_indices.push(None);
+                    right_indices.push(Some(row));
                 }
             }
             (left_indices, right_indices)
@@ -1687,5 +1686,28 @@ mod tests {
             let j = h.join_keys(&k, keys, "inner").expect("joined");
             assert_eq!((column(&j, "z").0, column(&j, "w").0), (Column::Int(vec![8]), Column::Int(vec![1])), "{:?}", keys);
         }
+    }
+
+    /// A right or outer join keeps every row of the right frame, one whose
+    /// key is missing too, as a left join keeps the left's (they had been
+    /// dropped); its key stays missing. An int key joined with a float one
+    /// is a column of floats, not of text.
+    #[test]
+    fn a_join_keeps_the_rows_with_no_key() {
+        let f = frame(&[("k", Column::Int(vec![1, 0]), Some(vec![true, false])), ("one", Column::Int(vec![1; 2]), None), ("x", Column::Int(vec![10, 20]), None)]);
+        let g = frame(&[("k", Column::Int(vec![1, 0, 3]), Some(vec![true, false, true])), ("one", Column::Int(vec![1; 3]), None), ("y", Column::Int(vec![100, 200, 300]), None)]);
+        for keys in [&["k"][..], &["k", "one"]] {
+            let right = f.join_keys(&g, keys, "right").expect("joined");
+            assert_eq!(column(&right, "y"), (Column::Int(vec![100, 200, 300]), vec![true; 3]), "{:?}", keys);
+            assert_eq!(column(&right, "k").1, vec![true, false, true], "{:?}", keys);
+            let outer = f.join_keys(&g, keys, "outer").expect("joined");
+            assert_eq!(column(&outer, "x").1, vec![true, true, false, false], "{:?}", keys);
+            assert_eq!(column(&outer, "y"), (Column::Int(vec![100, 0, 200, 300]), vec![true, false, true, true]), "{:?}", keys);
+        }
+        let h = frame(&[("k", Column::Float(vec![1.0, 3.5]), None), ("z", Column::Int(vec![7, 8]), None)]);
+        let mixed = f.join_keys(&h, &["k"], "outer").expect("joined");
+        assert!(matches!(column(&mixed, "k").0, Column::Float(v) if v[0] == 1.0 && v[2] == 3.5), "{:?}", column(&mixed, "k").0.dtype_name());
+        let mixed = h.join_keys(&f, &["k"], "outer").expect("joined");
+        assert!(matches!(column(&mixed, "k").0, Column::Float(v) if v[..2] == [1.0, 3.5]));
     }
 }
