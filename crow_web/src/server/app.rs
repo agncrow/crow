@@ -115,21 +115,39 @@ impl CrowApp {
     /// over it is answered `429 Too Many Requests`, with the seconds to wait
     /// in `Retry-After`.
     pub fn route_limited(mut self, path: &str, method: &str, handler: CrowHandler, per_minute: u64) -> Self {
-        let axum_path = crow_path_to_axum(path);
+        match self.with_route(path, method, handler, per_minute) {
+            Ok(router) => self.router = router,
+            Err(why) => refuse(&format!("the route {} {}: {}", method.to_uppercase(), path, why)),
+        }
+        self.routed = true;
+        self
+    }
+
+    /// The router with this route in it, or why it cannot be served: a
+    /// method no route answers (it had answered GET, saying nothing), a path
+    /// axum cannot match, an address already answered (each had ended the
+    /// program with a panic in Rust's words, or axum's).
+    fn with_route(&self, path: &str, method: &str, handler: CrowHandler, per_minute: u64) -> Result<Router, String> {
+        if !path.starts_with('/') {
+            return Err(format!("a path starts with '/': write '/{}'", path));
+        }
+        if let Some(seg) = path.split('/').find(|seg| seg.starts_with('*')) {
+            return Err(format!("'{}' matches nothing: a path takes one segment at a time, by name — ':{}'", seg, seg.trim_start_matches('*')));
+        }
         let limit = (per_minute > 0).then(|| super::limit::Limit::new(per_minute));
         let h = make_axum_handler(handler, limit);
         let method_router = match method.to_uppercase().as_str() {
+            "GET" => get(h),
             "POST" => post(h),
             "PUT" => put(h),
             "DELETE" => delete(h),
             "PATCH" => patch(h),
             "HEAD" => head(h),
             "OPTIONS" => options(h),
-            _ => get(h),
+            other => return Err(format!("'{}' is no method a route answers: GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS", other)),
         };
-        self.router = self.router.route(&axum_path, method_router);
-        self.routed = true;
-        self
+        let router = self.router.clone();
+        crow_runtime::stops::guarded(|| router.route(&crow_path_to_axum(path), method_router)).map_err(|why| path_as_written(&why))
     }
 
     /// `serve[…, cors = ['https://app.example.com']]`: the origins a page on
@@ -205,12 +223,15 @@ impl CrowApp {
 
     /// Merge an external axum Router into this app.
     /// Used by `live[]` to combine LiveView routers with the app.
-    pub fn merge(self, other: Router) -> Self {
-        Self {
-            router: self.router.merge(other),
-            routed: true,
-            ..self
+    pub fn merge(mut self, other: Router) -> Self {
+        let router = self.router.clone();
+        // (a page at an address a route answers, or another page)
+        match crow_runtime::stops::guarded(|| router.merge(other)) {
+            Ok(router) => self.router = router,
+            Err(why) => refuse(&format!("a page: {}", path_as_written(&why))),
         }
+        self.routed = true;
+        self
     }
 
     /// Get the inner router (for testing or advanced composition).
@@ -267,6 +288,19 @@ impl Default for CrowApp {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A route or a page the app cannot serve: the program ends before it
+/// listens, saying which and why, the same in both modes.
+fn refuse(what: &str) -> ! {
+    crow_runtime::display::flush_output();
+    eprintln!("error: cannot serve {}", what);
+    std::process::exit(1);
+}
+
+/// axum's words for a path it refuses, its `{id}` as Crow writes it: `:id`.
+fn path_as_written(why: &str) -> String {
+    why.replace('{', ":").replace('}', "")
 }
 
 /// Where a served app listens: this machine, unless `CROW_HOST` names
@@ -479,6 +513,21 @@ mod tests {
         let resp = router.oneshot(ask).await.unwrap();
         assert_eq!(resp.headers().get("access-control-allow-origin").unwrap(), "https://app.example");
         assert_eq!(resp.headers().get("access-control-allow-headers").unwrap(), "authorization,x-trace");
+    }
+
+    /// A route that cannot be served says why: a method no route answers had
+    /// been taken for GET, and the rest had panicked in axum's words.
+    #[test]
+    fn a_route_that_cannot_be_served_says_why() {
+        let app = CrowApp::new().route("/u/:id", CrowHandler::new("hello", hello_handler));
+        let why = |path: &str, method: &str| app.with_route(path, method, CrowHandler::new("hello", hello_handler), 0).err().unwrap_or_default();
+        assert_eq!(why("/x", "purge"), "'PURGE' is no method a route answers: GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS");
+        assert_eq!(why("x", "GET"), "a path starts with '/': write '/x'");
+        assert_eq!(why("/f/*rest", "GET"), "'*rest' matches nothing: a path takes one segment at a time, by name — ':rest'");
+        assert!(why("/u/:id", "GET").contains("`GET /u/:id` already exists"), "{}", why("/u/:id", "GET"));
+        assert!(why("/u/:name", "POST").contains("previously registered route: /u/:id"), "{}", why("/u/:name", "POST"));
+        assert_eq!(why("/u/:id", "post"), "");
+        assert_eq!(why("/u/:id/more", "GET"), "");
     }
 
     /// A client that leaves while the handler runs takes its upload with it
