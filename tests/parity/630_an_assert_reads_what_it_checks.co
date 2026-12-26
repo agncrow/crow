@@ -1,8 +1,11 @@
 --- `assert[s eq 'abc']` reads what it checks, and the program goes on using
 --- it: compiled, a local compared in an `assert` was moved into the check, and
---- the next line that read it did not build.
+--- the next line that read it did not build. A record's field compared in
+--- one was moved out of the record, and the next line that read the record
+--- did not build (raven's own tests).
 
 struct P[a]
+struct R[a, b]
 
 fn run[]
     s = 'abc'
@@ -14,4 +17,20 @@ fn run[]
     assert[m eq map[a = 'x']]
     assert[p eq P['q']]
     log[s, xs, m, p]
+
+fn made[x]
+    if x gt 5
+        return error['too many', 'limit']
+    return R['a', x]
+
+fn whole[r]
+    return r.b
+
+fn fields[]
+    r = made[1]
+    assert[r.a eq 'a']
+    assert[whole[r] eq 1]
+    return r
+
 run[]
+log[fields[]]

@@ -90,9 +90,10 @@ impl Emitter {
                 .collect()
         };
         let ret_ty = as_inferred(&f.ret);
+        let answers = is_reactive_handler && self.handler_answers(f);
         let ret_str = if is_live_render || is_component_view {
             " -> tree::Node".to_string()
-        } else if is_live_handle {
+        } else if is_live_handle && !answers {
             String::new()
         } else {
             match &ret_ty {
@@ -265,14 +266,17 @@ impl Emitter {
             }
         }
 
-        // a handler is void: its last statement runs for its effect and the
-        // epilogue follows it; a function with a value returns its last one
+        // a handler of no answer is void: its last statement runs for its
+        // effect and the epilogue follows it; a function with a value, and a
+        // handler that answers one, returns its last one
         let mut body = f.body.clone();
         let last = body.iter().rposition(|s| !matches!(s, Stmt::Line(_)));
         if is_reactive_handler || is_live_handle {
             if let Some(i) = last {
-                if let Stmt::Return(Some(e)) = &body[i] {
-                    body[i] = Stmt::Do(e.clone());
+                match &body[i] {
+                    Stmt::Return(Some(e)) if !answers => body[i] = Stmt::Do(e.clone()),
+                    Stmt::Do(e) if answers && !crate::ir::is_unreached(e) && self.answer_fits(e, &f.ret) => body[i] = Stmt::Return(Some(e.clone())),
+                    _ => {}
                 }
             }
         } else if !matches!(ret_ty, Ty::Unit) {
@@ -320,8 +324,17 @@ impl Emitter {
 
         self.facts_in_state = saved_facts;
         if let Some(lines) = self.reactive_epilogue.take() {
-            for l in &lines {
-                self.line(l);
+            // (a body that ends without a value of its own answers `done`,
+            // which nothing reads: its type's placeholder)
+            let returned = answers && matches!(last.map(|i| &body[i]), Some(Stmt::Return(_)));
+            if !returned {
+                for l in &lines {
+                    self.line(l);
+                }
+                if answers {
+                    let none = self.leave();
+                    self.line(&none);
+                }
             }
         }
         self.node_locals = saved_nodes;
@@ -570,13 +583,89 @@ impl Emitter {
 
     // ── handlers and their helpers ──────────────────────────────────
 
+    /// Whether a handler is printed with what it answers, for the handler
+    /// that calls it: `r = add[5]`, `count = r * 2` of a page's handlers had
+    /// not built (E0308: every handler was printed with no answer). One
+    /// whose every value is of its answer's own kind; any other is run for
+    /// its effects alone, as every handler was.
+    pub(crate) fn handler_answers(&self, f: &Fn) -> bool {
+        fn known(t: &Ty) -> bool {
+            match t {
+                Ty::Int | Ty::Big | Ty::Float | Ty::Decimal | Ty::Fraction | Ty::Bool | Ty::Str | Ty::Markup | Ty::Json | Ty::Moment | Ty::Tensor(..) | Ty::Frame(_) | Ty::Record(_) | Ty::OptRecord(_) => true,
+                Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => known(i),
+                _ => false,
+            }
+        }
+        let ret = as_inferred(&f.ret);
+        let mut fits = (known(&ret) || matches!(&ret, Ty::Result(inner) if **inner == Ty::Unit)) && self.leaves_default(&ret, &mut BTreeSet::new());
+        crate::ir::visit_stmts(&f.body, &mut |s| {
+            if let Stmt::Return(Some(e)) = s {
+                fits &= crate::ir::ends_program(e) || self.answer_fits(e, &f.ret);
+            }
+        });
+        fits
+    }
+
+    /// Whether a value is of the kind a handler answers: the same Rust
+    /// type, or a failure of any (which hands on its reason alone).
+    fn answer_fits(&self, e: &Expr, ret: &Ty) -> bool {
+        let (t, ret) = (as_inferred(&e.ty()), as_inferred(ret));
+        match (&t, &ret) {
+            (Ty::Result(got), Ty::Result(want)) => matches!(got.as_ref(), Ty::Unit | Ty::Unknown) || self.held_type(got) == self.held_type(want),
+            (Ty::Result(_), _) => false,
+            (_, Ty::Result(want)) => self.held_type(&t) == self.held_type(want),
+            _ => self.held_type(&t) == self.held_type(&ret),
+        }
+    }
+
+    /// `return` where a handler stops, or ends with no value of its own: its
+    /// answer's placeholder, which nothing reads.
+    pub(crate) fn leave(&self) -> String {
+        match self.cur_ret.as_ref().filter(|_| !self.returns_unit) {
+            Some(Ty::Result(inner)) => format!("return CrowResult {{ ok: true, value: {}, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }};", self.payload_default(inner)),
+            Some(t) => format!("return {};", self.payload_default(t)),
+            None => "return;".to_string(),
+        }
+    }
+
+    /// `return …;` of a function's value: a handler's is made first, and what
+    /// its writes say noted after it (the epilogue).
+    fn hand_back(&mut self, value: &str) {
+        match self.reactive_epilogue.clone().filter(|lines| !lines.is_empty()) {
+            Some(lines) => {
+                self.line(&format!("let _answer· = {};", value));
+                for l in &lines {
+                    self.line(l);
+                }
+                self.line("return _answer·;");
+            }
+            None => self.line(&format!("return {};", value)),
+        }
+    }
+
     /// After a helper a handler called: when it stopped, the handler stops.
     pub(crate) fn stop_check(&self) -> String {
-        if self.returns_unit && self.reactive_event_handlers.contains(&self.cur_fn) {
-            "if state.is_stopped() { return; } ".to_string()
+        if self.reactive_epilogue.is_some() && self.reactive_event_handlers.contains(&self.cur_fn) {
+            format!("if state.is_stopped() {{ {} }} ", self.leave())
         } else {
             String::new()
         }
+    }
+
+    /// Whether a collecting loop's body can stop the handler it stands in:
+    /// it calls another, or an effect held to the commit is handed a value
+    /// that failed. Such a loop gathers in the handler itself, since a
+    /// `return` in a closure leaves the closure alone (`out = for x in xs`,
+    /// `add[x]` had not built).
+    pub(crate) fn stops_handler(&self, body: &[Stmt]) -> bool {
+        if self.reactive_epilogue.is_none() {
+            return false;
+        }
+        let mut out = false;
+        visit_block(body, &mut |e| {
+            out |= matches!(e, Expr::Call { target: Target::User(f), .. } if self.reactive_event_handlers.contains(f)) || call_name(e).is_some_and(|n| crate::table::held(&n));
+        });
+        out
     }
 
 
@@ -591,7 +680,7 @@ impl Emitter {
     /// over an error value`).
     pub(crate) fn refuse_at(&self, v: &str, at: &Decision) -> String {
         if self.reactive_epilogue.is_some() {
-            format!("{{ state.stop(format!(\"{} stopped: {{}}\", {v}.reason)); return; }}", self.shown_fn_name(), v = v)
+            format!("{{ state.stop(format!(\"{} stopped: {{}}\", {v}.reason)); {} }}", self.shown_fn_name(), self.leave(), v = v)
         } else if self.returns_unit && !self.cur_fn.is_empty() {
             "return;".to_string()
         } else if let Some(ret) = self.cur_ret.clone().filter(|_| !self.cur_fn.is_empty()) {
@@ -774,7 +863,8 @@ impl Emitter {
                 if !self.returns_unit && matches!(self.cur_ret.as_ref(), Some(Ty::Result(inner)) if **inner == Ty::Unit) {
                     self.line(&format!("return {};", UNIT_OK));
                 } else {
-                    self.line("return;");
+                    let none = if self.reactive_epilogue.is_some() { self.leave() } else { "return;".to_string() };
+                    self.line(&none);
                 }
             }
             Stmt::Break => self.line("break;"),
@@ -1774,7 +1864,7 @@ impl Emitter {
     }
 
     fn emit_return(&mut self, e: &Expr) {
-        if let Some(lines) = self.reactive_epilogue.clone() {
+        if let Some(lines) = self.reactive_epilogue.clone().filter(|_| self.returns_unit) {
             let text = self.expr(e);
             self.line(&format!("let _ = {};", text));
             for l in &lines {
@@ -1830,7 +1920,7 @@ impl Emitter {
             self.line("return;");
         } else if let Some(target @ Ty::OptRecord(_)) = self.cur_ret.clone() {
             let text = wrapped(&target, text, &ety);
-            self.line(&format!("return {};", text));
+            self.hand_back(&text);
         } else if let Some(Ty::Result(inner)) = self.cur_ret.clone() {
             let text = wrapped(&inner, text, &ety);
             let ety = if matches!(inner.as_ref(), Ty::OptRecord(_)) && matches!(ety, Ty::Record(_)) { inner.as_ref().clone() } else { ety };
@@ -1845,7 +1935,7 @@ impl Emitter {
                     text
                 };
                 let text = self.payload_form(&text, &inner);
-                self.line(&format!("return CrowResult {{ ok: true, value: {}, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }};", text));
+                self.hand_back(&format!("CrowResult {{ ok: true, value: {}, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }}", text));
             } else if let Ty::Result(got) = &ety {
                 let known = |t: &Ty| !matches!(t, Ty::Unknown);
                 // (two types the program holds as one Rust type — frames of
@@ -1858,20 +1948,20 @@ impl Emitter {
                 // tensor in the value's place, compiled: parity 539)
                 let one_type = self.held_type(got) == self.held_type(&inner);
                 if known(got) && known(&inner) && got.as_ref() != inner.as_ref() && !one_type {
-                    self.line(&format!(
-                        "return {{ let _r· = {}; CrowResult {{ ok: _r·.ok, value: {}, reason: _r·.reason.clone(), kind: _r·.kind.clone(), trace: _r·.trace.clone(), captured: 0.0 }} }};",
-                        text,
-                        self.payload_default(&inner)
+                    let default = self.payload_default(&inner);
+                    self.hand_back(&format!(
+                        "{{ let _r· = {}; CrowResult {{ ok: _r·.ok, value: {}, reason: _r·.reason.clone(), kind: _r·.kind.clone(), trace: _r·.trace.clone(), captured: 0.0 }} }}",
+                        text, default
                     ));
                 } else {
                     let text = self.result_form(&text, &inner);
-                    self.line(&format!("return {};", text));
+                    self.hand_back(&text);
                 }
             }
         } else if self.view_mark {
             self.line(&format!("return state.view_end(__view, {}, state.tables_drawn());", text));
         } else {
-            self.line(&format!("return {};", text));
+            self.hand_back(&text);
         }
     }
 

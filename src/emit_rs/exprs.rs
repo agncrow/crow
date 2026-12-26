@@ -2247,7 +2247,7 @@ impl Emitter {
         let gathers = !ends_in_value(body) && Self::filter_parts(body).is_none();
         // (a body no run reaches — the loop walks a list the program never
         // gives an item — yields nothing: the list of no items, gathered)
-        if unreached_body(body) || (!use_par && (leaves(body) || (!always_yields(body) && Self::filter_parts(body).is_none()) || gathers)) {
+        if unreached_body(body) || (!use_par && (leaves(body) || self.stops_handler(body) || (!always_yields(body) && Self::filter_parts(body).is_none()) || gathers)) {
             return self.gathering_loop(var, iter, body, whole);
         }
         let iter_str = self.expr(iter);
@@ -2988,7 +2988,7 @@ impl Emitter {
         let trace = self.trace_format_expr();
         let error_result = |i: usize| -> String {
             if let Some(who) = &stop_as {
-                return format!("{{ state.stop(format!(\"{} stopped: {{}}\", _prop_{}·.reason)); return; }}", who, i);
+                return format!("{{ state.stop(format!(\"{} stopped: {{}}\", _prop_{}·.reason)); {} }}", who, i, self.leave());
             }
             format!(
                 "{{ let mut _err· = CrowResult {{ ok: false, value: {}, reason: _prop_{i}·.reason.clone(), kind: _prop_{i}·.kind.clone(), trace: _prop_{i}·.trace.clone(), captured: 0.0 }}; crow_trace_push(&mut _err·.trace, {}); _err· }}",

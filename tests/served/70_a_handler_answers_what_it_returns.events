@@ -1,0 +1,7 @@
+[{"open": "/"}, {"expect": "n is 0"},
+ {"event": "every"}, {"expect": "n is 10"}, {"expect": "sums [1, 3, 6]"},
+ {"event": "uses"}, {"expect": "n is 25"},
+ {"event": "fails"}, {"expect": "n is 25"},
+ {"event": "some", "value": "[1]"}, {"expect": "n is 26"},
+ {"event": "some", "value": "[9]"}, {"expect": "n is 26"},
+ {"event": "add", "value": "[4]"}, {"expect": "n is 30"}]

@@ -2154,8 +2154,8 @@ fn test_reactive_counter() {
     assert!(rust.contains("__facts(&*state).count") && rust.contains("__facts_mut(state).count = _v·") && rust.contains("state.touch(\"count\")"), "read and written in place\n{}", rust);
     // Dispatch function
     assert!(rust.contains("fn __crow_handle(state: &mut CrowLiveState, event: &str, _value·: Option<&str>)"), "should generate __crow_handle dispatch\n{}", rust);
-    assert!(rust.contains("\"inc\" => inc(state)"), "dispatch should route inc\n{}", rust);
-    assert!(rust.contains("\"dec\" => dec(state)"), "dispatch should route dec\n{}", rust);
+    assert!(rust.contains("\"inc\" => { inc(state); }"), "dispatch should route inc\n{}", rust);
+    assert!(rust.contains("\"dec\" => { dec(state); }"), "dispatch should route dec\n{}", rust);
     // Event attributes should use string, not reference
     assert!(rust.contains("tree::Given::Handler(\"inc\".to_string())"), "click = inc should hand over the handler inc\n{}", rust);
     assert!(rust.contains("tree::Given::Handler(\"dec\".to_string())"), "click = dec should hand over the handler dec\n{}", rust);

@@ -123,7 +123,7 @@ impl Emitter {
         let mut out = body;
         for f in fallible.iter().rev() {
             out = match &stop_as {
-                Some(who) => format!("{{ if !({f}).ok {{ state.stop(format!(\"{who} stopped: {{}}\", ({f}).reason)); return; }} else {out} }}", f = f, who = who, out = out),
+                Some(who) => format!("{{ if !({f}).ok {{ state.stop(format!(\"{who} stopped: {{}}\", ({f}).reason)); {leave} }} else {out} }}", f = f, who = who, leave = self.leave(), out = out),
                 None => format!(
                     "{{ if !({f}).ok {{ CrowResult {{ ok: false, value: {ev}, reason: ({f}).reason.clone(), kind: ({f}).kind.clone(), trace: ({f}).trace.clone(), captured: 0.0 }} }} else {out} }}",
                     f = f,
@@ -458,7 +458,11 @@ impl Emitter {
                 // facts — it sees none — so it runs as a script's work does,
                 // even asked from a page: Magpie's flush)
                 if self.in_live() && !crate::modules::is_crow_fn(&fname) {
-                    return Some(format!("{{ let _ = state.spawn_later(\"{}\", {}); }}", fname, Self::rust_fn_name(&fname)));
+                    // (what it answers goes to nobody)
+                    let rust = Self::rust_fn_name(&fname);
+                    let answers = self.reactive_event_handlers.contains(&fname) && self.fns.get(&fname).is_some_and(|f| self.handler_answers(f));
+                    let run = if answers { format!("|state: &mut CrowLiveState| {{ let _ = {}(state); }}", rust) } else { rust };
+                    return Some(format!("{{ let _ = state.spawn_later(\"{}\", {}); }}", fname, run));
                 }
                 self.needs_later = true;
                 self.needs_crow_runtime = true;

@@ -1,0 +1,48 @@
+--- A handler is a function of the program's that keeps its answer: another
+--- handler calls it for its value, in a loop that gathers, and a value it
+--- returns early leaves what it wrote landed. (Compiled, a handler was
+--- printed with no answer: one called for its value did not build, and an
+--- early `return` of one did not.) A failure inside a handler another
+--- called stops both, and nothing either wrote lands.
+use web, ui, math
+
+n = 0
+note = ''
+
+fn add[x]
+    n = n + x
+    return n
+
+fn every[]
+    out = for x in [1, 2, 3]
+        add[x]
+    note = 'sums `out`'
+    n = sum[out]
+
+fn some[x]
+    if x gt 3
+        return 'big'
+    n = n + x
+
+fn taken[t]
+    n = 7
+    k = int[t]
+    n = k + 1
+    return k
+
+fn uses[]
+    k = taken['12']
+    n = n + k
+
+fn fails[]
+    k = taken['zz']
+    n = n + 1000
+
+view render[]
+    return div[
+        button['every', click = every], button['uses', click = uses], button['fails', click = fails],
+        button['one', click = some[1]], button['nine', click = some[9]], button['four', click = add[4]],
+        p['n is `n`'], p['`note`']]
+
+page['/', render]
+serve[3610]

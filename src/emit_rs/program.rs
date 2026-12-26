@@ -1454,8 +1454,10 @@ impl Emitter {
             // serde reads (a test clicks a handler with one as it clicks any)
             let by_serde = |t: &Ty| matches!(t, Ty::List(_) | Ty::Map(..) | Ty::Tensor(..) | Ty::Frame(_) | Ty::Record(_) | Ty::OptRecord(_) | Ty::Moment);
             let callable = params.iter().all(|(_, t)| matches!(t, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Markup | Ty::Unknown) || by_serde(t));
+            // (an event's answer goes to nobody)
+            let drops = if self.fns.get(&target).is_some_and(|f| self.handler_answers(f)) { "let _ = " } else { "" };
             if params.is_empty() {
-                self.line(&format!("\"{}\" => {}(state),", h, rust));
+                self.line(&format!("\"{}\" => {{ {}{}(state); }}", h, drops, rust));
             } else if !callable {
                 // a helper taking a handle or a function: only other handlers call it
             } else {
@@ -1474,7 +1476,7 @@ impl Emitter {
                         _ => format!("_a·[{i}].as_str().map(|s| s.to_string()).unwrap_or_else(|| _a·[{i}].to_string())", i = i),
                     })
                     .collect();
-                let call = format!("{}(state, {});", rust, extracts.join(", "));
+                let call = format!("{}{}(state, {});", drops, rust, extracts.join(", "));
                 let call = if decoded.is_empty() {
                     call
                 } else {
