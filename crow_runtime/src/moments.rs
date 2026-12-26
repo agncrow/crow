@@ -234,7 +234,12 @@ impl Moment {
         if let Some((ms, offset)) = crate::frame::parse_datetime(&joined) {
             return Ok(Moment { ms, offset });
         }
-        Err(format!("cannot read '{}' as a moment — write ISO 8601: '2026-07-14', '2026-07-14T13:30:00Z' or '2026-07-14T13:30:00+09:00'", s))
+        // a date written as one, of a day there is none of
+        let day = s.get(..10).filter(|d| d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }));
+        match day {
+            Some(day) if crate::frame::parse_datetime(day).is_none() => Err(format!("cannot read '{}' as a moment — there is no {}", s, day)),
+            _ => Err(format!("cannot read '{}' as a moment — write ISO 8601: '2026-07-14', '2026-07-14T13:30:00Z' or '2026-07-14T13:30:00+09:00'", s)),
+        }
     }
 
     /// A moment from its parts in a zone: the zone's offset at that
@@ -627,9 +632,11 @@ mod tests {
     /// without, and an offset's letters stop nothing
     #[test]
     fn text_of_no_day_is_no_moment() {
-        for s in ["2024-02-30", "2023-02-29 10:30", "2024-04-31T10:30:00Z", "2024-01-15T10:30:00+aéb", "2024-01-15é10:30", "2024-01-1é10:30:00", "+275760-09-14"] {
+        for s in ["2024-02-30", "2023-02-29 10:30", "2024-04-31T10:30:00Z", "2024-01-15T10:30:00+aéb", "2024-01-15é10:30", "2024-01-1é10:30:00", "+275760-09-14", "2024-01-15T24:00", "2024-01-15T23:60", "2024-01-15T23:59:60Z"] {
             assert!(Moment::parse(s).is_err(), "{}", s);
             assert!(Moment::parse_in(s, "America/New_York").is_err(), "{}", s);
         }
+        assert_eq!(Moment::parse("2023-02-29T10:30").unwrap_err(), "cannot read '2023-02-29T10:30' as a moment — there is no 2023-02-29");
+        assert!(Moment::parse("2023-02-28T24:00").unwrap_err().contains("write ISO 8601"));
     }
 }

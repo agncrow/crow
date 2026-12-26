@@ -432,17 +432,32 @@ pub fn read_bool(v: &serde_json::Value, how: &str) -> Result<bool, String> {
 }
 
 /// A parsed value read as a moment, where it meets one: ISO 8601 text, or
-/// a number of seconds; else the stop. (`__read_moment`.)
+/// a number of seconds no further from 1970 than a moment lies; else the
+/// stop. (`__read_moment`.)
 pub fn read_moment(v: &serde_json::Value, how: &str) -> Result<crate::moments::Moment, String> {
     match v {
         serde_json::Value::String(s) => crate::moments::Moment::parse(s).map_err(|_| not_read(v, "a moment", how)),
-        serde_json::Value::Number(n) => n.as_f64().map(crate::moments::Moment::of_seconds).ok_or_else(|| not_read(v, "a moment", how)),
+        serde_json::Value::Number(n) => n.as_f64().and_then(|s| crate::moments::moment_of_seconds(s).ok()).ok_or_else(|| not_read(v, "a moment", how)),
         _ => Err(not_read(v, "a moment", how)),
     }
 }
 
 #[cfg(test)]
 mod read_tests {
+    /// A parsed value that is no moment stops where one is read: a day its
+    /// month lacks (it had been one of the next month's), and seconds past
+    /// the moments a moment holds (they had been the last one)
+    #[test]
+    fn a_parsed_moment_is_one_there_is() {
+        let read = |j: &str| super::read_moment(&serde_json::from_str(j).unwrap(), "").map(|t| t.to_string());
+        assert_eq!(read("\"2026-02-28T10:00:00-05:00\""), Ok("2026-02-28T10:00:00-05:00".to_string()));
+        assert_eq!(read("1700000000"), Ok("2023-11-14T22:13:20Z".to_string()));
+        assert_eq!(read("\"2026-02-29\"").unwrap_err(), "a parsed value holds text '2026-02-29' where the program reads a moment");
+        for far in ["1e300", "8640000000001", "-8640000000001"] {
+            assert!(read(far).unwrap_err().ends_with("where the program reads a moment"), "{}", far);
+        }
+    }
+
     /// A parsed whole number past 2^53 is walked, encoded and read as an int
     /// as it is; read as a float it stops rather than lose its last digits
     #[test]
