@@ -1245,6 +1245,79 @@ fn remainder_of(x: f32, y: f32) -> f32 {
     return bitcast<f32>(sign | (left << (eb - 1u)));
 }
 
+// the upper half of the product of two whole numbers of 32 bits
+fn upper(a: u32, b: u32) -> u32 {
+    let low = (a & 0xffffu) * (b & 0xffffu);
+    let mid = (a >> 16u) * (b & 0xffffu) + (low >> 16u);
+    let other = (a & 0xffffu) * (b >> 16u) + (mid & 0xffffu);
+    return (a >> 16u) * (b >> 16u) + (mid >> 16u) + (other >> 16u);
+}
+
+// the 32 bits of 2/π after its first n (n may be below 0: none before it)
+fn two_over_pi(n: i32) -> u32 {
+    var words = array<u32, 9>(0u, 0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u, 0xfe5163abu, 0xdebbc561u);
+    let at = u32(n + 32);
+    let first = words[at / 32u] << (at % 32u);
+    if at % 32u == 0u { return first; }
+    return first | (words[at / 32u + 1u] >> (32u - at % 32u));
+}
+
+// a large number as quarter turns, modulo 4, and what is left of it within
+// half of one, in radians: its 24 bits times those of 2/π, the ones that
+// make whole turns left out
+fn turned(x: f32) -> vec2<f32> {
+    let bits = bitcast<u32>(x) & 0x7fffffffu;
+    let m = (bits & 0x7fffffu) | 0x800000u;
+    let skip = i32(bits >> 23u) - 152;
+    var high = m * two_over_pi(skip) + upper(m, two_over_pi(skip + 32));
+    let low = m * two_over_pi(skip + 32);
+    let sum = low + upper(m, two_over_pi(skip + 64));
+    if sum < low { high = high + 1u; }
+    // two bits of quarters, then the part of one
+    var quarters = high >> 30u;
+    var part = (high << 2u) | (sum >> 30u);
+    var rest = sum << 2u;
+    let back = part >= 0x80000000u;
+    if back {
+        quarters = quarters + 1u;
+        rest = ~rest + 1u;
+        part = ~part + select(0u, 1u, rest == 0u);
+    }
+    let r = (f32(part) + f32(rest) * 2.3283064365386963e-10) * 2.3283064365386963e-10 * 1.5707963267948966;
+    return vec2<f32>(f32(quarters & 3u), select(r, -r, back));
+}
+
+// sin (ahead 0) or cos (ahead 1) of a large number, not below 0
+fn wave(x: f32, ahead: u32) -> f32 {
+    let t = turned(x);
+    let q = (u32(t.x) + ahead) & 3u;
+    let v = select(sin(t.y), cos(t.y), (q & 1u) == 1u);
+    return select(v, -v, q >= 2u);
+}
+
+// The language promises these within half a turn of 0, and Metal's answer
+// 0, 0 and NaN past four million
+fn large(x: f32) -> bool { return abs(x) > 1000.0; }
+fn endless(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) >= 0x7f800000u; }
+
+fn sin_of(x: f32) -> f32 {
+    if endless(x) { return nan(); }
+    if !large(x) { return sin(x); }
+    let s = wave(x, 0u);
+    return select(s, -s, x < 0.0);
+}
+
+fn cos_of(x: f32) -> f32 {
+    if endless(x) { return nan(); }
+    if !large(x) { return cos(x); }
+    return wave(x, 1u);
+}
+
+fn tan_of(x: f32) -> f32 {
+    if !large(x) { return tan(x); }
+    return sin_of(x) / cos_of(x);
+}
+
 fn one(op: u32, x: f32) -> f32 {
     switch op {
         case 0u: { return -x; }
@@ -1252,9 +1325,9 @@ fn one(op: u32, x: f32) -> f32 {
         case 2u: { return exp(x); }
         case 3u: { return log(x); }
         case 4u: { return sqrt(x); }
-        case 5u: { return sin(x); }
-        case 6u: { return cos(x); }
-        case 7u: { return tan(x); }
+        case 5u: { return sin_of(x); }
+        case 6u: { return cos_of(x); }
+        case 7u: { return tan_of(x); }
         case 8u: { return tanh_of(x); }
         case 9u: { return sinh(x); }
         case 10u: { return cosh(x); }
@@ -2010,6 +2083,24 @@ mod tests {
         let by = CrowTensor::from_vec((0..xs.len()).map(|i| f64::from((i % 90) as u32) - 40.0).collect(), vec![xs.len()]);
         let (got, want) = (t.to_gpu().modulo(&by.to_gpu()).to_vec(), t.modulo(&by).to_vec());
         assert!(got.iter().zip(&want).all(|(g, w)| g == w || (g.is_nan() && w.is_nan()) || w.abs() < 1.2e-38));
+    }
+
+    /// A sine, a cosine and a tangent are the CPU's however large the
+    /// number (Metal's own are 0, 0 and NaN past four million).
+    #[test]
+    fn waves_of_large_numbers_are_the_cpus() {
+        let Some(_ctx) = skip_if_no_gpu() else { return };
+        let mut xs: Vec<f64> = (0..4000).map(|i| f64::from(10f64.powf(2.5 + 36.0 * f64::from(i) / 4000.0) as f32)).collect();
+        // (one among them a billionth of a quarter turn from a whole number
+        // of them, as near as a float comes)
+        xs.extend([999.5, 1000.5, 4_194_304.0, 7_556_000.0, 16_367_173.0 * 2f64.powi(72), f64::from(f32::MAX)]);
+        let xs: Vec<f64> = xs.into_iter().flat_map(|x| [x, -x]).collect();
+        let t = CrowTensor::from_vec(xs.clone(), vec![xs.len()]);
+        for (name, f) in [("sin", CrowTensor::sin as fn(&CrowTensor) -> CrowTensor), ("cos", CrowTensor::cos), ("tan", CrowTensor::tan)] {
+            for ((g, w), x) in f(&t.to_gpu()).to_vec().iter().zip(f(&t).to_vec()).zip(&xs) {
+                assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0), "{name} of {x}: {g} on the GPU, {w} on the CPU");
+            }
+        }
     }
 
     /// The inverse functions answer f32's digits across their domains, at
