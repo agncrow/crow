@@ -1,0 +1,41 @@
+--- What is handed to a call is computed from the left, once, before the call
+--- runs. Compiled, a query's parameter that can fail was computed for its
+--- check, again for its value and again for each piece of its failure
+--- (`look 1` was said five times); and what `revise` hands its function was
+--- computed before the name and the record it revises.
+use db, memory
+
+fn look[n]
+    log['look `n`']
+    if n eq 3
+        return int['three']
+    return int['`n`']
+
+fn text[s]
+    log['statement `s`']
+    return 'select ? as a, ? as b'
+
+book = connect['sqlite://:memory:']
+r = query[book, text['one'], [look[1], look[2]]]
+log[r.a[0], r.b[0]]
+r = query[book, text['two'], [look[3], look[4]]]
+log[r.ok, r.kind]
+r = query[book, text['three'], [look[5], 'plain']]
+log[r.a[0], r.b[0]]
+
+struct Count[n]
+
+fn said[x]
+    log['said `x`']
+    return x
+
+fn named[]
+    log['named']
+    return 'visits'
+
+fn up[c, by, times]
+    c.n = c.n + by * times
+    return c
+
+log[revise[named[], Count[said[1]], up, said[5], said[2]].n]
+log[revise[named[], Count[said[10]], up, said[7], said[1]].n]

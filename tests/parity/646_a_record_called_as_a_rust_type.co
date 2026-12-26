@@ -1,0 +1,23 @@
+--- A record may be called as one of Rust's own types, or as a crate the
+--- compiled program reaches (`bool`, `usize`, `std`): the name is the
+--- program's, printed as it is written. Compiled, the record hid what every
+--- other line of the printed program meant by that name, and nothing was
+--- built (E0072, E0405).
+struct bool[on]
+struct usize[n]
+struct f64[parts]
+struct std[a]
+struct Vec[items]
+
+b = bool[true]
+n = usize[[1, 2]]
+x = f64[[1.5, 2.5]]
+log[b.on, n.n[1] + 1, x.parts[0], 2 gt 1]
+log[b, std['x'], Vec[[1, 2]], x]
+if b.on and std['a'] eq std['a']
+    log[len[Vec[[3, 4]].items], str[2.5], int['7'].ok]
+
+fn flipped[b]
+    return bool[not b.on]
+
+log[flipped[b], [bool[true], flipped[b]]]

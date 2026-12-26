@@ -39,6 +39,13 @@ pub const RUST_TYPE_NAMES: &[&str] = &[
     "Iterator", "IntoIterator", "From", "Into", "ToString", "AsRef", "Send", "Sync", "Sized", "Drop", "Arc", "Rc", "Cow",
 ];
 
+/// Rust's own types, and the crates and the module the compiled program
+/// reaches by a path: a record of the program's called one hid it
+/// (`struct bool[on]` made every truth of the program that record, and
+/// `struct std[a]` every `std::fmt`), and nothing was built. A variable or a
+/// function may be called one: Rust keeps those names apart from types'.
+const RUST_PATH_NAMES: &str = "bool char str f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize std serde serde_json rayon mimalloc tokio tree";
+
 /// Whether the compiled program may not declare a name of the program's as
 /// it is written.
 fn reserved_in_rust(n: &str) -> bool {
@@ -58,7 +65,9 @@ pub fn rename_rust_keywords(stmts: &[Stmt]) -> Option<(Vec<Stmt>, BTreeMap<Strin
     // name, the underscore before its block's suffix — the second loop over
     // `move` had kept it, and the compiled program did not build; Rosetta
     // Code, Latin squares)
-    let reserved: Vec<String> = declared.into_iter().filter(|n| reserved_in_rust(crate::lower::written(n))).collect();
+    let records: BTreeSet<&str> = stmts.iter().filter_map(|s| if let Stmt::StructDecl { name, .. } = s { Some(name.as_str()) } else { None }).collect();
+    let hides_a_path = |n: &str| records.contains(n) && RUST_PATH_NAMES.split(' ').any(|taken| taken == n);
+    let reserved: Vec<String> = declared.into_iter().filter(|n| reserved_in_rust(crate::lower::written(n)) || hides_a_path(n)).collect();
     if reserved.is_empty() {
         return None;
     }
@@ -600,6 +609,19 @@ mod tests {
         assert!(text.contains("callee: Ident(\"where\")"), "the builtin call in another body keeps its name: {}", text);
         assert!(text.contains("Ident(\"type_\")") && text.contains("Assign { name: \"type_\""), "a top-level name is renamed everywhere: {}", text);
         assert_eq!(shown.get("where_").map(String::as_str), Some("where"));
+    }
+
+    /// A record called as one of Rust's own types or as a crate the compiled
+    /// program reaches is renamed; a variable or a function called so is not.
+    #[test]
+    fn a_record_called_as_a_rust_type_is_renamed() {
+        let src = "struct bool[on]\nstruct std[a]\nb = bool[true]\nlog[b.on, std[1].a]\n";
+        let (out, shown) = rename_rust_keywords(&stmts(src)).expect("renames");
+        let text = format!("{:?}", out);
+        assert!(text.contains("StructDecl { name: \"bool_\"") && text.contains("Ident(\"bool_\")"), "{}", text);
+        assert!(text.contains("StructDecl { name: \"std_\"") && text.contains("Ident(\"std_\")"), "{}", text);
+        assert_eq!(shown.get("bool_").map(String::as_str), Some("bool"));
+        assert!(rename_rust_keywords(&stmts("usize = 3\nfn f64[x]\n    return x\n\nlog[f64[usize]]\n")).is_none());
     }
 
     /// The new name never takes one the program already uses; a program

@@ -7,6 +7,15 @@ use super::*;
 /// The moment a reader stamps its answer with.
 const STAMP: &str = "std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)";
 
+/// What a statement is handed: its parameters' texts, the names they are
+/// held by where one of them can fail, and the names of those that can.
+#[derive(Default)]
+struct DbParams {
+    texts: String,
+    bound: String,
+    fallible: Vec<String>,
+}
+
 impl Emitter {
     fn lit_str(e: &Expr) -> Option<&str> {
         match Emitter::raw(e) {
@@ -64,9 +73,13 @@ impl Emitter {
     /// value; a fallible element reports itself before the statement runs.
     /// (Each element is read where it lies, so one the call bound before
     /// its checks is read by that name: a copy is not found among them.)
-    fn db_params(&mut self, params: &[Expr]) -> (String, Vec<String>) {
-        let mut out = Vec::new();
-        let mut fallible = Vec::new();
+    /// Where one can fail, each is computed once, from the left, and held
+    /// by the names in `bound`, which the checks and the statement read: a
+    /// parameter that calls a function had called it once for its check,
+    /// once more for its value and again for each piece of its failure.
+    fn db_params(&mut self, params: &[Expr]) -> DbParams {
+        let mut given = DbParams::default();
+        let mut texts = Vec::new();
         let elems: Vec<&Expr> = params
             .iter()
             .flat_map(|p| match Emitter::raw(p) {
@@ -74,13 +87,26 @@ impl Emitter {
                 other => vec![other],
             })
             .collect();
-        for e in elems {
-            let s = self.expr(e);
+        let list_of_failing = |t: &Ty| matches!(t, Ty::List(item) if item.is_result());
+        let fails = elems.iter().any(|e| {
+            let t = self.tt(e);
+            matches!(t, Ty::Result(_)) || list_of_failing(&t)
+        });
+        for (i, e) in elems.into_iter().enumerate() {
+            if Self::is_empty_list(e) {
+                texts.push("serde_json::Value::Array(vec![])".to_string());
+                continue;
+            }
+            let mut s = self.expr(e);
             let t = self.tt(e);
             let (f, inner) = match t {
                 Ty::Result(i) => (true, *i),
                 o => (false, o),
             };
+            if fails {
+                given.bound.push_str(&format!("let _param{}· = &({}); ", i, s));
+                s = format!("_param{}·", i);
+            }
             let value = if f { format!("({}).value", s) } else { format!("({})", s) };
             // a list parameter whose items can fail (`IN ?` given `[[1.5,
             // px]]`): each item's payload bound, the first that failed the
@@ -90,28 +116,28 @@ impl Emitter {
                 Ty::List(item) if item.is_result() => Some(item.payload().clone()),
                 _ => None,
             };
-            let json = if Self::is_empty_list(e) {
-                "serde_json::Value::Array(vec![])".to_string()
-            } else if matches!(inner, Ty::Tensor(..)) {
+            texts.push(if matches!(inner, Ty::Tensor(..)) {
                 format!("serde_json::json!({}.to_vec().iter().map(|&_f·| if _f·.is_finite() && _f· == (_f· as i64) as f64 {{ serde_json::json!(_f· as i64) }} else {{ serde_json::json!(_f·) }}).collect::<Vec<_>>())", value)
             } else if items_fail.is_some() {
                 format!("serde_json::Value::Array({}.iter().map(|_x·| serde_json::json!(_x·.value)).collect())", value)
             } else {
                 format!("serde_json::json!({})", value)
-            };
-            out.push(json);
+            });
             if f {
-                fallible.push(s.clone());
+                given.fallible.push(s.clone());
             }
             if let Some(item) = items_fail {
-                fallible.push(format!(
-                    "({}).iter().find(|_x·| !_x·.ok).cloned().unwrap_or_else(|| CrowResult {{ ok: true, value: {}, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }})",
+                given.bound.push_str(&format!(
+                    "let _items{}· = ({}).iter().find(|_x·| !_x·.ok).cloned().unwrap_or_else(|| CrowResult {{ ok: true, value: {}, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }}); ",
+                    i,
                     value,
                     item.default_rust_value()
                 ));
+                given.fallible.push(format!("_items{}·", i));
             }
         }
-        (out.join(", "), fallible)
+        given.texts = texts.join(", ");
+        given
     }
 
     /// A statement given a parameter that failed answers the failure, as
@@ -137,18 +163,26 @@ impl Emitter {
 
     fn db_query(&mut self, name: &str, conn: &str, sql: &str, params: &[Expr]) -> String {
         self.needs_serde_json = true;
-        let (p, fallible) = self.db_params(params);
+        let given = self.db_params(params);
         // (a list the program holds is the parameters, as one written in
         // the call is: it had been bound as a single one)
-        let given = match params {
-            [list] if !matches!(Emitter::raw(list), Expr::ListLit(..)) => format!("match {} {{ serde_json::Value::Array(_v·) => _v·, _v· => vec![_v·] }}", p),
-            _ => format!("[{}]", p),
+        let bound = match params {
+            [list] if !matches!(Emitter::raw(list), Expr::ListLit(..)) => format!("match {} {{ serde_json::Value::Array(_v·) => _v·, _v· => vec![_v·] }}", given.texts),
+            _ => format!("[{}]", given.texts),
+        };
+        // (the connection and the statement are computed before what is
+        // handed with them)
+        let (opened, conn, sql) = if given.bound.is_empty() {
+            (String::new(), conn.to_string(), sql.to_string())
+        } else {
+            (format!("let _conn· = &({}); let _sql· = &({}); {}", conn, sql, given.bound), "_conn·".to_string(), "_sql·".to_string())
         };
         let body = format!(
             "{{ match {}.query(&{}, &{}) {{ Ok(_f·) => CrowResult {{ ok: true, value: _f·, reason: String::new(), kind: String::new(), trace: vec![], captured: {} }}, Err(_e·) => CrowResult {{ ok: false, value: crow_runtime::frame::CrowFrame::new(vec![], vec![], vec![]), reason: _e·, kind: \"db\".to_string(), trace: vec![], captured: 0.0 }} }} }}",
-            conn, sql, given, STAMP
+            conn, sql, bound, STAMP
         );
-        self.db_guard(&fallible, "crow_runtime::frame::CrowFrame::new(vec![], vec![], vec![])", body, crate::table::held(name))
+        let run = self.db_guard(&given.fallible, "crow_runtime::frame::CrowFrame::new(vec![], vec![], vec![])", body, crate::table::held(name));
+        if opened.is_empty() { run } else { format!("{{ {}{} }}", opened, run) }
     }
 
     /// `connect[url]`, with a pool, and with the statements the lowering
@@ -427,7 +461,14 @@ impl Emitter {
                 self.needs_crow_runtime = true;
                 let fails = self.fns.get(&fname).is_some_and(|f| matches!(f.ret, Ty::Result(_)));
                 let default = Self::kept(&args[1], &a[1]);
+                // (the name, the record and the rest are computed from the
+                // left, before the lock is taken: the rest had been first)
                 let mut captures = String::new();
+                let mut first = (format!("&*({})", a[0]), default);
+                if n > 3 {
+                    captures = format!("let _name· = {}; let _default· = {}; ", first.0, first.1);
+                    first = ("_name·".to_string(), "_default·".to_string());
+                }
                 let mut handed = vec!["_held·".to_string()];
                 for (i, x) in a.iter().enumerate().skip(3) {
                     captures.push_str(&format!("let __r{} = ({}).clone(); ", i, x));
@@ -440,10 +481,10 @@ impl Emitter {
                     format!("let _v· = {}; (Some(_v·.clone()), _v·)", call)
                 };
                 format!(
-                    "{{ {}crow_runtime::memory::revise(&*({}), {}, {}, |_held·| {{ {} }}).unwrap_or_else(|e| crow_stop({}, e)) }}",
+                    "{{ {}crow_runtime::memory::revise({}, {}, {}, |_held·| {{ {} }}).unwrap_or_else(|e| crow_stop({}, e)) }}",
                     captures,
-                    a[0],
-                    default,
+                    first.0,
+                    first.1,
                     fails,
                     kept,
                     self.line_now()
