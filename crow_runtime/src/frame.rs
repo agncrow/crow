@@ -962,9 +962,10 @@ fn bool_text(s: &str) -> Option<bool> {
 }
 
 /// The text of a cell as a CSV field: quoted where it holds a comma, a
-/// quote (written twice inside) or a line break, as it is read back.
+/// quote (written twice inside) or a line break, or has a blank at either
+/// end (a field not in quotes is trimmed), as it is read back.
 fn csv_field(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains([',', '"', '\n', '\r']) {
+    if text.contains([',', '"', '\n', '\r']) || text.trim().len() < text.len() {
         std::borrow::Cow::Owned(format!("\"{}\"", text.replace('"', "\"\"")))
     } else {
         std::borrow::Cow::Borrowed(text)
@@ -2466,6 +2467,10 @@ impl CrowFrame {
                     let s = cs.offsets[row] as usize;
                     let e = cs.offsets[row + 1] as usize;
                     out.extend_from_slice(&cs.buf[s..e]);
+                    // (the one cell of a row, missing: the line it would be
+                    // is blank, which is no row to `load`; pandas writes
+                    // these quotes too)
+                    if ncols == 1 && s == e { out.extend_from_slice(b"\"\""); }
                 }
                 out.push(b'\n');
             }
@@ -3210,6 +3215,23 @@ mod inference_tests {
         assert!(matches!(f.data[2].as_ref(), Column::Str(v) if &v[150] == "2.5" && &v[151] == "x"));
         // a column with no cell at all is text, as it was
         assert!(matches!(f.data[3].as_ref(), Column::Str(_)) && f.validity[3].iter().all(|v| !*v));
+    }
+
+    /// What `save` writes as CSV `load` reads back: text with a blank at
+    /// either end, a column's name with one, and a frame of one column with
+    /// a missing cell, whose row had been a blank line and was lost
+    #[test]
+    fn a_frame_saved_as_csv_reads_back() {
+        let trip = |f: &CrowFrame| csv_frame(&f.to_csv().unwrap_or_else(|e| panic!("{}", e))).unwrap_or_else(|e| panic!("{}", e));
+        let f = CrowFrame::new(
+            vec![" name ".into(), "n".into()],
+            vec![Column::strs(vec![" lead".into(), "trail ".into(), "\ttab".into(), "a, b".into(), "q\"q".into(), "plain".into()]), Column::Int(vec![1, 2, 3, 4, 5, 6])],
+            vec![vec![true; 6], vec![true; 6]],
+        );
+        assert_eq!(trip(&f), f);
+        let one = CrowFrame::new(vec!["x".into()], vec![Column::Int(vec![1, 0, 3])], vec![vec![true, false, true]]);
+        assert_eq!(trip(&one), one);
+        assert_eq!(one.to_csv().unwrap(), "x\n1\n\"\"\n3\n");
     }
 }
 
