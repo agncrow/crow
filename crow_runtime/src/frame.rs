@@ -2122,11 +2122,15 @@ fn aggregate_by_groups(name: &str, col: &Column, valid: &Validity, group_ids: &[
         }
         AggFn::Sum => match col {
             Column::Int(d) => {
-                let mut sums = vec![0i64; ngroups];
+                // (added past 64 bits, so that a sum the column cannot hold
+                // is refused, as a window's is: it had wrapped round, two
+                // large cells adding to a negative number)
+                let mut sums = vec![0i128; ngroups];
                 for (row, g) in rows {
-                    sums[g] = sums[g].wrapping_add(d[row]);
+                    sums[g] += i128::from(d[row]);
                 }
-                Ok((Column::Int(sums), vec![true; ngroups]))
+                let held = |sum: &i128| i64::try_from(*sum).map_err(|_| format!("group: a sum of column '{}' past 64 bits ({}), which a column of ints does not hold", name, sum));
+                Ok((Column::Int(sums.iter().map(held).collect::<Result<_, _>>()?), vec![true; ngroups]))
             }
             Column::Bool(d) => {
                 let mut sums = vec![0i64; ngroups];
@@ -3164,6 +3168,18 @@ mod numbers_tests {
         let f = Column::Float(vec![9_223_372_036_854_775_808.0, -9_223_372_036_854_775_808.0, 9_007_199_254_740_992.0, 2.0]);
         let shown: Vec<String> = (0..4).map(|i| f.fmt_cell(i, true)).collect();
         assert_eq!(shown, vec!["9223372036854776000", "-9223372036854775808", "9007199254740992", "2"]);
+    }
+
+    /// A group's sum over ints past 64 bits is refused, as a window's is
+    /// (it had wrapped to a negative number)
+    #[test]
+    fn a_groups_sum_past_64_bits_is_refused() {
+        let f = CrowFrame::new(vec!["k".into(), "x".into()], vec![Column::strs(vec!["a".into(), "a".into(), "b".into()]), Column::Int(vec![i64::MAX, 1, 5])], vec![vec![true; 3], vec![true; 3]]);
+        let sum = |f: &CrowFrame| crate::frames::group(f, "k", &[&["x".to_string(), "sum".to_string()]]);
+        assert_eq!(sum(&f).unwrap_err(), "group: a sum of column 'x' past 64 bits (9223372036854775808), which a column of ints does not hold");
+        // a sum that passes them on the way and comes back is the sum
+        let back = CrowFrame::new(vec!["k".into(), "x".into()], vec![Column::strs(vec!["a".into(); 3]), Column::Int(vec![i64::MAX, 1, -1])], vec![vec![true; 3], vec![true; 3]]);
+        assert!(matches!(sum(&back).unwrap().data[1].as_ref(), Column::Int(v) if v == &vec![i64::MAX]));
     }
 }
 
