@@ -416,7 +416,20 @@ pub fn where_(cond: &CrowTensor, a: &CrowTensor, b: &CrowTensor) -> Result<CrowT
     if cond.len() != a.len() || cond.len() != b.len() {
         return Err(format!("where: cond, a and b must be one length, got {}, {} and {}", cond.len(), a.len(), b.len()));
     }
-    Ok(cond.where_cond(a, b))
+    let picked = cond.where_cond(a, b);
+    // the shape the three broadcast to, which the program is compiled with:
+    // a mask of no rows does not hold how long they would be, so a and b say
+    // (`where[z lt 1.0, z, z]` of zeros[0, 3] had lost its columns). Shapes
+    // that do not broadcast, or do to more numbers, leave the condition's
+    let mut shape = if cond.is_empty() { a.shape().to_vec() } else { cond.shape().to_vec() };
+    for t in [a, b] {
+        if CrowTensor::meets_shapes(&shape, t.shape(), "where").is_err() {
+            return Ok(picked);
+        }
+        shape = CrowTensor::broadcast_shape(&shape, t.shape());
+    }
+    let same = picked.shape() == shape || CrowTensor::numel(&shape) != picked.len();
+    Ok(if same { picked } else { picked.reshape(shape) })
 }
 
 /// `reshape[t, d1, d2, …]`: the same values in a new shape of as many.
@@ -1089,6 +1102,23 @@ mod tests {
         assert!(solve_sparse(&s, &CrowTensor::zeros(vec![n as usize])).is_err_and(|e| e.starts_with("solve: a size too large to hold")));
         let small = sparse_coo(&CrowTensor::from_vec(vec![1.0], vec![1]), &CrowTensor::from_vec(vec![0.0], vec![1]), &CrowTensor::from_vec(vec![7.0], vec![1]), &CrowTensor::from_vec(vec![2.0, 3.0], vec![2])).expect("one entry");
         assert_eq!(dense(&small).map(|t| (t.shape().to_vec(), t.to_vec())), Ok((vec![2, 3], vec![0.0, 0.0, 0.0, 7.0, 0.0, 0.0])));
+    }
+
+    /// `where` answers the shape its three broadcast to, the shape the
+    /// program is compiled with: a mask of no rows does not hold how long
+    /// they would be, so the tensors say.
+    #[test]
+    fn where_answers_the_shape_its_three_meet_in() {
+        let t = |shape: &[usize]| CrowTensor::from_vec((0..shape.iter().product::<usize>()).map(|i| i as f64).collect(), shape.to_vec());
+        let shape = |c: &[usize], a: &[usize], b: &[usize]| where_(&t(c), &t(a), &t(b)).map(|r| r.shape().to_vec());
+        assert_eq!(shape(&[0, 0], &[0, 3], &[0, 3]), Ok(vec![0, 3]));
+        assert_eq!(shape(&[0], &[0, 3], &[0, 3]), Ok(vec![0, 3]));
+        assert_eq!(shape(&[2, 0], &[2, 0, 5], &[2, 0, 5]), Ok(vec![2, 0, 5]));
+        assert_eq!(shape(&[2, 3], &[2, 3], &[2, 3]), Ok(vec![2, 3]));
+        assert_eq!(shape(&[3], &[1, 3], &[1, 3]), Ok(vec![1, 3]));
+        assert_eq!(shape(&[4], &[2, 2], &[2, 2]), Ok(vec![4]));
+        assert_eq!(shape(&[3, 1], &[3], &[3]), Ok(vec![3, 1]));
+        assert_eq!(shape(&[3], &[2], &[3]), Err("where: cond, a and b must be one length, got 3, 2 and 3".to_string()));
     }
 
     #[test]

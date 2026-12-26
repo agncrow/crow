@@ -1,0 +1,14 @@
+--- `where` over a tensor of no numbers answers that tensor's shape: its
+--- mask is a list of no rows, which does not hold how long they would be
+--- (the shape had been [0] interpreted and [0, 0] compiled).
+use math
+z = zeros[0, 3]
+log[where[z lt 1.0, z, z].shape, (z .* z).shape]
+w = where[z gt 0.0, z + 1.0, z]
+log[transpose[w].shape, sum[w]]
+e = zeros[2, 0]
+log[where[e eq 0.0, e, e].shape]
+fn held[x]
+    return where[x gt 0.0, x, x * 0.0]
+log[held[zeros[0, 4]].shape]
+log[held[[[1.0, -1.0], [0.0, 2.0]]]]

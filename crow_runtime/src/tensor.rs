@@ -1086,7 +1086,7 @@ impl CrowTensor {
 
     /// Compute broadcast-compatible output shape.
     #[expect(clippy::panic, reason = "an invariant, never a user's argument: every caller checks `meets` first — try_elementwise for the operators, the math, nn and special entry points for the builtins (docs/bug-classes.md §3)")]
-    fn broadcast_shape(a: &[usize], b: &[usize]) -> Vec<usize> {
+    pub(crate) fn broadcast_shape(a: &[usize], b: &[usize]) -> Vec<usize> {
         let max_ndim = a.len().max(b.len());
         let mut out = Vec::with_capacity(max_ndim);
         for i in 0..max_ndim {
