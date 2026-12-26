@@ -3,7 +3,9 @@
 //! mailer's user and password, the envelope, the message with its dots
 //! stuffed, QUIT — against a server this test runs, in both modes; a
 //! recipient the server refuses is the reason, so is an address that is
-//! none; a server that offers STARTTLS is asked to start it.
+//! none, or a line break in one or in a subject, where a header or a
+//! command of the writer's would begin; a server that offers STARTTLS is
+//! asked to start it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::Command;
@@ -81,9 +83,13 @@ log[bad.ok]
 log[bad.reason]
 odd = mail[m, 'nobody', 'Hi', 'x']
 log[odd.reason]
+more = mail[m, 'bob@example.com', 'Hi\\r\\nBcc: eve@example.com', 'x']
+log[more.reason]
+sly = mail[m, 'bob@example.com>\\r\\nDATA', 'Hi', 'x']
+log[sly.ok]
 ";
 
-const SAID: &str = "<mailer:127.0.0.1>\ntrue\nfalse\nmail to nobody@example.com failed: the server answered 550 no such user at RCPT TO\nmail to nobody failed: 'nobody' is no address (name@host)\n";
+const SAID: &str = "<mailer:127.0.0.1>\ntrue\nfalse\nmail to nobody@example.com failed: the server answered 550 no such user at RCPT TO\nmail to nobody failed: 'nobody' is no address (name@host)\nmail to bob@example.com failed: its subject has a line break, which would end it there\nfalse\n";
 
 #[test]
 fn a_message_is_sent_through_smtp_in_both_modes() {

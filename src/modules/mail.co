@@ -10,12 +10,16 @@
 --- and tests/smtp_server.rs runs it against a server in both modes.
 use sys
 
---- whether text is an address: a name, one `@`, a host
+--- whether text is an address: a name, one `@`, a host, and nothing that
+--- would end it in a command or a header (a line break, a bracket)
 fn _addressed[candidate]
     parts = split[candidate, '@']
     if len[parts] ne 2
         return false
-    return len[parts[0]] gt 0 and len[parts[1]] gt 0 and len[split[candidate, ' ']] eq 1
+    for mark in [' ', '\t', '\r', '\n', '<', '>']
+        if mark in candidate
+            return false
+    return len[parts[0]] gt 0 and len[parts[1]] gt 0
 
 --- a reply read whole: its lines until the one that ends it (a space
 --- after the code); the code is the answer's status, the last line's
@@ -129,6 +133,8 @@ fn mail[mailer, to, subject, body]
         return error['mail to `to` failed: \'`to`\' is no address (name@host)', 'mail']
     if not _addressed[user]
         return error['mail to `to` failed: the mailer\'s user \'`user`\' is no address (name@host)', 'mail']
+    if '\r' in subject or '\n' in subject
+        return error['mail to `to` failed: its subject has a line break, which would end it there', 'mail']
     tls = port eq 465
     patience = 30.0
     s = open[host, port, tls, patience]
@@ -201,6 +207,8 @@ fn mail[mailer, to, subject, body]
 --- word; base64 wraps; a date reads as RFC 5322 writes it
 test a_message_is_written_as_smtp_wants_it[]
     assert[_addressed['ada@example.com'] and not _addressed['nobody'] and not _addressed['a b@c'] and not _addressed['@x']]
+    --- (nothing that ends it where a command or a header holds it)
+    assert[not _addressed['ada@x>\r\nDATA'] and not _addressed['ada@x\n'] and not _addressed['<ada@x>'] and not _addressed['ada\t@x']]
     assert[_stuffed['one\n.two\n\nthree'] eq 'one\r\n..two\r\n\r\nthree\r\n.']
     assert[_stuffed['.first'] eq '..first\r\n.']
     assert[_subject_line['Hello'] eq 'Hello']
