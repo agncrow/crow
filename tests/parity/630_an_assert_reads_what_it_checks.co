@@ -1,0 +1,17 @@
+--- `assert[s eq 'abc']` reads what it checks, and the program goes on using
+--- it: compiled, a local compared in an `assert` was moved into the check, and
+--- the next line that read it did not build.
+
+struct P[a]
+
+fn run[]
+    s = 'abc'
+    xs = ['a', 'b']
+    m = map[a = 'x']
+    p = P['q']
+    assert[s eq 'abc']
+    assert[xs eq ['a', 'b']]
+    assert[m eq map[a = 'x']]
+    assert[p eq P['q']]
+    log[s, xs, m, p]
+run[]

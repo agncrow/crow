@@ -1,0 +1,15 @@
+--- Two masks joined with `and` or `or` are joined truth by truth, so they are
+--- one shape. Compiled, a mask of three beside one of two had answered one of
+--- two — the shorter's length, a wrong answer; both modes stop, naming the two.
+use math
+
+a = [1, 2, 3] gt 1
+b = [3, 2, 1] gt 1
+log[a and b]
+log[a or b]
+rows = tensor[[[1.0, 2.0], [3.0, 4.0]]] gt 1.5
+log[rows and rows]
+built = push[push[[], true], false]
+log[built and built]
+log[built or push[push[[], false], false]]
+log[push[built, true] and built]

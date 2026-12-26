@@ -571,7 +571,10 @@ impl Emitter {
             "assert" if n == 1 && matches!(&args[0], Expr::Binary { op, ty: Ty::Bool, .. } if matches!(op.as_str(), "eq" | "ne" | "gt" | "lt" | "gte" | "lte")) => {
                 let Expr::Binary { op, l, r, .. } = &args[0] else { unreachable!() };
                 self.needs_crow_runtime = true;
-                let (ls, rs) = (self.expr(l), self.expr(r));
+                // (each side the assert's own: a local's list or text had
+                // been moved into it, and read again after the assert the
+                // program did not build, E0382; parity 630)
+                let (ls, rs) = (self.owned_expr(l), self.owned_expr(r));
                 self.push_scope();
                 self.declare("_al·", self.tt(l));
                 self.declare("_ar·", self.tt(r));

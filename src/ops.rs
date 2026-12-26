@@ -357,6 +357,10 @@ pub fn equality_values(
         (Value::NumArray(t), s) | (s, Value::NumArray(t)) if is_scalar(s) => tensor_mask(t, cmp, s),
         (Value::Json(a), Value::Json(b)) => mask::json_pair(cmp, a, b).map(answer),
         (Value::Json(j), v) | (v, Value::Json(j)) if is_scalar(v) => mask::json_holds(cmp, j, mask_cell(v)).map(answer),
+        // (a list, a map or a record the program built, as its JSON: one
+        // of another kind had answered `false`, where a scalar stops)
+        (Value::Json(a), _) => mask::json_pair(cmp, a, &crate::builtins::crow_to_json("", right)?).map(answer),
+        (_, Value::Json(b)) => mask::json_pair(cmp, &crate::builtins::crow_to_json("", left)?, b).map(answer),
         // two ints exactly, as the compiled program compares them (a cell
         // is a float: past 2^53 two ints had compared equal)
         (Value::Int(a), Value::Int(b)) => Ok(answer((a == b) != negate)),
@@ -513,15 +517,7 @@ pub fn logical_values(
 ) -> Result<CrowValue, String> {
     match (&left.value, &right.value) {
         // (masks of any depth: a matrix's are its rows of bools)
-        (Value::Array(a), Value::Array(b)) => {
-            if a.len() != b.len() && !a.iter().chain(b.iter()).any(|x| matches!(x.value, Value::Array(_))) {
-                return Err(format!(
-                    "boolean arrays have different lengths ({} vs {})",
-                    a.len(), b.len()
-                ));
-            }
-            truths_with(a, b, &op).map(CrowValue::ok)
-        }
+        (Value::Array(a), Value::Array(b)) => truths_with(a, b, &op).map(CrowValue::ok),
         (Value::Array(a), _) => {
             let s = is_truthy(right);
             Ok(CrowValue::ok(truths_each(a, &|x| op(x, s))))
@@ -647,7 +643,7 @@ fn truths_each(items: &[CrowValue], f: &dyn Fn(bool) -> bool) -> Value {
 /// program's `crow_runtime::mask::joined` words for one of another shape).
 fn truths_with(a: &[CrowValue], b: &[CrowValue], f: &dyn Fn(bool, bool) -> bool) -> Result<Value, String> {
     if a.len() != b.len() {
-        return Err(format!("masks of {} and {} items are joined truth by truth: they must be one shape", a.len(), b.len()));
+        return Err(crow_runtime::mask::two_shapes(a.len(), b.len()));
     }
     let mut out = Vec::with_capacity(a.len());
     for (x, y) in a.iter().zip(b.iter()) {

@@ -256,20 +256,46 @@ pub fn json_holds(cmp: Cmp, j: &serde_json::Value, value: Cell) -> Result<bool, 
     }
 }
 
-/// `eq` or `ne` of two parsed values: two lists or two maps compared whole
-/// as JSON, two of one kind as two values are, two of different kinds the
-/// reason; JSON's null equals nothing, not even another null.
+/// A comparison of two parsed values, or of one and a list, a map or a
+/// record the program built, given as its JSON: two lists or two maps are
+/// equal whole (`same`), two of one kind compare as two values do, and two
+/// of different kinds, or an order of two lists, are the reason. JSON's
+/// null equals nothing, not even another null. (An order of two parsed
+/// lists had answered whether they were equal.)
 pub fn json_pair(cmp: Cmp, a: &serde_json::Value, b: &serde_json::Value) -> Result<bool, String> {
     use serde_json::Value as J;
-    let eq = match (a, b) {
-        (J::Null, _) | (_, J::Null) => false,
-        (J::Array(_), J::Array(_)) | (J::Object(_), J::Object(_)) => a == b,
+    match (a, b) {
+        (J::Null, _) | (_, J::Null) => Ok(cmp == Cmp::Ne),
+        (J::Array(_), J::Array(_)) | (J::Object(_), J::Object(_)) if !cmp.orders() => Ok(same(a, b) == (cmp == Cmp::Eq)),
+        (J::Number(x), J::Number(y)) => Ok(cmp.of(number_order(x, y))),
         _ => match (json_cell(a), json_cell(b)) {
-            (Some(x), Some(y)) => return holds(cmp, x, true, y),
-            _ => false,
+            (Some(x), Some(y)) => holds(cmp, x, true, y),
+            _ => Ok(cmp == Cmp::Ne),
         },
-    };
-    Ok(eq != (cmp == Cmp::Ne))
+    }
+}
+
+/// Two JSON numbers in order: two whole ones exactly — read as floats, two
+/// past 2^53 had compared equal — and any other two as floats.
+fn number_order(a: &serde_json::Number, b: &serde_json::Number) -> Option<Ordering> {
+    let whole = |n: &serde_json::Number| n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from));
+    match (whole(a), whole(b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+/// Whether two JSON values are equal as the Crow values they are read as:
+/// numbers by value (`[1]` and `[1.0]` had not been equal, where `1` and
+/// `1.0` were), a list item by item, a map entry by entry.
+fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    match (a, b) {
+        (J::Number(x), J::Number(y)) => number_order(x, y) == Some(Ordering::Equal),
+        (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
+        (J::Object(x), J::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w))),
+        _ => a == b,
+    }
 }
 
 /// A list's mask: each item compared with the value.
@@ -618,7 +644,7 @@ impl<T: Truths> Truths for Vec<T> {
     }
     fn with(&self, other: &Self, f: &dyn Fn(bool, bool) -> bool) -> Result<Self, String> {
         if self.len() != other.len() {
-            return Err(format!("masks of {} and {} items are joined truth by truth: they must be one shape", self.len(), other.len()));
+            return Err(two_shapes(self.len(), other.len()));
         }
         self.iter().zip(other).map(|(a, b)| a.with(b, f)).collect()
     }
@@ -637,9 +663,26 @@ pub fn negated<T: Truths>(m: &T) -> T {
     m.each(&|b| !b)
 }
 
+/// The reason two masks of two shapes are not joined.
+pub fn two_shapes(a: usize, b: usize) -> String {
+    format!("masks of {} and {} items are joined truth by truth: they must be one shape", a, b)
+}
+
 /// `and`/`or` of two masks of one shape, or the reason.
 pub fn joined<T: Truths>(a: &T, b: &T, both: bool) -> Result<T, String> {
     a.with(b, &|x, y| if both { x && y } else { x || y })
+}
+
+/// `joined` of two masks of one axis, a list of truths each: the mask of a
+/// frame's rows, joined in one loop the machine takes several items of at a
+/// time. (The compiled program had joined the items both lists have and
+/// dropped the rest, where the interpreter stopped.)
+pub fn joined_list(a: &[bool], b: &[bool], both: bool) -> Result<Vec<bool>, String> {
+    if a.len() != b.len() {
+        return Err(two_shapes(a.len(), b.len()));
+    }
+    let pairs = a.iter().zip(b);
+    Ok(if both { pairs.map(|(x, y)| x & y).collect() } else { pairs.map(|(x, y)| x | y).collect() })
 }
 
 /// `and`/`or` of a mask and one bool: each truth joined with it.
@@ -933,6 +976,33 @@ mod tests {
         assert_eq!(json_pair(Cmp::Eq, &j("[1, {\"a\": 2}]"), &j("[1, {\"a\": 2}]")), Ok(true));
         assert_eq!(json_pair(Cmp::Ne, &j("null"), &j("null")), Ok(true));
         assert_eq!(json_pair(Cmp::Eq, &j("\"1\""), &j("1")), Err("eq compares values of one kind, not text with a number".to_string()));
+    }
+
+    /// Two parsed lists or maps are equal whole, their numbers by value,
+    /// and have no order; whole numbers compare exactly past 2^53.
+    #[test]
+    fn two_parsed_values_compare_whole_and_exactly() {
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).expect("json");
+        let eq = |a: &str, b: &str| json_pair(Cmp::Eq, &j(a), &j(b));
+        assert_eq!(eq("[1, 2]", "[1.0, 2.0]"), Ok(true));
+        assert_eq!(eq("{\"a\": [1, {\"b\": 2}]}", "{\"a\": [1.0, {\"b\": 2.0}]}"), Ok(true));
+        assert_eq!((eq("[1, 2]", "[1]"), eq("[1, 2]", "[2, 1]"), eq("{\"a\": 1}", "{\"b\": 1}")), (Ok(false), Ok(false), Ok(false)));
+        assert_eq!(json_pair(Cmp::Ne, &j("[1]"), &j("[1.0]")), Ok(false));
+        assert_eq!(eq("9007199254740993", "9007199254740992"), Ok(false));
+        assert_eq!(eq("[18446744073709551615]", "[18446744073709551614]"), Ok(false));
+        assert_eq!(json_pair(Cmp::Gt, &j("9007199254740993"), &j("9007199254740992")), Ok(true));
+        assert_eq!(json_pair(Cmp::Lt, &j("1.5"), &j("2")), Ok(true));
+        assert_eq!(json_pair(Cmp::Gt, &j("[1]"), &j("[1]")), Err("gt compares numbers with numbers or text with text, not a list with a list".to_string()));
+        assert_eq!(eq("[1]", "{\"a\": 1}"), Err("eq compares values of one kind, not a list with a map".to_string()));
+    }
+
+    #[test]
+    fn masks_of_two_lengths_are_not_joined() {
+        assert_eq!(joined_list(&[true, true, false], &[true, false, false], true), Ok(vec![true, false, false]));
+        assert_eq!(joined_list(&[true, true, false], &[true, false, false], false), Ok(vec![true, true, false]));
+        let words = "masks of 3 and 2 items are joined truth by truth: they must be one shape".to_string();
+        assert_eq!(joined_list(&[true, true, false], &[true, false], true), Err(words.clone()));
+        assert_eq!(joined(&vec![true, true, false], &vec![true, false], false), Err(words));
     }
 
     #[test]

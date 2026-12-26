@@ -4,32 +4,31 @@ use super::*;
 
 /// A string as a Rust literal: `"…".to_string()`.
 pub(crate) fn rust_str_lit(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    format!("\"{}\".to_string()", out)
+    format!("\"{}\".to_string()", escaped(s, false))
 }
 
 /// A string as a format string piece: braces doubled, escapes kept.
 fn fmt_piece(s: &str) -> String {
+    escaped(s, true)
+}
+
+/// Text as it stands between a Rust literal's quotes, a format string's
+/// braces doubled. A character that turns the direction text is shown in
+/// is written by its number: rustc refuses one bare in a literal, and a
+/// program whose text held one (a name in Hebrew beside one in English,
+/// marked as word processors mark them) had not built (parity 625).
+fn escaped(s: &str, format: bool) -> String {
     let mut out = String::new();
     for ch in s.chars() {
         match ch {
-            '{' => out.push_str("{{"),
-            '}' => out.push_str("}}"),
+            '{' if format => out.push_str("{{"),
+            '}' if format => out.push_str("}}"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\r' => out.push_str("\\r"),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
             c => out.push(c),
         }
     }
@@ -669,8 +668,10 @@ impl Emitter {
             if let Some(s) = self.optbox_comparison(left, op, right) {
                 return s;
             }
-            // a slice of text compared, where it lies (texts.rs)
-            if let Some(s) = self.slice_compared(left, right).or_else(|| self.slice_compared(right, left)) {
+            // a slice of text compared, where it lies (texts.rs); one written
+            // second only where no run can tell it is read before the first
+            let first = crate::ir::quiet(left) || matches!(right, Expr::Call { args, .. } if args.iter().all(crate::ir::quiet));
+            if let Some(s) = self.slice_compared(left, right).or_else(|| if first { self.slice_compared(right, left) } else { None }) {
                 return if op == "ne" { format!("!{}", s) } else { s };
             }
             // a character of text compared, where it lies (the other side
@@ -805,7 +806,7 @@ impl Emitter {
                         format!("{{ let _s·: bool = {}; crow_runtime::mask::joined_with(&({}), _s·, {}) }}", l_val, r_val, both)
                     }
                 }
-                _ if matches!(op, "and" | "or") && bool_list(&lti) && bool_list(&rti) => format!("({}).iter().zip(({}).iter()).map(|(_a·, _b·)| *_a· {} *_b·).collect::<Vec<bool>>()", l_val, r_val, op_str),
+                _ if matches!(op, "and" | "or") && bool_list(&lti) && bool_list(&rti) => self.masks_joined(op, &l_val, &r_val),
                 _ if matches!(op, "and" | "or") && lti == Ty::Bool && bool_list(&rti) => format!("{{ let _s·: bool = {}; ({}).iter().map(|_b·| _s· {} *_b·).collect::<Vec<bool>>() }}", l_val, r_val, op_str),
                 _ if matches!(op, "and" | "or") && bool_list(&lti) && rti == Ty::Bool => format!("{{ let _m· = &({}); let _s·: bool = {}; _m·.iter().map(|_a·| *_a· {} _s·).collect::<Vec<bool>>() }}", l_val, r_val, op_str),
                 _ if matches!(op, "eq" | "ne") && Self::numbers_mix(&lti, &rti) => {
@@ -897,7 +898,7 @@ impl Emitter {
             return format!("{{ let _s·: bool = {}; crow_runtime::mask::joined_with(&({}), _s·, {}) }}", l, r, both);
         }
         if matches!(op, "and" | "or") && bool_list(&lti) && bool_list(&rti) {
-            return format!("{}.iter().zip({}.iter()).map(|(_a·, _b·)| *_a· {} *_b·).collect::<Vec<bool>>()", l, r, op_str);
+            return self.masks_joined(op, &l, &r);
         }
         // (a bool joined with a mask joins each item, as the interpreter
         // does: `true and f.on` had not built — crow check --self)
@@ -951,17 +952,28 @@ impl Emitter {
     /// or back, or the program stops on the line where it lies past the
     /// moments one holds (the interpreter's ops call the same function).
     fn moment_op(&self, op: &str, l: &str, lti: &Ty, r: &str, rti: &Ty) -> Option<String> {
-        let secs = |t: &Ty| matches!(t, Ty::Int | Ty::Float | Ty::Big);
-        let (t, s, f, sty) = match (op, lti, rti) {
-            ("add", Ty::Moment, s) if secs(s) => (l, r, "plus", s),
-            ("add", s, Ty::Moment) if secs(s) => (r, l, "plus", s),
-            ("sub", Ty::Moment, s) if secs(s) => (l, r, "less", s),
-            _ => return None,
-        };
         // (a growing int's seconds as a float, as the interpreter reads them:
         // `t + int[text]` had not built)
-        let s = if matches!(sty, Ty::Big) { format!("crow_runtime::int::float_of(&({}))", s) } else { format!("({}) as f64", s) };
-        Some(format!("crow_runtime::moments::{}(&({}), {}){}", f, t, s, self.or_stop()))
+        let secs = |s: &str, t: &Ty| match t {
+            Ty::Int | Ty::Float => Some(format!("({}) as f64", s)),
+            Ty::Big => Some(format!("crow_runtime::int::float_of(&({}))", s)),
+            _ => None,
+        };
+        Some(match (op, lti, rti) {
+            ("add", Ty::Moment, t) => format!("crow_runtime::moments::plus(&({}), {}){}", l, secs(r, t)?, self.or_stop()),
+            ("sub", Ty::Moment, t) => format!("crow_runtime::moments::less(&({}), {}){}", l, secs(r, t)?, self.or_stop()),
+            // (the seconds written first are computed first: `wait[] + t[]`
+            // had run `t` before `wait` compiled; parity 627)
+            ("add", t, Ty::Moment) => format!("{{ let _s· = {}; crow_runtime::moments::plus(&({}), _s·){} }}", secs(l, t)?, r, self.or_stop()),
+            _ => return None,
+        })
+    }
+
+    /// `and`/`or` of two masks of one axis, in the runtime's one loop: two
+    /// of different lengths stop the program, as they do interpreted (the
+    /// longer one's last items had been dropped; parity 628).
+    fn masks_joined(&self, op: &str, l: &str, r: &str) -> String {
+        format!("crow_runtime::mask::joined_list(&({}), &({}), {}){}", l, r, op == "and", self.or_stop())
     }
 
     /// Arithmetic and comparison with a tensor on either side, as the
@@ -1019,15 +1031,17 @@ impl Emitter {
                 // closure's number named as the emitter's own: named `x`,
                 // a program's `t .^ x` raised each number to itself)
                 "elempow" => format!("{{ let _l· = &({}); let _p· = ({}) as f64; _l·.map(|_x·| _x·.powf(_p·)) }}", l, r),
-                // (a mask of the tensor's shape: a matrix's, its rows)
+                // (a mask of the tensor's shape: a matrix's, its rows; the
+                // tensor first, then the number, as they are written: the
+                // number's effects had come before the tensor's; parity 627)
                 _ if cmp && lti.mask_of().truths_depth() >= 2 => format!(
-                    "{{ let _s· = {} as f64; let _t· = &({}); let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| _v· {} _s·).collect(); crow_runtime::mask::shaped::<{}>(_f·, _t·.shape()) }}",
-                    r,
+                    "{{ let _t· = &({}); let _s· = {} as f64; let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| _v· {} _s·).collect(); crow_runtime::mask::shaped::<{}>(_f·, _t·.shape()) }}",
                     l,
+                    r,
                     op_str,
                     Self::truths_type(lti.mask_of().truths_depth())
                 ),
-                _ if cmp => format!("{{ let _s· = {} as f64; {}.to_vec().iter().map(|&_v·| _v· {} _s·).collect::<Vec<bool>>() }}", r, l, op_str),
+                _ if cmp => format!("{{ let _t· = &({}); let _s· = {} as f64; _t·.to_vec().iter().map(|&_v·| _v· {} _s·).collect::<Vec<bool>>() }}", l, r, op_str),
                 _ => format!("{} {} {}", l, op_str, r),
             });
         }
@@ -1044,15 +1058,19 @@ impl Emitter {
             if cmp {
                 return Some(format!("{{ let _s· = {} as f64; {}.to_vec().iter().map(|&_v·| _s· {} _v·).collect::<Vec<bool>>() }}", l, r, op_str));
             }
-            return Some(match op {
-                "add" => format!("{}.add_scalar({} as f64)", r, l),
-                "sub" => format!("({}).neg().add_scalar({} as f64)", r, l),
-                "mul" | "elemmul" => format!("{}.mul_scalar({} as f64)", r, l),
-                "div" | "elemdiv" => format!("{}.scalar_div({} as f64)", r, l),
+            // (the number written first is computed first, then the tensor
+            // whose method takes it: the tensor's effects had come first;
+            // parity 627)
+            let done = match op {
+                "add" => format!("({}).add_scalar(_s·)", r),
+                "sub" => format!("({}).neg().add_scalar(_s·)", r),
+                "mul" | "elemmul" => format!("({}).mul_scalar(_s·)", r),
+                "div" | "elemdiv" => format!("({}).scalar_div(_s·)", r),
                 // (a number raised to each of the tensor's numbers)
-                "elempow" => format!("{{ let _s· = {} as f64; {}.map(|x| _s·.powf(x)) }}", l, r),
-                _ => format!("{} {} {}", l, op_str, r),
-            });
+                "elempow" => format!("({}).map(|_x·| _s·.powf(_x·))", r),
+                _ => return Some(format!("{} {} {}", l, op_str, r)),
+            };
+            return Some(format!("{{ let _s· = {} as f64; {} }}", l, done));
         }
         None
     }
@@ -1134,10 +1152,15 @@ impl Emitter {
         // (a moment too: a loaded column typed by its uses met a cell of a
         // column nothing typed, and the compiled program had not built)
         let cell = |t: &Ty| matches!(t, Ty::Int | Ty::Float | Ty::Str | Ty::Markup | Ty::Bool | Ty::Moment);
+        let whole = |t: &Ty| matches!(t, Ty::List(_) | Ty::Tensor(..) | Ty::Map(..) | Ty::Record(_) | Ty::Frame(_)) && !cmp.orders();
         let call = match (lt, rt) {
             (Ty::Json, Ty::Json) => format!("crow_runtime::mask::json_pair(crow_runtime::mask::Cmp::{:?}, _l·, _r·)", cmp),
             (Ty::Json, t) if cell(t) => format!("crow_runtime::mask::json_holds(crow_runtime::mask::Cmp::{:?}, _l·, crow_runtime::mask::Cell::from(_r·))", cmp),
             (t, Ty::Json) if cell(t) => format!("crow_runtime::mask::json_holds(crow_runtime::mask::Cmp::{:?}, _r·, crow_runtime::mask::Cell::from(_l·))", cmp),
+            // (a list, a map or a record the program built, as its JSON:
+            // `j.tags eq ['a', 'b']` had not built, E0277; parity 629)
+            (Ty::Json, t) if whole(t) => format!("crow_runtime::mask::json_pair(crow_runtime::mask::Cmp::{:?}, _l·, &crow_runtime::json::ToJson::to_json(_r·))", cmp),
+            (t, Ty::Json) if whole(t) => format!("crow_runtime::mask::json_pair(crow_runtime::mask::Cmp::{:?}, &crow_runtime::json::ToJson::to_json(_l·), _r·)", cmp),
             _ => return None,
         };
         Some(format!("{{ let _l· = &({}); let _r· = &({}); {}{} }}", l, r, call, self.or_stop()))
@@ -1331,14 +1354,32 @@ impl Emitter {
             _ => return None,
         };
         let idx = self.expr(at);
-        Some(format!("{{ let _i· = {}; let _v· = {}; &_v·[{}] }}", idx, list, self.index_at("_i·", "_v·.len()")))
+        Some(format!("{{ {} &_v·[{}] }}", Self::read_from(base, at, &format!("let _v· = {};", list), &idx), self.index_at("_i·", "_v·.len()")))
+    }
+
+    /// The two steps of a read by position, in the order the program writes
+    /// them: what is read from (`held`, a `let`), then the position, bound
+    /// to `_i·`. The position goes first where either is a plain read and no
+    /// run can tell, so that what is held is held only for the read itself.
+    /// (`rows[][next[]]` had called `next` before `rows` compiled; parity
+    /// 627.)
+    fn read_from(base: &Expr, at: &Expr, held: &str, idx: &str) -> String {
+        if crate::ir::quiet(base) || crate::ir::quiet(at) {
+            format!("let _i· = {}; {}", idx, held)
+        } else {
+            format!("{} let _i· = {};", held, idx)
+        }
     }
 
     fn index(&mut self, base: &Expr, indices: &[Expr], whole: &Expr) -> String {
         // state.get['key', default] and state.set['key', value]: a render or
         // a handler given the state reads and writes it by the value's type
         if let Expr::Field { base: obj, name, .. } = base {
-            if self.needs_ui && indices.len() == 2 && matches!(name.as_str(), "get" | "set") && matches!(Emitter::raw(obj), Expr::Local(..) | Expr::Move(..)) {
+            // (a record's own field of that name is the field: a tool whose
+            // `get` held a function had been read as a state, and a program
+            // with a page did not build — parity 631)
+            let own = matches!(Self::inner(&self.tt(obj)), Ty::Record(_) | Ty::OptRecord(_));
+            if self.needs_ui && !own && indices.len() == 2 && matches!(name.as_str(), "get" | "set") && matches!(Emitter::raw(obj), Expr::Local(..) | Expr::Move(..)) {
                 let o = self.expr(obj);
                 let k = self.expr(&indices[0]);
                 let v = self.expr(&indices[1]);
@@ -1386,7 +1427,7 @@ impl Emitter {
         {
             let idx = self.expr(at);
             let suffix = if Self::is_copy_type(el) { "" } else { ".clone()" };
-            return format!("{{ let _i· = {}; let _v· = {}; _v·[{}]{} }}", idx, place, self.index_at("_i·", "_v·.len()"), suffix);
+            return format!("{{ {} _v·[{}]{} }}", Self::read_from(base, at, &format!("let _v· = {};", place), &idx), self.index_at("_i·", "_v·.len()"), suffix);
         }
         // (the payload of a local that can fail, indexed, is read where it
         // lies: printed as an unwrap it was copied out whole at every read —
@@ -1428,6 +1469,11 @@ impl Emitter {
             .collect();
         let idx = idx_strs.first().cloned().unwrap_or_default();
         let idx_ty = indices.first().map(|x| Self::inner(&self.tt(x)));
+        // (what is read from, held by a name, and the position, in order)
+        let steps = |name: &str, from: &str| match indices.first() {
+            Some(at) => Self::read_from(base, at, &format!("let {} = &({});", name, from), &idx),
+            None => format!("let {} = &({});", name, from),
+        };
         match &inner {
             // (inside a function's traced copy a tensor of floats is a
             // traced value: its index is the kernel's, recorded on the tape —
@@ -1454,7 +1500,7 @@ impl Emitter {
                 let line = self.line_now();
                 self.needs_crow_runtime = true;
                 if matches!(crate::type_infer::TypeContext::tensor_item(el, dims), Ty::Tensor(..)) {
-                    return format!("{{ let _i· = {}; crow_runtime::core::row_at(&{}, _i·).unwrap_or_else(|e| crow_stop({}, e)) }}", idx, b, line);
+                    return format!("{{ {} crow_runtime::core::row_at(_v·, _i·).unwrap_or_else(|e| crow_stop({}, e)) }}", steps("_v·", &b), line);
                 }
                 let cast = if matches!(el.as_ref(), Ty::Int) { " as i64" } else { "" };
                 // a plain vector's number, read where it lies (vectors.rs):
@@ -1467,13 +1513,13 @@ impl Emitter {
                 if let Some(view) = self.read_view(base) {
                     return format!("{{ let _i· = {}; {}[{}]{} }}", idx, view, self.index_at("_i·", &format!("{}.len()", view)), cast);
                 }
-                format!("{{ let _i· = {}; crow_runtime::core::number_at(&{}, _i·).unwrap_or_else(|e| crow_stop({}, e)){} }}", idx, b, line, cast)
+                format!("{{ {} crow_runtime::core::number_at(_v·, _i·).unwrap_or_else(|e| crow_stop({}, e)){} }}", steps("_v·", &b), line, cast)
             }
             Ty::List(el) => {
                 // (a list that carries a derivative holds traced values,
                 // which are no Copy: emit_rs/traced.rs)
                 let suffix = if Self::is_copy_type(el) && !self.carries(base) { "" } else { ".clone()" };
-                format!("{{ let _i· = {}; let _v· = &{}; _v·[{}]{} }}", idx, b, self.index_at("_i·", "_v·.len()"), suffix)
+                format!("{{ {} _v·[{}]{} }}", steps("_v·", &b), self.index_at("_i·", "_v·.len()"), suffix)
             }
             // a character, read with what is known of the text's start (a
             // text read by position keeps it; every character had been
@@ -1492,11 +1538,11 @@ impl Emitter {
                 // a missing one an error
                 if matches!(self.tt(whole), Ty::Result(_)) {
                     return format!(
-                        "{{ let _i· = {}; let _c· = &{}; let _idx· = {}; let _ok· = _c·.valid[_idx·]; let _why· = if _ok· {{ String::new() }} else {{ \"missing\".to_string() }}; CrowResult {{ ok: _ok·, value: _c·.{}(_idx·), reason: _why·.clone(), kind: _why·, trace: vec![], captured: 0.0 }} }}",
-                        idx, b, self.index_at("_i·", "_c·.len()"), getter
+                        "{{ {} let _idx· = {}; let _ok· = _c·.valid[_idx·]; let _why· = if _ok· {{ String::new() }} else {{ \"missing\".to_string() }}; CrowResult {{ ok: _ok·, value: _c·.{}(_idx·), reason: _why·.clone(), kind: _why·, trace: vec![], captured: 0.0 }} }}",
+                        steps("_c·", &b), self.index_at("_i·", "_c·.len()"), getter
                     );
                 }
-                format!("{{ let _i· = {}; let _c· = &{}; _c·.{}({}) }}", idx, b, getter, self.index_at("_i·", "_c·.len()"))
+                format!("{{ {} _c·.{}({}) }}", steps("_c·", &b), getter, self.index_at("_i·", "_c·.len()"))
             }
             Ty::Map(..) => {
                 self.needs_crow_runtime = true;
@@ -1751,11 +1797,21 @@ impl Emitter {
 
     // ── text ────────────────────────────────────────────────────────
 
+    /// The text's pieces are computed as they are written, and the first that
+    /// fails is the text's value, the ones after it never computed (spec,
+    /// Auto-Propagation). Every piece that can fail had been computed first,
+    /// ahead of the pieces before it, and past the one that failed (parity
+    /// 627).
     fn interp(&mut self, pieces: &[Piece]) -> String {
+        let can_fail = |me: &Self, p: &Piece| matches!(p, Piece::Expr(x) if matches!(me.tt(x), Ty::Result(_)));
+        let last = pieces.iter().rposition(|p| can_fail(self, p));
         let mut fmt = String::new();
         let mut args: Vec<String> = Vec::new();
-        let mut fallible: Vec<(String, String)> = Vec::new();
-        for p in pieces {
+        // what is computed before the text is made, and how many `else {`
+        // it leaves open: one for each piece that can fail
+        let mut head = String::new();
+        let mut open = 0;
+        for (k, p) in pieces.iter().enumerate() {
             match p {
                 Piece::Text(t) => fmt.push_str(&fmt_piece(t)),
                 Piece::Expr(x) => {
@@ -1763,9 +1819,18 @@ impl Emitter {
                     let ty = self.tt(x);
                     let inner = Self::inner(&ty);
                     if matches!(ty, Ty::Result(_)) {
-                        let b = format!("_ip{}·", fallible.len());
-                        fallible.push((b.clone(), format!("({}).clone()", rust)));
+                        let b = format!("_ip{}·", k);
+                        let trace = self.trace_format_expr();
+                        head.push_str(&format!(
+                            "let {b} = ({rust}).clone(); if !{b}.ok {{ let mut _err· = CrowResult {{ ok: false, value: String::new(), reason: {b}.reason.clone(), kind: {b}.kind.clone(), trace: {b}.trace.clone(), captured: 0.0 }}; crow_trace_push(&mut _err·.trace, {trace}); _err· }} else {{ ",
+                        ));
+                        open += 1;
                         rust = format!("{}.value", b);
+                    } else if last.is_some_and(|l| k < l) && !crate::ir::quiet(x) {
+                        // (lent, as the text would read it where it lies)
+                        let b = format!("_ip{}·", k);
+                        head.push_str(&format!("let {} = &({}); ", b, rust));
+                        rust = b;
                     }
                     // an error with no value (error[…]): the text is its
                     // error, and the value it would show never comes
@@ -1812,28 +1877,23 @@ impl Emitter {
             let raw: String = pieces.iter().filter_map(|p| if let Piece::Text(t) = p { Some(t.clone()) } else { None }).collect();
             return rust_str_lit(&raw);
         }
-        if fallible.is_empty() {
-            return format!("format!(\"{}\", {})", fmt, args.join(", "));
+        let text = format!("format!(\"{}\", {})", fmt, args.join(", "));
+        if open == 0 {
+            return text;
         }
-        let binds: String = fallible.iter().map(|(b, e)| format!("let {} = {}; ", b, e)).collect();
-        let trace = self.trace_format_expr();
-        let mut out = format!("{{ {}", binds);
-        for (b, _) in &fallible {
-            out.push_str(&format!(
-                "if !{b}.ok {{ let mut _err· = CrowResult {{ ok: false, value: String::new(), reason: {b}.reason.clone(), kind: {b}.kind.clone(), trace: {b}.trace.clone(), captured: 0.0 }}; crow_trace_push(&mut _err·.trace, {trace}); _err· }} else ",
-                b = b,
-                trace = trace
-            ));
-        }
-        out.push_str(&format!("{{ CrowResult {{ ok: true, value: format!(\"{}\", {}), reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }} }} }}", fmt, args.join(", ")));
-        out
+        format!(
+            "{{ {}CrowResult {{ ok: true, value: {}, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }} {}}}",
+            head,
+            text,
+            "} ".repeat(open)
+        )
     }
 
     // ── literals ────────────────────────────────────────────────────
 
     /// Whether a literal's item is a constant: a number written, its minus,
     /// a conversion of one, or a literal list of them.
-    fn constant_item(e: &Expr) -> bool {
+    pub(super) fn constant_item(e: &Expr) -> bool {
         match e {
             Expr::Const(..) => true,
             Expr::Unary { expr, .. } | Expr::Convert { expr, .. } => Self::constant_item(expr),

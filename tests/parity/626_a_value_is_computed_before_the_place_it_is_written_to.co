@@ -1,0 +1,75 @@
+--- `m[k][0] = v` computes the value first, then each position from the left,
+--- and only then reaches into what it writes. Compiled, the positions had been
+--- computed first where they were calls; a key read again after the write
+--- (`m[k][0] = 5`, then `log[k]`), a value that reads the list it is written
+--- into (`xs[0] = push[xs[0], len[xs]]`) and a key that is a call did not
+--- build; and a position outside an inner list stopped with the words of the
+--- outer one.
+use math
+
+struct Cell[v, tags]
+
+fn say[n]
+    log['say `n`']
+    return n
+
+fn text[s]
+    log['text `s`']
+    return s
+
+fn total[xs]
+    return sum[xs]
+
+g = for r in range[2]
+    row = push[push[[], r], r + 1]
+    row
+g[say[0]][say[1]] = say[2]
+log[g]
+cs = [Cell[1, ['a']], Cell[2, ['b']]]
+cs[say[1]].v = say[9]
+cs[say[0]].tags[say[0]] = str[say[7]]
+log[cs]
+xs = push[push[[], push[[], 1]], push[push[[], 2], 3]]
+xs[0] = push[xs[0], len[xs[0]]]
+xs[0] = push[xs[0], len[xs]]
+xs[1] = push[xs[1], total[xs[0]]]
+log[xs]
+d = map[a = [1], b = [2]]
+d['a'] = push[d['a'], len[d]]
+d['a'] = push[d['a'], len[d['b']]]
+d.b = push[d.b, len[d['a']]]
+log[d]
+
+--- a key read again after the write
+m = map['a' = [1, 2], 'b' = [3, 4]]
+k = 'a'
+m[k][0] = 5
+log[k, m]
+names = map['a' = ['p'], 'b' = ['q', 'r']]
+for k in keys[names]
+    names[k][0] = k
+    log[k]
+log[names]
+nums = map[1 = ['p'], 2 = ['q', 'r']]
+for k in keys[nums]
+    nums[k][0] = str[k]
+    log[k]
+log[nums]
+
+--- a key that is a call, at the head of the path and inside it
+fn run[]
+    m = map['a' = [1, 2], 'b' = [3, 4]]
+    m[text['a']][say[0]] = say[9]
+    log[m]
+    n = map['x' = map['y' = 1]]
+    n['x'][text['a']] = say[4]
+    log[n]
+    deep = map['a' = [['p', 'r'], ['q', 's']], 'b' = [['u', 'v'], ['w', 'x']]]
+    deep[text['a']][say[0]][say[1]] = 'z'
+    log[deep]
+run[]
+
+--- the position computed before the one outside its list is reached
+three = [1, 2, 3]
+rows = push[push[[], [1]], [2, 3]]
+rows[5][three[9]] = 1

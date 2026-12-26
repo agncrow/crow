@@ -1358,23 +1358,38 @@ impl Emitter {
             var.to_string()
         };
         let mut ty = if in_facts { self.reactive_vars.get(var).map(|(t, _)| t.clone()).unwrap_or(Ty::Unknown).text() } else { self.local_ty(var).unwrap_or(Ty::Unknown).text() };
+        // the value first, then the path's positions, left to right, and only
+        // then what they reach, as the interpreter's write reads them
+        // (`g[say[0]][say[1]] = say[2]` had found its first list before the
+        // value was computed, so an effect ran, and a stop was named, out of
+        // its order: parity 626)
+        self.push_scope();
+        let failed = !in_facts && matches!(ty, Ty::Result(_));
+        let (mut found, path) = if path.len() > 1 || failed { self.bound_positions(path) } else { (Vec::new(), path.to_vec()) };
+        let front = &path[..path.len().saturating_sub(1)];
+        let reaches = front.iter().any(|p| matches!(p, PathStep::Index(_)));
+        let mut val = val;
+        let still = matches!(Emitter::raw(given), Expr::Local(..) | Expr::Move(..)) || Self::constant_item(given);
+        if (failed || reaches || !found.is_empty()) && !still {
+            found.insert(0, format!("let _sv· = {};", val));
+            val = "_sv·".to_string();
+        }
         // a value that failed has no items to set, as it has none to read
         // (spec, Errors): the program stops as the interpreter does, and a
         // value that holds one is written into (`t[0] = 5.0` on a tensor a
         // moment's text reached had asked the status for its length, and
         // the compiled program did not build)
-        if !in_facts {
-            if let Ty::Result(inner) = &ty {
-                self.line(&format!(
-                    "{{ let _c· = &{}; if !_c·.ok {{ crow_stop({}, format!(\"cannot set an item of an error value — {{}}\", _c·.reason)); }} }}",
-                    obj,
-                    self.line_now()
-                ));
-                obj = format!("{}.value", obj);
-                ty = inner.as_ref().clone();
-            }
+        if let (true, Ty::Result(inner)) = (failed, ty.clone()) {
+            found.push(format!(
+                "{{ let _c· = &{}; if !_c·.ok {{ crow_stop({}, format!(\"cannot set an item of an error value — {{}}\", _c·.reason)); }} }}",
+                obj,
+                self.line_now()
+            ));
+            obj = format!("{}.value", obj);
+            ty = inner.as_ref().clone();
         }
-        let (found, mut obj, mut ty) = self.path_prefix(obj, ty, &path[..path.len().saturating_sub(1)]);
+        let (reached, mut obj, mut ty) = self.path_prefix(obj, ty, front);
+        found.extend(reached);
         match path.last() {
             Some(PathStep::Field(f)) => {
                 (obj, ty) = self.through_link(obj, &ty, f);
@@ -1443,6 +1458,49 @@ impl Emitter {
             }
             None => self.line_after(&found, &format!("{} = {};", obj, val)),
         }
+        self.pop_scope();
+    }
+
+    /// A path's positions as its write reads them: one that acts or can
+    /// stop, and a map's key that no local or literal holds, is bound to a
+    /// name in its place, left to right. Written out where the path is
+    /// read, a key had been computed at each use of the place it names —
+    /// `m[next[]][0][1] = 'z'` called `next` three times (parity 626).
+    fn bound_positions(&mut self, path: &[PathStep]) -> (Vec<String>, Vec<PathStep>) {
+        let mut binds = Vec::new();
+        let mut bound = Vec::with_capacity(path.len());
+        for (k, step) in path.iter().enumerate() {
+            let PathStep::Index(i) = step else {
+                bound.push(step.clone());
+                continue;
+            };
+            let number = matches!(Self::inner(&self.tt(i)), Ty::Int | Ty::Big);
+            if matches!(Emitter::raw(i), Expr::Const(..) | Expr::Local(..) | Expr::Move(..)) || number && crate::ir::quiet(i) {
+                bound.push(step.clone());
+                continue;
+            }
+            let (name, ty) = (format!("_p{}·", k), as_inferred(&self.tt(i)));
+            binds.push(format!("let {} = {};", name, self.owned_expr(i)));
+            self.declare(&name, ty.clone());
+            bound.push(PathStep::Index(Expr::Local(name, ty)));
+        }
+        (binds, bound)
+    }
+
+    /// A map's key lent to a look-up, and to the words of a missing one:
+    /// read where it lies, never moved. The place a path reaches is written
+    /// more than once in a write (its length, then its item), and a key a
+    /// local held had been moved by the first (`m[k][0] = 5` had not built
+    /// where `k` was read again, or the item was a list's: parity 626).
+    fn key_lent(&mut self, key: &crate::ir::Key, i: &Expr) -> (String, String) {
+        if let Expr::Const(Const::Str(s), _) = Emitter::raw(i) {
+            return (format!("{:?}", s), format!("&{:?}", s));
+        }
+        let k = self.expr(i);
+        match key {
+            crate::ir::Key::Int => (format!("&(({}) as i64)", k), format!("&({})", k)),
+            _ => (format!("&*({})", k), format!("&({})", k)),
+        }
     }
 
     /// A link written through is the record it holds, copied first where
@@ -1482,14 +1540,15 @@ impl Emitter {
                     ty = next;
                 }
                 PathStep::Index(i) => {
-                    let idx = self.expr(i);
                     let next = match &ty {
                         Ty::List(inner) | Ty::Map(_, inner) => inner.as_ref().clone(),
                         _ => Ty::Unknown,
                     };
-                    obj = if matches!(ty, Ty::Map(..)) {
-                        format!("(*{{ let _k· = {i}; {o}.get_mut(&_k·).unwrap_or_else(|| crow_stop({l}, crow_runtime::stops::no_key(&_k·))) }})", i = idx, o = obj, l = self.line_now())
+                    obj = if let Ty::Map(key, _) = &ty {
+                        let (lent, said) = self.key_lent(key, i);
+                        format!("(*{}.get_mut({}).unwrap_or_else(|| crow_stop({}, crow_runtime::stops::no_key({}))))", obj, lent, self.line_now(), said)
                     } else {
+                        let idx = self.expr(i);
                         let k = found.len();
                         found.push(format!("let _at{k}· = {at};", k = k, at = self.index_at(&idx, &format!("{}.len()", obj))));
                         format!("{}[_at{}·]", obj, k)

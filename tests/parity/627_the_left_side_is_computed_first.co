@@ -1,0 +1,92 @@
+--- What an operator, a call or an index reads is computed from the left, once.
+--- Compiled, a number beside a tensor (`say[1] - mk[2]`), a number beside a
+--- moment and an index into what a call answers had computed the right side
+--- first; and the pieces of a text after one that failed were computed, where
+--- the text's value is that failure and nothing after it runs.
+use math
+use frame
+
+struct P[a, b]
+
+fn say[n]
+    log['say `n`']
+    return n
+fn half[n]
+    log['half `n`']
+    return n * 0.5
+fn tell[s]
+    log['tell `s`']
+    return s
+fn vector[n]
+    log['vector `n`']
+    return tensor[[1.0 * n, 2.0]]
+fn matrix[n]
+    log['matrix `n`']
+    return tensor[[[1.0 * n, 2.0], [3.0, 4.0]]]
+fn made[n]
+    log['made `n`']
+    return push[push[push[[], n], n + 1], n + 2]
+fn maps[n]
+    log['maps `n`']
+    return map[a = n, b = n + 1]
+fn record[n]
+    log['record `n`']
+    return P[n, n + 1]
+fn table[n]
+    log['table `n`']
+    return frame.new[a = [1, 2, 3], b = ['x', 'y', 'z']]
+fn grid[n]
+    log['grid `n`']
+    return [['a', 'b'], ['c', 'd']]
+fn day[n]
+    log['day `n`']
+    m = moment['2026-01-02 00:00:00']
+    if not m.ok
+        return now[]
+    return m
+
+--- a number beside a tensor, each way
+log[half[1] + vector[2]]
+log[half[1] - vector[2]]
+log[half[1] * vector[2]]
+log[half[1] / vector[2]]
+log[half[1] .^ vector[2]]
+log[vector[2] - half[1]]
+log[vector[2] .^ half[4]]
+log[half[1] gt vector[2]]
+log[half[1] eq vector[2]]
+log[half[1] ne vector[2]]
+log[vector[2] gt half[1]]
+log[half[1] lt matrix[2]]
+log[vector[1] .* vector[2]]
+
+--- a number of seconds beside a moment
+log[say[60] + day[1]]
+log[day[2] - say[60]]
+
+--- an index into what a call answers
+log[made[1][say[2]]]
+log[maps[1][tell['b']]]
+log[tell['hello'][say[1]]]
+log[table[1].a[say[1]]]
+log[table[2].b[say[0]]]
+log[grid[1][say[1]][say[0]]]
+log[record[say[2]].b - say[1]]
+log[made[1][say[-1]]]
+
+--- a list or a text compared
+fn letters[n]
+    log['letters `n`']
+    return ['a', 'b']
+log[letters[1] eq tell['b']]
+log[tell['b'] eq letters[2]]
+log[letters[1] eq letters[2]]
+log[say[1] in made[say[1]]]
+log[made[say[4]] eq made[say[5]]]
+
+--- a text stops at its first piece that fails
+two = '2'
+bad = 'x'
+log['`say[1]` `int[tell[two]]` `say[3]`']
+log['`int[tell[bad]]` `say[3]`']
+log[int[tell['x']] + say[1]]

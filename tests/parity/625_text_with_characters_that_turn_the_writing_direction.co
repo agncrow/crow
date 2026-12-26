@@ -1,0 +1,13 @@
+--- Text holding a character that changes the direction the text around it is
+--- written in — what Hebrew and Arabic text carries between its runs — did
+--- not build compiled: rustc refuses one inside a literal ("unicode codepoint
+--- changing visible direction of text present in literal"). The generated
+--- code writes each as its number; the text is the same in both modes.
+
+s = 'right ‮ to ⁦ left ‏ mark'
+log[s]
+log[len[s]]
+m = map['‪' = 1]
+log[keys[m]]
+log['a `len[s]` ‫ b']
+log[s eq 'right ‮ to ⁦ left ‏ mark', ends[s, '‏ mark']]

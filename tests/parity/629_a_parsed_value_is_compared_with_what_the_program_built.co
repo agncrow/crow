@@ -1,0 +1,30 @@
+--- A parsed value beside a list, a map or a record the program built is
+--- compared with it whole, item by item, as two parsed values are. Compiled,
+--- `j.t eq ['x', 'y']` did not build; two parsed whole numbers past 2^53 had
+--- been read as floats, so 9007199254740993 was equal to 9007199254740992;
+--- and a parsed text beside a list of numbers answered a mask of nothing.
+
+struct Pair[a, b]
+
+j = json['{"a": [1, 2, 3], "b": {"c": "x"}, "n": null, "t": ["x", "y"], "p": {"a": 1, "b": [2, 3]}, "w": "x"}']
+log[j.a eq [1, 2, 3]]
+log[j.t eq ['x', 'y']]
+log[j.t eq ['x', 'z']]
+log[j.b eq map[c = 'x']]
+log[j.b eq map[c = 'y']]
+log[j.p eq Pair[1, [2, 3]]]
+log[j.p eq Pair[1, [2, 4]]]
+log[j.n eq j.n]
+log[j.a eq j.a, j.t eq j.t, j.t eq j.a]
+
+--- whole numbers past 2^53, every digit
+fn digits[]
+    k = json['{"a": 9007199254740993, "b": 9007199254740992, "xs": [1, 2.0], "ys": [1.0, 2]}']
+    log[k.a eq k.b]
+    log[k.a eq k.a]
+    log[k.xs eq k.ys]
+    log[int[k.a] eq 9007199254740993, int[k.a] eq 9007199254740992]
+    --- beside a number written down it is read as a float: it stops there
+    log[k.a eq 9007199254740992]
+log[j.w eq 'x', j.w eq 'y']
+digits[]
