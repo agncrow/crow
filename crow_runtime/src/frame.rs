@@ -2878,6 +2878,20 @@ pub fn from_parquet(bytes: Vec<u8>) -> Result<CrowFrame, String> {
     frame_of_batches(&schema, reader, "load")
 }
 
+/// Times finer than a millisecond to the one each is in, before 1970 too,
+/// as `parse_datetime` reads their text (Arrow's cast cuts toward 1970);
+/// none for an array of anything else.
+#[cfg(feature = "arrow")]
+fn whole_millis(array: &arrow::array::ArrayRef) -> Option<arrow::array::ArrayRef> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType};
+    match array.data_type() {
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Some(Arc::new(array.as_primitive::<TimestampMicrosecondType>().unary::<_, TimestampMillisecondType>(|t| t.div_euclid(1_000)))),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => Some(Arc::new(array.as_primitive::<TimestampNanosecondType>().unary::<_, TimestampMillisecondType>(|t| t.div_euclid(1_000_000)))),
+        _ => None,
+    }
+}
+
 /// A frame from Arrow record batches of one schema (a Parquet file's, a
 /// batch file's): the column mapping `from_parquet` states, `what` the
 /// word a reason begins with.
@@ -2944,6 +2958,8 @@ where
             let name = schema.field(i).name();
             let cast = if array.data_type() == &kinds[i].1 {
                 array.clone()
+            } else if let Some(ms) = whole_millis(array) {
+                ms
             } else {
                 arrow::compute::cast_with_options(array, &kinds[i].1, &options).map_err(|e| format!("{}: column '{}': {}", what, name, e))?
             };
@@ -3137,6 +3153,22 @@ mod arrow_tests {
         );
         let bytes = to_arrow_ipc(&frame).expect("the frame encodes");
         assert!(!bytes.is_empty());
+    }
+
+    /// A time before 1970 is read to the millisecond it is in, as text of it
+    /// and numpy's are, whatever its unit (it had been cut toward 1970)
+    #[test]
+    fn a_parquet_time_before_1970_is_the_millisecond_it_is_in() {
+        use arrow::array::*;
+        let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![Some(-1), Some(-1_500_000), None, Some(1_500_000)]));
+        let us: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![Some(-1), Some(-1_500), None, Some(1_500)]).with_timezone("America/New_York"));
+        let batch = arrow::record_batch::RecordBatch::try_from_iter([("ns", ns), ("us", us)]).unwrap();
+        let f = frame_of_batches(&batch.schema(), [Ok(batch)].into_iter(), "load").unwrap();
+        for c in 0..2 {
+            assert!(matches!(f.data[c].as_ref(), Column::DateTime(ms, _) if ms[0] == -1 && ms[1] == -2 && ms[3] == 1), "{:?}", f.data[c]);
+            assert_eq!(f.validity[c].to_vec(), vec![true, true, false, true]);
+        }
+        assert_eq!(parse_datetime("1969-12-31T23:59:59.9985").map(|(ms, _)| ms), Some(-2));
     }
 }
 #[cfg(test)]
