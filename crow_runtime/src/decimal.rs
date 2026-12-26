@@ -305,11 +305,6 @@ impl Dec {
         if self.prec == 0 { DEFAULT_DIGITS } else { self.prec }
     }
 
-    fn to_dbig(&self, p: u32) -> dashu_float::DBig {
-        let x = dashu_float::DBig::from_parts(self.digits.clone(), -(self.scale as isize));
-        x.with_precision(p as usize + 10).value()
-    }
-
     fn of_dbig(x: &dashu_float::DBig, p: u32, prec: u32) -> Dec {
         let repr = x.repr();
         let (digits, exp) = (repr.significand().clone(), repr.exponent());
@@ -334,17 +329,22 @@ impl Dec {
             "ln" if self.digits <= IBig::ZERO => return Err(format!("ln of a decimal not above zero: {}", self)),
             _ => {}
         }
-        let x = self.to_dbig(p);
+        // every digit the decimal has, and the answer's own (cut to ten more
+        // than the answer's first, `cos` beside a quarter turn was no digit
+        // right)
+        let x = dashu_float::Repr::<10>::new(self.digits.clone(), -(self.scale as isize));
+        let to = dashu_float::Context::<dashu_float::round::mode::HalfAway>::new(p as usize);
         let y = match f {
-            "sqrt" => x.sqrt(),
-            "exp" => x.exp(),
-            "ln" => x.ln(),
-            "sin" => x.sin(),
-            "cos" => x.cos(),
-            "tan" => x.tan(),
-            "atan" => x.atan(),
+            "sqrt" => to.sqrt(&x),
+            "exp" => to.exp(&x, None),
+            "ln" => to.ln(&x, None),
+            "sin" => to.sin(&x, None),
+            "cos" => to.cos(&x, None),
+            "tan" => to.tan(&x, None),
+            "atan" => to.atan(&x, None),
             other => return Err(format!("{} of a decimal is not computed: float[d] reads it as a float", other)),
         };
+        let y = y.map_err(|e| format!("{} of a decimal: {}", f, e))?.value();
         Ok(Dec::of_dbig(&y, p, self.prec))
     }
 }
@@ -574,6 +574,25 @@ mod tests {
         assert_eq!(d("123456").with_digits(2).unwrap().to_string(), "120000");
         assert!(d("-1").math("sqrt").is_err() && d("0").math("ln").is_err());
         assert_eq!(d("0.1").to_f64(), 0.1);
+    }
+
+    /// A function of a decimal reads every digit it has (mpmath's answers):
+    /// it had cut the number to ten digits more than the answer's, so `ln`
+    /// beside 1 and `cos` beside a quarter turn lost what the later digits
+    /// say.
+    #[test]
+    fn a_function_reads_every_digit() {
+        let of = |f: &str, x: &str| d(x).math(f).expect("an answer").to_string();
+        let near = "1.5707963267948966192313216916397514420985846996875529";
+        assert_eq!(of("cos", near), "0.0000000000000000000000000000000000000000000000000000104874722961539082031431045");
+        assert_eq!(of("tan", near), "95351860940479624454237472320000000000000000000000000");
+        assert_eq!(of("sin", "3.14159265358979323846264338327950288419716939937511"), "-0.000000000000000000000000000000000000000000000000004179025055407692183593713791");
+        assert_eq!(of("ln", "1.0000000000000000000000000000000000000000123"), "0.0000000000000000000000000000000000000000123");
+        assert_eq!(of("ln", "0.99999999999999999999999999999999999999999999999999"), "-0.00000000000000000000000000000000000000000000000001");
+        assert_eq!(of("cos", "10000000000000000000000000000000000000000"), "-0.8218988919070239214448025364");
+        assert_eq!(of("sqrt", "2.00000000000000000000000000000000000000000000000000000001"), "1.414213562373095048801688724");
+        let e = of("exp", "123456.7890123456789012345678901234567890123");
+        assert!(e.starts_with("40014883400483112842576048680000") && e.len() == 53_617, "{}", &e[..40]);
     }
 
     /// 0, 1 and -1 written with no places are exact to any power
