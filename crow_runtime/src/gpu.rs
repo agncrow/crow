@@ -1482,6 +1482,8 @@ const EXTREME_PLACES: &str = r#"
 @group(0) @binding(1) var<storage, read> x0: array<f32>;
 @group(0) @binding(2) var<storage, read_write> out: array<u32>;
 
+fn nan(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let i = gid.x + gid.y * groups.x * 256u;
@@ -1505,8 +1507,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     var best = x0[at];
     var place = 0u;
     for (var j = 1u; j < along; j = j + 1u) {
+        // (the first NaN is the extreme, as `reduce_axis` answers it)
+        if nan(best) { break; }
         let v = x0[at + j * gap];
-        if (largest && v > best) || (!largest && v < best) {
+        if nan(v) || (largest && v > best) || (!largest && v < best) {
             best = v;
             place = j;
         }
@@ -2188,6 +2192,28 @@ mod tests {
             assert!(w.iter().all(|x| !x.is_nan()), "{:?}", w);
             assert!(g.iter().zip(&w).all(|(g, w)| g == w || (g - w).abs() < 1e-6), "{:?} against {:?}", g, w);
         }
+    }
+
+    /// An extreme that is a NaN is reached at the NaN, the first of its
+    /// line, on the GPU as on the CPU (a number before it had got the
+    /// gradient), and the whole tensor's.
+    #[test]
+    fn an_extreme_that_is_nan_is_reached_on_the_gpu() {
+        use crate::autograd;
+        let Some(_ctx) = skip_if_no_gpu() else { return };
+        let n = f64::NAN;
+        let t = CrowTensor::from_vec(vec![1.0, 5.0, n, n, 2.0, n, 7.0, 0.0, 3.0], vec![3, 3]);
+        for axis in 0..2 {
+            for f in [autograd::max_axis as fn(&autograd::Traced, usize) -> Result<autograd::Traced, String>, autograd::min_axis] {
+                let run = |x: &CrowTensor| autograd::gradient(std::slice::from_ref(x), |v| Ok(autograd::sum(&f(&v[0], axis)?))).expect("a gradient")[0].clone();
+                let (got, want) = (run(&t.to_gpu()), run(&t));
+                assert!(got.is_gpu(), "the gradient left the GPU");
+                assert_eq!(got.to_vec(), want.to_vec(), "along axis {axis}");
+                assert_eq!(want.to_vec()[2..6], [1.0, 1.0, 0.0, 0.0]);
+            }
+        }
+        let g = autograd::gradient(std::slice::from_ref(&t.to_gpu()), |v| Ok(autograd::max(&v[0]))).expect("a gradient")[0].to_vec();
+        assert_eq!(g, vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     /// Gradients that read places — an extreme's along an axis (ties and a

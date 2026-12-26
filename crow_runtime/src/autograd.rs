@@ -735,12 +735,12 @@ fn extreme(a: &Traced, value: f64, better: impl Fn(f64, f64) -> bool) -> Traced 
 
 /// `max[t]`: a number.
 pub fn max(a: &Traced) -> Traced {
-    extreme(a, a.value.max(), |x, best| x > best)
+    extreme(a, a.value.max(), crate::tensor::larger)
 }
 
 /// `min[t]`: a number.
 pub fn min(a: &Traced) -> Traced {
-    extreme(a, a.value.min(), |x, best| x < best)
+    extreme(a, a.value.min(), crate::tensor::smaller)
 }
 
 /// `max[t, axis = k]`.
@@ -748,7 +748,7 @@ pub fn max_axis(a: &Traced, axis: usize) -> Result<Traced, String> {
     if axis >= a.value.ndim() {
         return Err(format!("max: axis {} is outside a tensor of {} dimensions", axis, a.value.ndim()));
     }
-    Ok(extreme_axis(a, axis, a.value.max_axis(axis), crate::gpu::Reduce::Max, |x, best| x > best))
+    Ok(extreme_axis(a, axis, a.value.max_axis(axis), crate::gpu::Reduce::Max, crate::tensor::larger))
 }
 
 /// `min[t, axis = k]`.
@@ -756,7 +756,7 @@ pub fn min_axis(a: &Traced, axis: usize) -> Result<Traced, String> {
     if axis >= a.value.ndim() {
         return Err(format!("min: axis {} is outside a tensor of {} dimensions", axis, a.value.ndim()));
     }
-    Ok(extreme_axis(a, axis, a.value.min_axis(axis), crate::gpu::Reduce::Min, |x, best| x < best))
+    Ok(extreme_axis(a, axis, a.value.min_axis(axis), crate::gpu::Reduce::Min, crate::tensor::smaller))
 }
 
 /// `t[positions]` of a tensor by a tensor of whole-number positions: the
@@ -1161,6 +1161,23 @@ mod tests {
         assert_eq!(grads[0].to_vec(), vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
         assert_eq!(max_axis(&Traced::constant(m.clone()), 2).map(|_| ()), Err("max: axis 2 is outside a tensor of 2 dimensions".to_string()));
         assert_eq!(clip(&Traced::constant(m), &Traced::constant(CrowTensor::zeros(vec![2])), &Traced::number(1.0)).map(|_| ()), Err("clip: the bounds are numbers".to_string()));
+    }
+
+    /// Where the extreme is a NaN the tensor holds, the gradient reaches
+    /// that NaN, the first of them, of the whole and along an axis.
+    #[test]
+    fn an_extreme_that_is_nan_is_reached_where_it_lies() {
+        let m = CrowTensor::from_vec(vec![1.0, 5.0, f64::NAN, f64::NAN, 2.0, f64::NAN], vec![2, 3]);
+        for f in [max as fn(&Traced) -> Traced, min] {
+            let g = gradient(std::slice::from_ref(&m), |x| Ok(f(&x[0]))).expect("a gradient");
+            assert_eq!(g[0].to_vec(), vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        }
+        for f in [max_axis as fn(&Traced, usize) -> Result<Traced, String>, min_axis] {
+            let g = gradient(std::slice::from_ref(&m), |x| Ok(sum(&f(&x[0], 1)?))).expect("a gradient");
+            assert_eq!(g[0].to_vec(), vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        }
+        let g = gradient(std::slice::from_ref(&m), |x| Ok(sum(&max_axis(&x[0], 0)?))).expect("a gradient");
+        assert_eq!(g[0].to_vec(), vec![0.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
     }
 
     /// A traced function's answer is the untraced function's to the bit,
