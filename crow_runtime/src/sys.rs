@@ -1793,11 +1793,14 @@ pub fn process() -> i64 {
 
 /// `sys.alive[pid]`: whether a process of this machine is running (a
 /// number that is none is taken as running: nothing is stopped on a guess).
+/// Only one there is none of is gone: another user's, which this one may not
+/// signal, had been taken for gone, and its queries stopped as a dead run's.
 pub fn alive(pid: i64) -> bool {
     if pid <= 0 {
         return true;
     }
-    std::process::Command::new("kill").arg("-0").arg(pid.to_string()).output().map(|o| o.status.success()).unwrap_or(true)
+    let asked = std::process::Command::new("kill").arg("-0").arg(pid.to_string()).env("LC_ALL", "C").output();
+    asked.map_or(true, |o| o.status.success() || !String::from_utf8_lossy(&o.stderr).to_ascii_lowercase().contains("no such process"))
 }
 
 /// `sys.xor[a, b]`: the bytes XORed one with the other, of one length (a
@@ -1870,6 +1873,17 @@ pub fn close(s: &CrowStream) {
 #[cfg(test)]
 mod listener_tests {
     use super::*;
+
+    /// A process is gone where there is none of its number: the first
+    /// process of the machine runs, whoever asks
+    #[test]
+    fn another_users_process_is_alive() {
+        assert!(alive(1) && alive(process()) && alive(0));
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let pid = ended.id() as i64;
+        ended.wait().unwrap();
+        assert!(!alive(pid));
+    }
 
     /// A listener on a port the system picks is named by it; a client that
     /// opens it is accepted as a stream the two sides talk over; a listener

@@ -3,8 +3,9 @@
 //! interface: a query's rows typed as the server names them, a NULL a
 //! missing cell, the authorization a URL's user and password become, the
 //! server's refusal in its own words, an insert sent as RowBinary encoded
-//! by the table's types, `describe` with the parameters as NULL, and
-//! `exec`. The connection is kept between statements.
+//! by the table's types, `describe` with the parameters as NULL and no
+//! subquery run, `exec`, and an exception the server writes after an
+//! answer's first rows. The connection is kept between statements.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
@@ -72,7 +73,7 @@ fn serve(stream: std::net::TcpStream, inserted: Arc<Mutex<Vec<u8>>>, requests: A
         let describe = |inner: &str| -> (&'static str, Vec<u8>) {
             if inner.contains("nope") {
                 ("404 Not Found", REFUSED.as_bytes().to_vec())
-            } else if inner.contains("'auth'") {
+            } else if inner.contains("'auth'") || inner.contains("'late'") {
                 ("200 OK", b"a\tString\t\t\t\t\t\n".to_vec())
             } else {
                 ("200 OK", b"n\tUInt64\t\t\t\t\t\nx\tNullable(Float64)\t\t\t\t\t\n".to_vec())
@@ -82,9 +83,16 @@ fn serve(stream: std::net::TcpStream, inserted: Arc<Mutex<Vec<u8>>>, requests: A
             ("200 OK", if sql.starts_with("SELECT 1") { b"1\n".to_vec() } else { Vec::new() })
         } else if sql.starts_with("DESCRIBE TABLE t") {
             ("200 OK", b"n\tUInt64\t\t\t\t\t\nname\tNullable(String)\t\t\t\t\t\n".to_vec())
-        } else if let Some(inner) = sql.strip_prefix("DESCRIBE TABLE (") {
+        } else if sql.starts_with("DESCRIBE TABLE view(") && path.contains("max_execution_time=") && body[sql_end..] == *b"\n)" {
+            // (under bounds the account may not set: the read-only one)
+            ("500 Internal Server Error", b"Code: 164. DB::Exception: Cannot modify 'readonly' setting in readonly mode. (READONLY)\n".to_vec())
+        } else if sql.starts_with("DESCRIBE TABLE view((") {
+            ("400 Bad Request", b"Code: 62. DB::Exception: Syntax error: failed at position 21. (SYNTAX_ERROR)\n".to_vec())
+        } else if let Some(inner) = sql.strip_prefix("DESCRIBE TABLE view(") {
             describe(inner)
-        } else if sql.starts_with("INSERT INTO t (n, name) FORMAT RowBinary") {
+        } else if sql.starts_with("DESCRIBE TABLE ((SELECT n, x FROM t)") {
+            describe("")
+        } else if sql.starts_with("INSERT INTO t (\"n\", \"name\") FORMAT RowBinary") {
             *inserted.lock().unwrap() = body[sql_end + 1..].to_vec();
             ("200 OK", Vec::new())
         } else if sql.starts_with("SELECT number AS n") && path.contains("default_format=RowBinaryWithNamesAndTypes") && path.contains("database=stuff") && path.contains("query_id=crow-") {
@@ -96,6 +104,18 @@ fn serve(stream: std::net::TcpStream, inserted: Arc<Mutex<Vec<u8>>>, requests: A
         } else {
             ("500 Internal Server Error", format!("Code: 62. DB::Exception: the test server does not know `{}`", sql).into_bytes())
         };
+        if sql.starts_with("SELECT 'late'") {
+            // rows, then the exception as a chunk of its own, and no last
+            // chunk: the connection is closed
+            let rows = one_text("late");
+            let said = b"\r\n__exception__\r\nCode: 241. DB::Exception: Memory limit exceeded. (MEMORY_LIMIT_EXCEEDED) (version 25.7.2.54 (official build))\n";
+            let _ = write!(out, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: Keep-Alive\r\n\r\n{:x}\r\n", rows.len());
+            let _ = out.write_all(&rows);
+            let _ = write!(out, "\r\n{:x}\r\n", said.len());
+            let _ = out.write_all(said);
+            let _ = out.write_all(b"\r\n");
+            return;
+        }
         let _ = write!(out, "HTTP/1.1 {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: Keep-Alive\r\nX-ClickHouse-Query-Id: test\r\n\r\n", status, answer.len());
         let _ = out.write_all(&answer);
         let _ = out.flush();
@@ -119,6 +139,9 @@ log[bad.reason]
 f = frame.new[n = [1, 2], name = ['a', 'b']]
 log[insert[ch, 't', f]]
 log[describe[ch, 'SELECT n, x FROM t WHERE n = ?']]
+log[describe[ch, '(SELECT n, x FROM t)'].name]
+late = query[ch, 'SELECT \\'late\\' AS a']
+log[late.ok, late.reason]
 log[query[ch, 'KILL QUERY WHERE query_id = \\'x\\'']]
 log[ch]
 ";
@@ -155,6 +178,9 @@ fn the_clickhouse_driver_written_in_crow_speaks_to_a_server_in_both_modes() {
         assert!(stdout.contains("[3 rows x 2 cols]"), "{:?}: {}", mode, stdout);
         assert!(stdout.contains("\n6\nfalse\ntrue\nBasic YWxpY2U6c2VjcmV0\nfalse\nclickhouse query error: Code: 60. DB::Exception: Unknown table expression identifier 'nowhere' in scope SELECT nope FROM nowhere. (UNKNOWN_TABLE) (version 25.7.2.54 (official build))\n2\n"), "{:?}: {}", mode, stdout);
         assert!(stdout.contains("   n     int\n   x  float?"), "describe's frame\n{:?}: {}", mode, stdout);
+        assert!(stdout.contains("\nfalse clickhouse query error: Code: 241. DB::Exception: Memory limit exceeded. (MEMORY_LIMIT_EXCEEDED) (version 25.7.2.54 (official build))\n"), "an exception after the first rows\n{:?}: {}", mode, stdout);
+        assert!(!stderr.contains("reconnecting"), "it is the statement's end, sent once\n{:?}: {}", mode, stderr);
+        assert!(stdout.contains("\n['n', 'x']\n"), "a statement in brackets is no view\n{:?}: {}", mode, stdout);
         // (a statement that answers no rows answers an empty frame)
         assert!(stdout.ends_with("Frame(0 rows, 0 cols)\n<db:clickhouse>\n"), "{:?}: {}", mode, stdout);
         assert_eq!(*inserted.lock().unwrap(), expected_insert, "{:?}: the insert's RowBinary", mode);

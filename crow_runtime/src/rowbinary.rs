@@ -29,6 +29,8 @@ enum Ty {
     Date, Date32, DateTime, DateTime64(u32), Decimal(usize, u32), Bool,
     Enum8(Vec<(i64, String)>), Enum16(Vec<(i64, String)>), Uuid, Ipv4, Ipv6,
     Nullable(Box<Ty>), Array(Box<Ty>),
+    /// What `NULL` and `[]` alone are of: no value at all.
+    Nothing,
 }
 
 /// A scale its type can have, up to `most` digits: ten to one past it (an
@@ -43,6 +45,21 @@ fn parse_type(s: &str) -> Result<Ty, String> {
     if let Some(t) = inner("LowCardinality(") { return parse_type(t); }
     if let Some(t) = inner("Nullable(") { return Ok(Ty::Nullable(Box::new(parse_type(t)?))); }
     if let Some(t) = inner("Array(") { return Ok(Ty::Array(Box::new(parse_type(t)?))); }
+    // `SimpleAggregateFunction(sum, UInt64)` holds, and reads, what its
+    // second part names
+    if let Some(args) = inner("SimpleAggregateFunction(") {
+        let mut depth = 0;
+        let comma = args.char_indices().find(|(_, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            *c == ',' && depth == 0
+        });
+        let (at, _) = comma.ok_or_else(|| format!("SimpleAggregateFunction without its type: {}", args))?;
+        return parse_type(&args[at + 1..]);
+    }
     if let Some(n) = inner("FixedString(") { return Ok(Ty::Fixed(n.trim().parse().map_err(|_| format!("FixedString size: {}", n))?)); }
     if s.starts_with("DateTime64(") {
         let args = inner("DateTime64(").unwrap_or("");
@@ -88,7 +105,7 @@ fn parse_type(s: &str) -> Result<Ty, String> {
         "UInt128" => Ty::Wide(16, false), "Int128" => Ty::Wide(16, true), "UInt256" => Ty::Wide(32, false), "Int256" => Ty::Wide(32, true),
         "Float32" => Ty::F32, "Float64" => Ty::F64, "String" => Ty::Str,
         "Date" => Ty::Date, "Date32" => Ty::Date32, "Bool" => Ty::Bool, "UUID" => Ty::Uuid,
-        "IPv4" => Ty::Ipv4, "IPv6" => Ty::Ipv6,
+        "IPv4" => Ty::Ipv4, "IPv6" => Ty::Ipv6, "Nothing" => Ty::Nothing,
         other => return Err(format!("a column of type {} is not a frame cell", other)),
     })
 }
@@ -112,6 +129,12 @@ impl<'a> Reader<'a> {
         let s = &self.b[self.i..end];
         self.i = end;
         Ok(s)
+    }
+    /// How many bytes are left: a count the bytes themselves say is no
+    /// more than these, and room is made for no more (a page that is not
+    /// ClickHouse's, read as one, had asked for more than there is memory).
+    fn left(&self) -> usize {
+        self.b.len() - self.i
     }
     fn leb(&mut self) -> Result<usize, String> {
         let mut out: u64 = 0;
@@ -198,10 +221,11 @@ fn push_cell(r: &mut Reader, t: &Ty, col: &mut Col, valid: &mut Vec<bool>) -> Re
         (Ty::Ipv6, Col::Str(v)) => { let b: [u8; 16] = r.le()?; v.push(&std::net::Ipv6Addr::from(b).to_string()) }
         (Ty::Array(inner), Col::Str(v)) => {
             let n = r.leb()?;
-            let mut items = Vec::with_capacity(n);
+            let mut items = Vec::with_capacity(n.min(r.left()));
             for _ in 0..n { items.push(scalar_text(r, inner)?); }
             v.push(&format!("[{}]", items.join(", ")))
         }
+        (Ty::Nothing, _) => return Err("a value of type Nothing, which has none".into()),
         (t, _) => return Err(format!("a column of type {:?} is not a frame cell", t)),
     }
     Ok(())
@@ -286,6 +310,9 @@ pub fn frame_of_rowbinary(b: &[u8]) -> Result<CrowFrame, String> {
 fn decode(b: &[u8]) -> Result<(Vec<String>, Vec<Col>, Vec<Vec<bool>>), String> {
     let mut r = Reader { b, i: 0 };
     let n = r.leb()?;
+    if n > r.left() {
+        return Err(format!("the rows end early: {} columns in {} bytes", n, r.left()));
+    }
     let mut names = Vec::with_capacity(n);
     for _ in 0..n { names.push(r.str()?.to_string()); }
     let mut types = Vec::with_capacity(n);
@@ -446,13 +473,15 @@ fn as_float(cell: &Cell, what: &str) -> Result<f64, String> {
     }
 }
 
-/// A cell as UTC milliseconds: a moment as it is, a number as seconds,
-/// text as the frame reads a date or time.
+/// A cell as UTC milliseconds: a moment as it is, a number as seconds to
+/// the nearest (1.001 s had been cut to 1000 ms), text as the frame reads a
+/// date or time.
 fn as_millis(cell: &Cell, what: &str) -> Result<i64, String> {
     match cell {
         Cell::Moment(ms) => Ok(*ms),
-        Cell::Int(n) => Ok(n * 1000),
-        Cell::Float(x) => Ok((x * 1000.0) as i64),
+        Cell::Int(n) => n.checked_mul(1000).ok_or_else(|| format!("cannot write {} as {}: past its range", n, what)),
+        Cell::Float(x) if (x * 1000.0).abs() < i64::MAX as f64 => Ok((x * 1000.0).round() as i64),
+        Cell::Float(x) => Err(format!("cannot write {} as {}: past its range", x, what)),
         Cell::Bool(_) => Err(format!("cannot write a bool as {}", what)),
         Cell::Str(s) => crate::frame::parse_datetime(s).map(|(ms, _)| ms).ok_or_else(|| format!("cannot write '{}' as {}", s, what)),
         Cell::Vector(_) => Err(format!("cannot write a vector as {}", what)),
@@ -513,12 +542,30 @@ fn put_cell(out: &mut Vec<u8>, t: &Ty, cell: &Cell, column: &str) -> Result<(), 
             out.extend_from_slice(bytes);
             out.extend(std::iter::repeat_n(0, n - bytes.len()));
         }
-        Ty::Date => out.extend_from_slice(&((as_millis(cell, &what(t))?.div_euclid(86_400_000)) as u16).to_le_bytes()),
-        Ty::Date32 => out.extend_from_slice(&((as_millis(cell, &what(t))?.div_euclid(86_400_000)) as i32).to_le_bytes()),
-        Ty::DateTime => out.extend_from_slice(&((as_millis(cell, &what(t))?.div_euclid(1000)) as u32).to_le_bytes()),
+        // a date or a time the column's type holds; one before 1970 or past
+        // its last is refused (its days had been cut to the type's width:
+        // 1960-01-01 had been written as 2139-06-07)
+        Ty::Date => {
+            let ms = as_millis(cell, &what(t))?;
+            let days = u16::try_from(ms.div_euclid(86_400_000)).map_err(|_| outside(ms, &what(t)))?;
+            out.extend_from_slice(&days.to_le_bytes());
+        }
+        Ty::Date32 => {
+            let ms = as_millis(cell, &what(t))?;
+            let days = i32::try_from(ms.div_euclid(86_400_000)).map_err(|_| outside(ms, &what(t)))?;
+            out.extend_from_slice(&days.to_le_bytes());
+        }
+        Ty::DateTime => {
+            let ms = as_millis(cell, &what(t))?;
+            let secs = u32::try_from(ms.div_euclid(1000)).map_err(|_| outside(ms, &what(t)))?;
+            out.extend_from_slice(&secs.to_le_bytes());
+        }
         Ty::DateTime64(scale) => {
             let ms = as_millis(cell, &what(t))?;
-            let ticks = if *scale >= 3 { ms * 10i64.pow(scale - 3) } else { ms / 10i64.pow(3 - scale) };
+            let ticks = match scale.checked_sub(3) {
+                Some(more) => 10i64.checked_pow(more).and_then(|k| ms.checked_mul(k)).ok_or_else(|| outside(ms, &what(t)))?,
+                None => ms.div_euclid(10i64.pow(3 - scale)),
+            };
             out.extend_from_slice(&ticks.to_le_bytes());
         }
         Ty::Bool => out.push(u8::from(match cell {
@@ -528,7 +575,13 @@ fn put_cell(out: &mut Vec<u8>, t: &Ty, cell: &Cell, column: &str) -> Result<(), 
         Ty::Enum8(names) | Ty::Enum16(names) => {
             let value = match cell {
                 Cell::Str(s) => names.iter().find(|(_, n)| n == s).map(|(v, _)| *v).ok_or_else(|| format!("cannot write '{}' as {}: no such name", s, what(t)))?,
-                other => as_int(other, &what(t))?,
+                other => {
+                    let n = as_int(other, &what(t))?;
+                    if !names.iter().any(|(v, _)| *v == n) {
+                        return Err(format!("cannot write {} as {}: none of its numbers", n, what(t)));
+                    }
+                    n
+                }
             };
             if matches!(t, Ty::Enum8(_)) {
                 out.push(value as i8 as u8);
@@ -539,7 +592,9 @@ fn put_cell(out: &mut Vec<u8>, t: &Ty, cell: &Cell, column: &str) -> Result<(), 
         Ty::Uuid => {
             let text = as_text(cell);
             let hex: String = text.chars().filter(|c| *c != '-').collect();
-            let x = u128::from_str_radix(&hex, 16).map_err(|_| format!("cannot write '{}' as {}", text, what(t)))?;
+            // (thirty-two digits: `abc` had been read as the number it writes)
+            let whole = hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+            let x = u128::from_str_radix(&hex, 16).ok().filter(|_| whole).ok_or_else(|| format!("cannot write '{}' as {}", text, what(t)))?;
             out.extend_from_slice(&((x >> 64) as u64).to_le_bytes());
             out.extend_from_slice(&(x as u64).to_le_bytes());
         }
@@ -564,8 +619,15 @@ fn put_cell(out: &mut Vec<u8>, t: &Ty, cell: &Cell, column: &str) -> Result<(), 
             }
             _ => return Err(format!("cannot write {} from a frame's cell", what(t))),
         },
+        Ty::Nothing => return Err(format!("cannot write {}: it holds no value", what(t))),
     }
     Ok(())
+}
+
+/// Why a moment is not written: the column's type holds none so early, or
+/// so late.
+fn outside(ms: i64, what: &str) -> String {
+    format!("cannot write {} as {}: past its range", crate::frame::format_datetime(ms, 0), what)
 }
 
 /// A missing cell: NULL where the column can hold one, else the type's
@@ -779,6 +841,58 @@ mod tests {
         let empty = [&[1u8, 1, b'n', 5][..], b"UInt8"].concat();
         let f = frame_of_rowbinary(&empty).unwrap();
         assert_eq!((f.columns.clone(), f.nrows()), (vec!["n".to_string()], 0));
+    }
+
+    /// `SELECT NULL` and `SELECT []` hold no value, and a
+    /// `SimpleAggregateFunction` column (a rollup's) holds its second
+    /// part's: each had been refused as no frame cell
+    #[test]
+    fn a_column_of_nothing_and_a_simple_aggregate_are_read() {
+        let one = |ty: &str, row: &[u8]| frame_of_rowbinary(&[&[1u8, 1, b'x', ty.len() as u8][..], ty.as_bytes(), row].concat());
+        let f = one("Nullable(Nothing)", &[1]).unwrap();
+        assert_eq!((f.nrows(), f.validity[0].to_vec()), (1, vec![false]));
+        assert!(matches!(one("Array(Nothing)", &[0]).unwrap().data[0].as_ref(), Column::Str(v) if v.to_vec() == ["[]"]));
+        let f = one("SimpleAggregateFunction(sum, UInt64)", &7u64.to_le_bytes()).unwrap();
+        assert!(matches!(f.data[0].as_ref(), Column::Int(v) if v == &[7]));
+        let f = one("SimpleAggregateFunction(groupUniqArrayArray(2, 3), Nullable(Decimal(9, 2)))", &[0, 0xd2, 4, 0, 0]).unwrap();
+        assert!(matches!(f.data[0].as_ref(), Column::Float(v) if v == &[12.34]));
+    }
+
+    /// A count no bytes stand behind is refused before room is made for it:
+    /// an answer that is not ClickHouse's had asked for more than there is
+    /// memory, and ended the program
+    #[test]
+    fn a_count_past_the_bytes_there_are_is_refused() {
+        let huge = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+        assert_eq!(frame_of_rowbinary(&huge).unwrap_err(), format!("the rows end early: {} columns in 0 bytes", i64::MAX));
+        let row = [&[1u8, 1, b'x', 12][..], b"Array(UInt8)", &huge].concat();
+        assert_eq!(frame_of_rowbinary(&row).unwrap_err(), format!("the rows end early at byte {}", row.len()));
+    }
+
+    /// A moment, an enum's number or a UUID the column's type cannot hold is
+    /// refused with its column, where another value had been written:
+    /// 1960-01-01 as 2139-06-07 in a `Date`, 2150-01-01 as 1970-07-28
+    #[test]
+    fn a_value_its_type_cannot_hold_is_refused() {
+        let day = 86_400_000i64;
+        let write = |c: Column, ty: &str| rowbinary_of_frame(&CrowFrame::new(vec!["x".into()], vec![c], vec![vec![true]]), &[ty.to_string()]);
+        let moment = |ms: i64| Column::DateTime(vec![ms], vec![0]);
+        assert_eq!(write(moment(-3653 * day), "Date").unwrap_err(), "cannot write 1960-01-01 as column 'x' (Date): past its range");
+        assert_eq!(write(moment(65535 * day), "Date").unwrap(), u16::MAX.to_le_bytes());
+        assert!(write(moment(65536 * day), "Date").unwrap_err().ends_with("(Date): past its range"));
+        assert!(write(moment(-1000), "DateTime").unwrap_err().ends_with("(DateTime): past its range"));
+        assert_eq!(write(moment(u32::MAX as i64 * 1000), "DateTime").unwrap(), u32::MAX.to_le_bytes());
+        assert!(write(moment((u32::MAX as i64 + 1) * 1000), "DateTime").is_err());
+        assert_eq!(write(moment(-3653 * day), "Date32").unwrap(), (-3653i32).to_le_bytes());
+        // the hundredth of a second before 1970 is not the one after it
+        assert_eq!(write(moment(-5), "DateTime64(2)").unwrap(), (-1i64).to_le_bytes());
+        assert!(write(moment(i64::MAX / 1000), "DateTime64(9)").unwrap_err().ends_with("past its range"));
+        assert_eq!(write(Column::Int(vec![i64::MAX]), "DateTime").unwrap_err(), "cannot write 9223372036854775807 as column 'x' (DateTime): past its range");
+        assert_eq!(write(Column::Float(vec![1.001]), "DateTime64(3)").unwrap(), 1001i64.to_le_bytes());
+        assert!(write(Column::Float(vec![f64::NAN]), "DateTime").unwrap_err().ends_with("past its range"));
+        assert_eq!(write(Column::Int(vec![2]), "Enum8('a' = 1)").unwrap_err(), "cannot write 2 as column 'x' (Enum8([(1, \"a\")])): none of its numbers");
+        assert_eq!(write(Column::Int(vec![1]), "Enum8('a' = 1)").unwrap(), [1]);
+        assert!(write(Column::strs(vec!["abc".into()]), "UUID").unwrap_err().starts_with("cannot write 'abc' as column 'x'"));
     }
 
     /// A decoded column of few distinct values is held by a dictionary,

@@ -77,19 +77,24 @@ fn _auth_lines[parts]
         lines = push[lines, 'authorization: Basic `token`']
     return lines
 
+--- when a statement's answer is given up on: never. The server is at work
+--- on it, and the ten minutes a request had been given failed a statement
+--- that took more, and ran it again
+fn _as_long_as_it_takes[]
+    return now[] + 315360000.0
+
 --- one statement POSTed, its answer: the server's status and body. The
 --- query id is noted on the connection for a cancel, and stays noted: a
 --- stop leaves the request with a failed answer, which the cancel then
 --- reads the id for (every request notes its own before it is sent)
-fn _request_on[parts, s, statement, format, id]
+fn _request_on[parts, s, statement, format, id, settings = '']
     database = encode[_part[parts, 'database'], 'url']
-    path = '/?database=`database`&default_format=`format`&query_id=`id`'
+    path = '/?database=`database`&default_format=`format`&query_id=`id``settings`'
     note[s, 'query', id]
-    deadline = now[] + 600.0
-    a = exchange_on[s, _shown[parts], 'POST', path, _auth_lines[parts], bytes[statement], deadline, true]
+    a = exchange_on[s, _shown[parts], 'POST', path, _auth_lines[parts], bytes[statement], _as_long_as_it_takes[], true]
     if not a.ok
         return a
-    note[s, 'until', _kept_until[a]]
+    note[s, 'until', _kept_until[s, a]]
     return a
 
 --- until when the server keeps the connection open for another request,
@@ -99,8 +104,13 @@ fn _request_on[parts, s, statement, format, id]
 --- A request that failed is handed back before this is asked: every
 --- failure of an exchange is the socket's, and the pool lets its
 --- connection go (the answer is never a failure here: a call handed one
---- is that failure, and its body never runs)
-fn _kept_until[a]
+--- is that failure, and its body never runs). No longer than the answer,
+--- where the server says it closes the connection, or the request was not
+--- sent whole
+fn _kept_until[s, a]
+    closes = 'connection' in a.headers and lower[a.headers['connection']] eq 'close'
+    if closes or noted[s, 'spent'] eq 'yes'
+        return '0'
     if 'keep-alive' not in a.headers
         return ''
     for piece in split[a.headers['keep-alive'], ',']
@@ -108,7 +118,9 @@ fn _kept_until[a]
         if len[kv] eq 2 and lower[trim[kv[0]]] eq 'timeout'
             secs = float[trim[kv[1]]]
             if secs.ok and secs gt 1.0
-                until = now[] + secs - 1.0
+                --- (in seconds, as the handle reads it: a moment's own
+                --- text is a date, which had never come)
+                until = float[now[]] + secs - 1.0
                 return '`until`'
     return ''
 
@@ -117,11 +129,10 @@ fn _request_bytes_on[parts, s, statement, data, id]
     database = encode[_part[parts, 'database'], 'url']
     path = '/?database=`database`&query_id=`id`'
     note[s, 'query', id]
-    deadline = now[] + 600.0
-    a = exchange_on[s, _shown[parts], 'POST', path, _auth_lines[parts], concat[bytes['`statement`\n'], data], deadline, true]
+    a = exchange_on[s, _shown[parts], 'POST', path, _auth_lines[parts], concat[bytes['`statement`\n'], data], _as_long_as_it_takes[], true]
     if not a.ok
         return a
-    note[s, 'until', _kept_until[a]]
+    note[s, 'until', _kept_until[s, a]]
     return a
 
 --- the server's exception, its C++ frames dropped: the message, with the
@@ -132,6 +143,102 @@ fn _server_error[body]
         message = split[message, mark][0]
     return replace[trim[message], 'DB::Exception: DB::Exception: ', 'DB::Exception: ']
 
+--- the exception a server writes into an answer it has begun — a query
+--- that ran out of memory after its first rows — before it closes the
+--- connection: in the end of the answer, which the HTTP client noted, empty
+--- where that holds none. The connection is spent, and let go
+fn _late_error[s]
+    said = _exception_in[noted[s, 'cut']]
+    if len[said] gt 0
+        note[s, 'until', '0']
+    return said
+
+--- the exception the end of an answer holds, after its last rows' bytes: a
+--- code, and the words after it (which may name another's code)
+fn _exception_in[said]
+    pieces = split[said, 'DB::Exception: ']
+    codes = split[pieces[0], 'Code: ']
+    if len[pieces] lt 2 or len[codes] lt 2
+        return ''
+    code = codes[len[codes] - 1]
+    words = slice[said, len[pieces[0]], len[said]]
+    return _server_error['Code: `code``words`']
+
+--- whether a byte is one of a name's: a letter, a digit, `_`, or part of a
+--- letter past ASCII
+fn _in_name[c]
+    return c gte 128 or c eq 95 or (c gte 48 and c lte 57) or (c gte 65 and c lte 90) or (c gte 97 and c lte 122)
+
+--- where the string or the quoted name that begins at a byte ends: at its
+--- closing quote, a doubled one and one after a backslash being the quote
+--- itself
+fn _past_quote[b, i]
+    n = len[b]
+    quote = byte[b, i]
+    j = i + 1
+    while j lt n
+        c = byte[b, j]
+        if c eq 92
+            j = j + 2
+        else
+            if c ne quote
+                j = j + 1
+            else
+                if j + 1 eq n or byte[b, j + 1] ne quote
+                    return j + 1
+                j = j + 2
+    return n
+
+--- where the first of some bytes after a place ends, or the statement
+fn _past_first[b, i, words]
+    at = find[slice[b, i, len[b]], words]
+    if at lt 0
+        return len[b]
+    return i + at + len[words]
+
+--- where the text between dollar tags that begins at a byte ends; after
+--- the byte itself where no tag begins there
+fn _past_dollars[b, i]
+    n = len[b]
+    j = i + 1
+    while j lt n and _in_name[byte[b, j]]
+        j = j + 1
+    if j eq n or byte[b, j] ne 36
+        return i + 1
+    return _past_first[b, j + 1, slice[b, i, j + 1]]
+
+--- where what begins at a byte of a statement ends: a string, a quoted
+--- name, a comment (`-- …`, `# …`, `/* … */`), a text between dollar tags,
+--- or else the byte itself
+fn _past[b, i]
+    c = byte[b, i]
+    after = 0
+    if i + 1 lt len[b]
+        after = byte[b, i + 1]
+    if c eq 39 or c eq 34 or c eq 96
+        return _past_quote[b, i]
+    if (c eq 45 and after eq 45) or (c eq 35 and (after eq 32 or after eq 33))
+        return _past_first[b, i, bytes['\n']]
+    if c eq 47 and after eq 42
+        return _past_first[b, i + 2, bytes['*/']]
+    if c eq 36
+        return _past_dollars[b, i]
+    return i + 1
+
+--- where each `?` of a statement stands for a parameter: one in a string,
+--- a quoted name or a comment is what it is there, and a quote in one of
+--- those ends nothing outside it
+fn _placeholders[b]
+    at = []
+    i = 0
+    while i lt len[b]
+        if byte[b, i] eq 63
+            at = push[at, i]
+            i = i + 1
+        else
+            i = _past[b, i]
+    return at
+
 --- `?` placeholders outside string literals filled from the parameters
 --- (JSON, as the handle hands them): NULL, numbers, 1 or 0 for a truth,
 --- text quoted with its quotes and backslashes escaped; a count that
@@ -141,43 +248,32 @@ fn _substituted[sql, params]
     if not given.ok or type[given] ne 'array'
         return error['SQL params must be an array', 'db']
     count = len[given]
-    out = ''
-    idx = 0
-    in_string = false
-    escaping = false
-    for c in split[sql, '']
-        if len[c] gt 0
-            if escaping
-                out = '`out``c`'
-                escaping = false
-            else
-                if c eq '\''
-                    in_string = not in_string
-                    out = '`out``c`'
-                else
-                    if c eq '\\' and in_string
-                        out = '`out``c`'
-                        escaping = true
-                    else
-                        if c eq '?' and not in_string
-                            if idx gte count
-                                return error['SQL has more ? placeholders than params (`count` given)', 'db']
-                            item = given[idx]
-                            filled = 'NULL'
-                            if item.ok
-                                made = _literal[item]
-                                if not made.ok
-                                    return error[made.reason, 'db']
-                                filled = made
-                            out = '`out``filled`'
-                            idx = idx + 1
-                        else
-                            out = '`out``c`'
-    if idx ne count
+    b = bytes[sql]
+    at = _placeholders[b]
+    idx = len[at]
+    if idx gt count
+        return error['SQL has more ? placeholders than params (`count` given)', 'db']
+    if idx lt count
         return error['SQL has `idx` ? placeholders but `count` params were given', 'db']
-    return out
+    if count eq 0
+        return sql
+    out = []
+    begun = 0
+    for k in range[count]
+        filled = 'NULL'
+        item = given[k]
+        if item.ok
+            made = _literal[item]
+            if not made.ok
+                return error[made.reason, 'db']
+            filled = made
+        out = push[push[out, slice[b, begun, at[k]]], bytes[filled]]
+        begun = at[k] + 1
+    out = push[out, slice[b, begun, len[b]]]
+    return text[concat[out], '?']
 
---- one parameter as the statement's literal (a NULL never reaches it)
+--- one parameter as the statement's literal (a NULL never reaches it); a
+--- number below 0 after a space, since `10-?` had become `10--5`, a comment
 fn _literal[p]
     kind = type[p]
     if kind eq 'bool'
@@ -185,7 +281,10 @@ fn _literal[p]
             return '1'
         return '0'
     if kind eq 'int' or kind eq 'float'
-        return encode[p]
+        number = encode[p]
+        if starts[number, '-']
+            return ' `number`'
+        return number
     if kind eq 'str'
         shown_p = str[p]
         if not shown_p.ok
@@ -215,6 +314,10 @@ fn _kind_of[t]
         if starts[inner, 'LowCardinality(']
             inner = slice[inner, 15, len[inner] - 1]
             stripping = true
+        if starts[inner, 'SimpleAggregateFunction(']
+            held = slice[inner, 24, len[inner] - 1]
+            inner = trim[slice[held, len[split[held, ','][0]] + 1, len[held]]]
+            stripping = true
         if starts[inner, 'Nullable(']
             inner = slice[inner, 9, len[inner] - 1]
             if inner ne 'Nothing'
@@ -241,6 +344,9 @@ fn ch_query[parts, s, sql, params]
         return error[statement.reason, 'db']
     a = _request_on[parts, s, statement, 'RowBinaryWithNamesAndTypes', _fresh_id[]]
     if not a.ok
+        late = _late_error[s]
+        if len[late] gt 0
+            return error['clickhouse query error: `late`', 'db']
         return error['clickhouse query error: `a.reason`', 'sys']
     if a.status ne 200
         said = _server_error[text[a.body, '?']]
@@ -262,15 +368,50 @@ fn ch_exec[parts, s, sql, params]
         return error[statement.reason, 'db']
     a = _request_on[parts, s, statement, 'TabSeparated', _fresh_id[]]
     if not a.ok
+        late = _late_error[s]
+        if len[late] gt 0
+            return error['clickhouse exec error: `late`', 'db']
         return error['clickhouse exec error: `a.reason`', 'sys']
     if a.status ne 200
         said = _server_error[text[a.body, '?']]
         return error['clickhouse exec error: `said`', 'db']
     return 0
 
+--- a cell of TabSeparated as the text it holds, its backslashes read (an
+--- `Enum8('a' = 1)` comes as `Enum8(\\'a\\' = 1)`)
+fn _cell_text[cell]
+    if '\\' not in cell
+        return cell
+    out = ''
+    escaped = false
+    for c in split[cell, '']
+        if len[c] gt 0
+            if escaped
+                held = c
+                if c eq 'n'
+                    held = '\n'
+                if c eq 't'
+                    held = '\t'
+                if c eq 'r'
+                    held = '\r'
+                out = '`out``held`'
+                escaped = false
+            else
+                if c eq '\\'
+                    escaped = true
+                else
+                    out = '`out``c`'
+    return out
+
+--- a column's name as a statement holds it, in its quotes: a name comes
+--- from a frame, and a frame's from a file's header, which is no statement
+fn _quoted_name[name]
+    held = replace[replace[name, '\\', '\\\\'], '"', '\\"']
+    return '"`held`"'
+
 --- the table's columns and types, as DESCRIBE says them
-fn _described[parts, s, what]
-    a = _request_on[parts, s, 'DESCRIBE TABLE `what`', 'TabSeparated', _fresh_id[]]
+fn _described[parts, s, what, settings = '']
+    a = _request_on[parts, s, 'DESCRIBE TABLE `what`', 'TabSeparated', _fresh_id[], settings]
     if not a.ok
         return error['clickhouse describe error: `a.reason`', 'sys']
     if a.status ne 200
@@ -291,15 +432,18 @@ fn ch_insert[parts, s, table, f]
         found = ''
         for line in split[trim[said], '\n']
             cells = split[line, '\t']
-            if len[cells] gt 1 and cells[0] eq name
-                found = cells[1]
+            if len[cells] gt 1 and _cell_text[cells[0]] eq name
+                found = _cell_text[cells[1]]
         if len[found] eq 0
             return error['clickhouse insert error: table `table` has no column `name`', 'db']
         types = push[types, found]
     data = rowbinary_of_frame[f, types]
     if not data.ok
         return error['clickhouse insert error: `data.reason`', 'db']
-    names = join[f.columns, ', ']
+    quoted = []
+    for name in f.columns
+        quoted = push[quoted, _quoted_name[name]]
+    names = join[quoted, ', ']
     a = _request_bytes_on[parts, s, 'INSERT INTO `table` (`names`) FORMAT RowBinary', data, _fresh_id[]]
     if not a.ok
         return error['clickhouse insert error: `a.reason`', 'sys']
@@ -308,28 +452,50 @@ fn ch_insert[parts, s, table, f]
         return error['clickhouse insert error: `why`', 'db']
     return len[f]
 
+--- whether a refusal is for one of some codes
+fn _refused_for[reason, codes]
+    for code in codes
+        if 'Code: `code`. ' in reason
+            return true
+    return false
+
+--- what the server says a statement answers. Asked as a `view(…)`, whose
+--- columns are read off it; asked as a subquery, its own scalar subqueries
+--- are run to plan it, and a build had run a program's at every check, for
+--- as long as they took. (One that stands in brackets, or an EXPLAIN, is
+--- no view, nor is any on a server that has no such function: those are
+--- asked as subqueries.) The server has the seconds it is given, and stops
+--- when the connection closes, which it looks at only for what reads; an
+--- account that may set nothing asks without
+fn _answers[parts, s, statement]
+    given = _part[parts, 'describe']
+    settings = ''
+    if len[given] gt 0
+        settings = '&max_execution_time=`given`&readonly=2&cancel_http_readonly_queries_on_client_close=1'
+    said = _described[parts, s, 'view(`statement`\n)', settings]
+    if _refused_for[said.reason, ['164', '452', '115']]
+        settings = ''
+        said = _described[parts, s, 'view(`statement`\n)', settings]
+    if _refused_for[said.reason, ['62', '46']]
+        said = _described[parts, s, '(`statement`\n)', settings]
+    if _refused_for[said.reason, ['159']]
+        return error['clickhouse describe error: the server did not say in the `given` s it is given what this statement answers, and stopped', 'db']
+    return said
+
 --- `ch_describe[parts, stream, sql]`: the columns the statement answers,
---- without running it (`DESCRIBE TABLE (…)` plans and reads nothing; a
+--- without running it (`DESCRIBE TABLE view(…)` plans and reads nothing; a
 --- run with LIMIT 0 read a whole table where the statement said LIMIT 1,
 --- seventeen seconds) — a frame of `name` and `kind`, a kind `?` after it
 --- where the column can hold NULL (its parameters stand in as NULL)
 fn ch_describe[parts, s, sql]
-    nulls = '['
-    n = 0
-    in_string = false
-    for c in split[sql, '']
-        if c eq '\''
-            in_string = not in_string
-        if c eq '?' and not in_string
-            if n gt 0
-                nulls = '`nulls`,'
-            nulls = '`nulls`null'
-            n = n + 1
-    nulls = '`nulls`]'
-    filled = _substituted[sql, nulls]
+    nulls = []
+    for at in _placeholders[bytes[sql]]
+        nulls = push[nulls, 'null']
+    listed = join[nulls, ',']
+    filled = _substituted[sql, '[`listed`]']
     if not filled.ok
         return error[filled.reason, 'db']
-    said = _described[parts, s, '(`filled`)']
+    said = _answers[parts, s, filled]
     if not said.ok
         return said
     names = []
@@ -337,8 +503,8 @@ fn ch_describe[parts, s, sql]
     for line in split[trim[said], '\n']
         cells = split[line, '\t']
         if len[cells] gt 1
-            names = push[names, cells[0]]
-            kinds = push[kinds, _kind_of[cells[1]]]
+            names = push[names, _cell_text[cells[0]]]
+            kinds = push[kinds, _kind_of[_cell_text[cells[1]]]]
     if len[names] eq 0
         return error['clickhouse describe: unexpected DESCRIBE output', 'db']
     out = frame.new[]
@@ -411,12 +577,55 @@ test the_statement_takes_its_parameters_as_literals[]
     assert[_substituted['? ?', '[1]'].reason eq 'SQL has more ? placeholders than params (1 given)']
     assert[_substituted['?', '[1, 2]'].reason eq 'SQL has 1 ? placeholders but 2 params were given']
     assert[not _substituted['SELECT ?', '[[1, 2]]'].ok]
+    assert[_substituted['SELECT 10-?, ?', '[-5, -0.5]'] eq 'SELECT 10- -5,  -0.5']
+
+--- a `?` in a string, a quoted name or a comment is no parameter, and a
+--- quote in one of those opens none
+test a_parameter_is_filled_where_one_stands[]
+    assert[_substituted['SELECT ? -- it\'s the first?\n, ?', '[1, 2]'] eq 'SELECT 1 -- it\'s the first?\n, 2']
+    assert[_substituted['SELECT /* it\'s? */ ? # one?', '[1]'] eq 'SELECT /* it\'s? */ 1 # one?']
+    assert[_substituted['SELECT "it\'s?", ? FROM t', '[1]'] eq 'SELECT "it\'s?", 1 FROM t']
+    assert[_substituted['SELECT \'it\\\'s?\', \'a\'\'b?\', ?', '["é?"]'] eq 'SELECT \'it\\\'s?\', \'a\'\'b?\', \'é?\'']
+    assert[_substituted['SELECT $a$it\'s?$a$, ?', '[1]'] eq 'SELECT $a$it\'s?$a$, 1']
+
+--- an exception that came after rows is the statement's, as the server
+--- wrote it (25.7 marks it, and sends it as a chunk of its own)
+test a_late_exception_is_read_from_the_answers_end[]
+    late = '�Code: 7�\r\n__exception__\r\nCode: 395. DB::Exception: Value passed: 2. (FUNCTION_THROW) (version 25.7.2.54 (official build))\n'
+    assert[_exception_in[late] eq 'Code: 395. DB::Exception: Value passed: 2. (FUNCTION_THROW) (version 25.7.2.54 (official build))']
+    assert[_exception_in['rowsCode: 279. DB::Exception: all failed: Code: 210. DB::Exception: refused'] eq 'Code: 279. DB::Exception: all failed: Code: 210. DB::Exception: refused']
+    assert[_exception_in['Code: 7 of the rows'] eq '' and _exception_in[''] eq '']
+
+--- a refusal is told by its code, in the place of one
+test a_refusal_is_told_by_its_code[]
+    limits = 'clickhouse describe error: Code: 164. DB::Exception: Cannot modify \'readonly\' setting in readonly mode. (READONLY)'
+    assert[_refused_for[limits, ['452', '164']] and not _refused_for[limits, ['16', '62']] and not _refused_for['', ['62']]]
+
+--- a frame's column names are names in the statement, whatever they hold,
+--- and what DESCRIBE wrote with backslashes is read without them
+test a_name_is_quoted_and_a_cell_is_read[]
+    assert[_quoted_name['order'] eq '"order"' and _quoted_name['a"b\\'] eq '"a\\"b\\\\"']
+    assert[_cell_text['Enum8(\\\'a\\\' = 1)'] eq 'Enum8(\'a\' = 1)' and _cell_text['a\\tb\\\\n'] eq 'a\tb\\n']
+    assert[_kind_of['SimpleAggregateFunction(sum, Nullable(UInt64))'] eq 'int?' and _kind_of['SimpleAggregateFunction(max, DateTime)'] eq 'datetime']
 
 test a_connection_is_opened_from_the_parts_as_handed[]
     dead = '{"host":"127.0.0.1","port":1,"user":"","pass":"","database":"d","tls":false}'
     refused = _connection[dead]
     assert[not refused.ok]
     assert[starts[refused.reason, 'clickhouse connection failed: cannot connect to 127.0.0.1:1']]
+
+--- a connection is kept as long as the server says, and not past an answer
+--- that closes it, or one that came before its request was sent whole
+test a_connection_is_kept_as_long_as_the_server_says[]
+    l = listen['127.0.0.1', 0]
+    s = open['127.0.0.1', int[split[address[l], ':'][1]], false, 5.0]
+    kept = _kept_until[s, answer[200, 'OK', map['connection' = 'Keep-Alive', 'keep-alive' = 'timeout=10, max=5'], bytes['']]]
+    left = float[kept] - float[now[]]
+    assert[left gt 5.0 and left lt 10.0, kept]
+    assert[_kept_until[s, answer[200, 'OK', map[], bytes['']]] eq '']
+    assert[_kept_until[s, answer[500, 'No', map['connection' = 'Close', 'keep-alive' = 'timeout=10'], bytes['']]] eq '0']
+    note[s, 'spent', 'yes']
+    assert[_kept_until[s, answer[413, 'No', map['keep-alive' = 'timeout=10'], bytes['']]] eq '0']
 
 test the_servers_words_and_kinds_are_read[]
     assert[_server_error['Code: 60. DB::Exception: DB::Exception: Table x does not exist. (UNKNOWN_TABLE) (version 25.7)\n0. Poco::Exception::Exception(...) @ 0x1\n1. DB::Exception'] eq 'Code: 60. DB::Exception: Table x does not exist. (UNKNOWN_TABLE) (version 25.7)']
