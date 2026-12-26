@@ -206,23 +206,21 @@ fn local_datetime(epoch: i64, zone: &Tz) -> Result<DateTime<Tz>, String> {
 
 /// SVG path for a polyline through (xs, ys), mapped through the scales.
 /// Non-finite points break the line (gap), matching how price series
-/// with holes should render.
+/// with holes should render; a point alone between two gaps is a dash two
+/// pixels wide (a line of one point has no length, and showed nothing).
 pub fn path_line(xs: &[f64], ys: &[f64], sx: &Scale, sy: &Scale) -> String {
     let n = xs.len().min(ys.len());
     let mut out = String::with_capacity(n * 14);
-    let mut pen_down = false;
-    for i in 0..n {
-        if !(xs[i].is_finite() && ys[i].is_finite()) {
-            pen_down = false;
-            continue;
-        }
+    let there = |i: usize| i < n && xs[i].is_finite() && ys[i].is_finite();
+    for i in (0..n).filter(|&i| there(i)) {
         let x = sx.map(xs[i]);
         let y = sy.map(ys[i]);
-        if pen_down {
+        if i > 0 && there(i - 1) {
             out.push_str(&format!("L{:.2} {:.2}", x, y));
-        } else {
+        } else if there(i + 1) {
             out.push_str(&format!("M{:.2} {:.2}", x, y));
-            pen_down = true;
+        } else {
+            out.push_str(&format!("M{:.2} {:.2}L{:.2} {:.2}", x - 1.0, y, x + 1.0, y));
         }
     }
     out
@@ -400,7 +398,7 @@ mod tests {
         let sx = Scale::new(0.0, 3.0, 0.0, 300.0);
         let sy = Scale::new(0.0, 10.0, 100.0, 0.0);
         let p = path_line(&[0.0, 1.0, 2.0, 3.0], &[0.0, 5.0, f64::NAN, 10.0], &sx, &sy);
-        assert_eq!(p, "M0.00 100.00L100.00 50.00M300.00 0.00");
+        assert_eq!(p, "M0.00 100.00L100.00 50.00M299.00 0.00L301.00 0.00", "a point alone shows");
     }
 
     #[test]
