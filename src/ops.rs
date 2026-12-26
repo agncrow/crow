@@ -1394,7 +1394,7 @@ pub fn view_control(name: &str, key: &str, vals: &[CrowValue]) -> Result<tree::N
             let kind = match &vals[2].value {
                 Value::Str(k) if !k.is_empty() => k.clone(),
                 _ => match &vals[1].value {
-                    Value::Int(_) | Value::Float(_) => "number".to_string(),
+                    Value::Int(_) | Value::Big(_) | Value::Float(_) => "number".to_string(),
                     _ => "text".to_string(),
                 },
             };

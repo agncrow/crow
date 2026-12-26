@@ -2788,7 +2788,10 @@ impl Emitter {
         // gathering what an iteration yielded, errors included)
         // (a function of the program's named like an element is a call,
         // not the element: it hands a failed argument on)
+        // nor the check of a tensor's rank, which the call it stands in
+        // opens (`unwrapped_through`)
         let skip = (!propagates && matches!(target, Target::Runtime(_) | Target::Row(_)))
+            || matches!(target, Target::Row(row) if std::ptr::eq(row, crate::table::rank_held()))
             || matches!(name.as_str(), "log" | "assert" | "cpu" | "gpu" | "type" | "error" | "captured" | "running")
             || (self.needs_ui && !from_module && !matches!(target, Target::User(_)) && (name == "chart" || name == "table" || crate::lower::UI_ELEMENTS.contains(&name.as_str())));
         if !skip {
@@ -2973,6 +2976,15 @@ impl Emitter {
             // may(…))` had read a failed value's default, 0, where the
             // interpreter's call failed with it — crow check --self)
             Expr::Convert { how: Convert::ToList | Convert::ToTensor | Convert::IntToFloat | Convert::IntsToFloats | Convert::ToBig | Convert::ToDecimal | Convert::ToFraction | Convert::Proven | Convert::ToSmall(_), expr, .. } => match expr.as_ref() {
+                node @ Expr::Convert { how: Convert::Unwrap, expr: inner, .. } if matches!(self.tt(inner), Ty::Result(_)) => Some((node, inner)),
+                deeper => self.unwrapped_through(deeper),
+            },
+            // (the check of a tensor's rank, which the lowering hands the
+            // argument through, reads the payload too: it had been printed
+            // over the value unopened, and a tensor that can fail, of a rank
+            // nothing states, handed where another call hands a matrix, did
+            // not build; parity 641)
+            Expr::Call { target: Target::Row(row), args, .. } if std::ptr::eq(*row, crate::table::rank_held()) => match args.first()? {
                 node @ Expr::Convert { how: Convert::Unwrap, expr: inner, .. } if matches!(self.tt(inner), Ty::Result(_)) => Some((node, inner)),
                 deeper => self.unwrapped_through(deeper),
             },

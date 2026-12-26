@@ -3487,9 +3487,15 @@ impl<'a> Retype<'a> {
                         }
                         // (a form that takes any value as it is: `type`, `str`)
                         let shows = matches!(other, Target::Runtime(n) if crate::table::rows_named(n.rsplit('.').next().unwrap_or(n)).any(|r| r.params.first().is_some_and(|k| k.takes_big() == crate::table::TakesBig::AsIs)));
-                        let takes = if shows { crate::table::TakesBig::AsIs } else { crate::table::TakesBig::Refused };
-                        for a in args.iter_mut().take(own) {
+                        // (a control holds its variable as it is, and by its
+                        // name: `field['Grown', grown]` of a growing int, cut
+                        // to 64 bits first, was bound to nothing — what the
+                        // reader typed there reached no variable, in either
+                        // mode; tests/served 71)
+                        let binds = |i: usize, t: &Target| matches!(t, Target::Runtime(n) if crate::table::rows_named(n.rsplit('.').next().unwrap_or(n)).any(|r| r.props.contains(&crate::table::Prop::Binds(i))));
+                        for (i, a) in args.iter_mut().take(own).enumerate() {
                             if has_big(&a.ty()) {
+                                let takes = if shows || binds(i, other) { crate::table::TakesBig::AsIs } else { crate::table::TakesBig::Refused };
                                 *a = handed(take(a), takes, crate::ir::Who::Held);
                             }
                         }

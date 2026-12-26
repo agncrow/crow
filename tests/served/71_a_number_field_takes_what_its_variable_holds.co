@@ -1,0 +1,26 @@
+--- A number's input takes whole numbers where its variable holds one, and
+--- any digits elsewhere: a price field showing 4.11 had named no step, so
+--- the browser held it to 5.11 and 6.11, and a form holding 4.25 was never
+--- sent. A whole number that grows is a number's input too (compiled, it
+--- had been a text's), and is bound to its variable: in both modes it had
+--- been bound to none, so what the reader typed was lost.
+use web, ui
+
+limit = 4.11
+qty = 3
+typed = ''
+grown = 2 ^ 40
+
+fn double[]
+    grown = grown * grown
+
+fn quote[]
+    qty = qty + 1
+
+view ticket[]
+    return form[
+        field['Limit', limit], field['Qty', qty], field['Typed', typed, type = 'number'], field['Grown', grown],
+        button['Quote'], button['Double', click = double], submit = quote]
+
+page['/', ticket]
+serve[3611]

@@ -7600,11 +7600,14 @@ impl<'a> Lowerer<'a> {
                             // (the ranks its copies hold, a bit each)
                             let ranks = 1i64.checked_shl(u32::try_from(dims.len()).unwrap_or(u32::MAX)).unwrap_or(0);
                             let who = named::own_name(&name);
+                            // (one that failed has no rank: the check hands
+                            // its failure on, which is the call's value)
+                            let propagates = matches!(x, Expr::Convert { how: Convert::Unwrap, .. });
                             Expr::Call {
                                 target: Target::Row(crate::table::rank_held()),
                                 args: vec![x, Expr::Const(Const::Int(ranks), Ty::Int), Expr::Const(Const::Str(who), Ty::Str)],
                                 ty: p.clone(),
-                                propagates: false,
+                                propagates,
                             }
                         }
                         _ => x,

@@ -329,7 +329,7 @@ impl Emitter {
                 }
                 let kind = match Emitter::raw(&args[2]) {
                     Expr::Const(Const::Str(s), _) if s.is_empty() => match self.tt(&args[1]) {
-                        Ty::Int | Ty::Float => "\"number\"".to_string(),
+                        Ty::Int | Ty::Big | Ty::Float => "\"number\"".to_string(),
                         _ => "\"text\"".to_string(),
                     },
                     _ => format!("&{}", a[2]),
@@ -363,7 +363,7 @@ impl Emitter {
     fn json_of(&mut self, var: &Expr, at: &str) -> String {
         self.needs_serde_json = true;
         match self.tt(var) {
-            Ty::Str | Ty::Int | Ty::Float | Ty::Bool => format!("crow_runtime::json::ToJson::to_json({})", at),
+            Ty::Str | Ty::Int | Ty::Big | Ty::Float | Ty::Bool => format!("crow_runtime::json::ToJson::to_json({})", at),
             _ => format!("serde_json::Value::String(format!(\"{{}}\", {}))", at),
         }
     }

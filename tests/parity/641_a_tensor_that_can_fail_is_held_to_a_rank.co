@@ -1,0 +1,33 @@
+--- A tensor that can fail, laid in sizes known only as the program runs, is
+--- handed to a function another call hands a matrix: its rank is checked as
+--- the call is made, and where it failed the call answers its failure.
+--- (Compiled, the check was printed over the value unopened, and the program
+--- did not build.)
+use math
+
+struct Sizes[at]
+
+fn listed[t]
+    out = []
+    for d in json[t]
+        out = push[out, int[d]]
+    return out
+
+fn laid[x, dims]
+    if len[dims] eq 1
+        return reshape[x, dims[0]]
+    return reshape[x, dims[0], dims[1]]
+
+fn width[z]
+    return z.shape[1] * 1
+
+fn asked[x, d]
+    b = laid[x, d.at]
+    return width[b]
+
+four = tensor[[1.0, 2.0, 3.0, 4.0]]
+log[asked[four, Sizes[listed['[2, 2]']]]]
+log[width[[[1.0, 2.0, 3.0]]]]
+lost = asked[four, Sizes[listed['two by two']]]
+log[lost.ok, lost.kind]
+log[asked[four, Sizes[listed['[4]']]]]

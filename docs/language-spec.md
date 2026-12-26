@@ -2909,7 +2909,7 @@ Top-level variables in a ui program are reactive state (see Function Scope). Thr
 |---|---|
 | `fetch[url]` | A frame loaded once by HTTP GET when the page connects — from a URL, or from a path of this app's own (`fetch['/api/rows']`) — held where it arrives to the columns the page reads of it (Frames: a frame loaded from a file has the columns the program reads). A server that refuses it answers no rows, as a reader's refusal is its error |
 | `poll[url, seconds]` | The same, re-fetched every `seconds`, one at least, whatever other sources the page polls; every reader re-renders when it changes. A slow source keeps no click waiting: what comes due while its last answer is still out is skipped |
-| `field[label, var, type = '', lines = 0]` | A labeled input two-way bound to reactive variable `var` (inside a view). `type` is the input's kind — `'text'`, `'number'`, `'date'`, `'time'`, `'password'`, `'file'` — and defaults to `'number'` for an int or float variable; `lines = 3` makes it a textarea |
+| `field[label, var, type = '', lines = 0]` | A labeled input two-way bound to reactive variable `var` (inside a view). `type` is the input's kind — `'text'`, `'number'`, `'date'`, `'time'`, `'password'`, `'file'` — and defaults to `'number'` for an int or float variable, which takes whole numbers over an int and any digits over anything else; `lines = 3` makes it a textarea |
 | `slider[label, var, min = 0, max = 100, step = 1]` | A range input bound to a number |
 | `checkbox[label, var]` | A checkbox bound to a bool |
 | `toggle[label, var]` | A switch bound to a bool — the same binding as `checkbox`, drawn as a toggle |

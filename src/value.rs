@@ -129,14 +129,6 @@ impl CrowValue {
     /// The int it is, when it is a plain one (no failure): what a typed
     /// instruction reads (ir_interp/prepared.rs).
     #[inline(always)]
-    /// A whole number, in 64 bits or past them, of a plain value.
-    pub fn whole(&self) -> Option<crow_runtime::int::Int> {
-        if !self.is_ok() {
-            return None;
-        }
-        Value::int_of(&self.value)
-    }
-
     pub fn plain_int(&self) -> Option<i64> {
         match &self.value {
             Value::Int(n) if self.is_ok() => Some(*n),

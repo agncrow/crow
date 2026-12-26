@@ -1,0 +1,8 @@
+[{"open": "/"},
+ {"expect": "<input aria-label=\"Limit\" data-crow-input=\"__field:limit\" step=\"any\" type=\"number\" value=\"4.11\">"},
+ {"expect": "<input aria-label=\"Qty\" data-crow-input=\"__field:qty\" type=\"number\" value=\"3\">"},
+ {"expect": "<input aria-label=\"Typed\" data-crow-input=\"__field:typed\" step=\"any\" type=\"number\" value=\"\">"},
+ {"expect": "<input aria-label=\"Grown\" data-crow-input=\"__field:grown\" type=\"number\" value=\"1099511627776\">"},
+ {"event": "__field:limit", "value": "4.25"}, {"expect": "value=\"4.25\""},
+ {"event": "double"}, {"expect": "value=\"1208925819614629174706176\""},
+ {"event": "__field:grown", "value": "12"}, {"event": "double"}, {"expect": "value=\"144\""}]

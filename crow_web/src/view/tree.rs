@@ -864,6 +864,22 @@ fn then_on_inputs(v: CrowVNode, handler: &str) -> CrowVNode {
     }
 }
 
+/// A number's input that takes any digits: a browser holds one that names
+/// no `step` to its value and the whole numbers from it, so a price field
+/// showing 4.11 took 5.11 and 6.11, and a form holding 4.25 was never sent
+/// (served 71).
+fn any_step(v: CrowVNode) -> CrowVNode {
+    match v {
+        CrowVNode::Element { tag, mut attrs, children } => {
+            if attrs.get("type").is_some_and(|t| t == "number") {
+                attrs.insert("step".to_string(), "any".to_string());
+            }
+            CrowVNode::Element { tag, attrs, children: children.into_iter().map(any_step).collect() }
+        }
+        other => other,
+    }
+}
+
 /// `progress[value, max]`.
 pub fn progress(value: f64, max: f64) -> Node {
     Node::Control(Control::Progress { value, max })
@@ -1339,7 +1355,13 @@ fn push_vnode(node: &Node, out: &mut Vec<CrowVNode>) {
         Node::Html(v) => out.push(v.clone()),
         Node::Rows(r) => out.extend(layout::frame_table_parts(&table_of(r)).iter().map(part_node)),
         Node::Control(c) => out.push(match c {
-            Control::Field { label, bind, shown, kind, lines, own, .. } => with_own(CrowVNode::field_typed(label, bind, shown, kind, *lines), own.as_deref()),
+            Control::Field { label, bind, value, shown, kind, lines, own, .. } => {
+                let v = CrowVNode::field_typed(label, bind, shown, kind, *lines);
+                // (a whole number is typed whole, as a browser holds a
+                // number's input that names no step)
+                let whole = value.is_i64() || value.is_u64();
+                with_own(if kind == "number" && !whole { any_step(v) } else { v }, own.as_deref())
+            }
             Control::Slider { label, bind, shown, min, max, step, own, .. } => with_own(CrowVNode::slider(label, bind, shown, *min, *max, *step), own.as_deref()),
             Control::Check { label, bind, on, toggle, own } => with_own(CrowVNode::check_input(label, bind, *on, *toggle), own.as_deref()),
             Control::Choice { options, bind, current, tabs, own } => with_own(CrowVNode::choice_input(options, bind, current, *tabs), own.as_deref()),
