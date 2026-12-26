@@ -24,7 +24,19 @@ pub fn lgamma(x: f64) -> f64 {
     ln_gamma(x)
 }
 
-/// Regularized incomplete beta function I_x(a, b) using continued fraction (Lentz's method).
+/// How many terms a series or a fraction is given to settle in: one whose
+/// parameter is `n` takes some multiple of its square root (a fixed 200 cut
+/// P(50000, 50000) short at 0.31); a NaN, or an endless one, no more.
+fn terms(n: f64) -> usize {
+    let more = 10.0 * n.sqrt();
+    200 + if more.is_finite() { more.min(1e7) as usize } else { 0 }
+}
+
+/// Regularized incomplete beta function I_x(a, b), by the continued
+/// fraction from the side it settles on (the symmetry relation past
+/// (a+1)/(a+b+2)). That side is chosen once: asked again of `1 - x`, a
+/// point where rounding put both past the threshold had gone from one to
+/// the other without end.
 fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
@@ -32,13 +44,13 @@ fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
     if x >= 1.0 {
         return 1.0;
     }
-    // Use the symmetry relation if x > (a+1)/(a+b+2)
-    if x > (a + 1.0) / (a + b + 2.0) {
-        return 1.0 - regularized_incomplete_beta(1.0 - x, b, a);
-    }
+    if x > (a + 1.0) / (a + b + 2.0) { 1.0 - beta_fraction(1.0 - x, b, a) } else { beta_fraction(x, a, b) }
+}
+
+/// I_x(a, b) by its continued fraction (Lentz's method).
+fn beta_fraction(x: f64, a: f64, b: f64) -> f64 {
     let ln_beta = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
     let front = (x.ln() * a + (1.0 - x).ln() * b - ln_beta).exp() / a;
-    // Continued fraction (Lentz's method)
     let mut c = 1.0;
     let mut d = 1.0 - (a + b) * x / (a + 1.0);
     if d.abs() < 1e-30 {
@@ -46,7 +58,7 @@ fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
     }
     d = 1.0 / d;
     let mut f = d;
-    for m in 1..=200 {
+    for m in 1..=terms(a.max(b)) {
         let m = m as f64;
         // Even step
         let num = m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m));
@@ -65,7 +77,7 @@ fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
         d = 1.0 / d;
         let delta = c * d;
         f *= delta;
-        if (delta - 1.0).abs() < 1e-10 {
+        if (delta - 1.0).abs() < 1e-15 {
             break;
         }
     }
@@ -103,6 +115,8 @@ fn ln_gamma(x: f64) -> f64 {
 /// Uses series expansion for small x, continued fraction for large x.
 fn lower_regularized_gamma(a: f64, x: f64) -> f64 {
     if x <= 0.0 { return 0.0; }
+    // (all of it at an endless `x`, none under an endless `a`)
+    if x == f64::INFINITY || a == f64::INFINITY { return if a == f64::INFINITY { 0.0 } else { 1.0 }; }
     if x < a + 1.0 {
         // Series expansion
         gamma_series(a, x)
@@ -117,7 +131,7 @@ fn gamma_series(a: f64, x: f64) -> f64 {
     let ln_gamma_a = ln_gamma(a);
     let mut sum = 1.0 / a;
     let mut term = 1.0 / a;
-    for n in 1..200 {
+    for n in 1..terms(a) {
         term *= x / (a + n as f64);
         sum += term;
         if term.abs() < sum.abs() * 1e-14 { break; }
@@ -132,7 +146,7 @@ fn gamma_cf(a: f64, x: f64) -> f64 {
     let mut c = 1.0 / 1e-30;
     let mut d = 1.0 / b;
     let mut h = d;
-    for i in 1..200 {
+    for i in 1..terms(a) {
         let an = -(i as f64) * (i as f64 - a);
         b += 2.0;
         d = an * d + b;
@@ -164,5 +178,31 @@ mod tests {
         assert_eq!(gammainc(2.0, 0.0), 0.0);
         assert!((lgamma(5.0) - 24.0f64.ln()).abs() < 1e-10);
         assert!((lgamma(0.5) - std::f64::consts::PI.sqrt().ln()).abs() < 1e-10);
+    }
+
+    /// The functions far out, against mpmath: a point where rounding put
+    /// both `x` and `1 - x` past the fraction's threshold (it had called
+    /// itself without end), and parameters whose series needs more terms
+    /// than the 200 it took (`P(50000, 50000)` had been 0.31); a NaN is a NaN
+    #[test]
+    fn the_special_functions_far_out() {
+        let near = |got: f64, want: f64| assert!((got - want).abs() <= 1e-9 * want.abs().max(1e-3), "{} for {}", got, want);
+        near(betainc(0.14576790132117723, 1.5, 13.650552195243817), 0.7765581121186133);
+        near(betainc(0.5, 500000.0, 500000.0), 0.5);
+        near(betainc(0.5005, 500000.0, 500000.0), 0.8413447460685466);
+        near(betainc(0.3, 2.5, 10000.0), 1.0);
+        near(betainc(0.999, 20000.0, 10.0), 0.004953387753247335);
+        near(betainc(1e-05, 0.5, 200000.0), 0.9545001410371137);
+        near(betainc(0.25, 3000.0, 9000.0), 0.5014017586737652);
+        near(gammainc(5000.0, 5000.0), 0.5018806340338173);
+        near(gammainc(50000.0, 50000.0), 0.5005947081047933);
+        near(gammainc(50000.0, 50200.0), 0.814533642938086);
+        near(gammainc(50000.0, 49800.0), 0.18562581119914362);
+        near(gammainc(1000000.0, 1000000.0), 0.5001329807608725);
+        near(gammainc(200.0, 260.0), 0.999952499875557);
+        near(gammainc(0.5, 40.0), 1.0);
+        assert!(gammainc(f64::NAN, 1.0).is_nan() && gammainc(1.0, f64::NAN).is_nan());
+        assert!(betainc(f64::NAN, 1.0, 1.0).is_nan() && betainc(0.5, f64::NAN, 1.0).is_nan() && betainc(0.5, 1.0, f64::NAN).is_nan());
+        assert_eq!((gammainc(f64::INFINITY, 1.0), gammainc(1.0, f64::INFINITY)), (0.0, 1.0));
     }
 }
