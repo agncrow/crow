@@ -3435,7 +3435,7 @@ transact[conn, transfer]
 
 #### Migrations
 
-Migrations are the tool's, not a program's: `crow db apply <dir> <url>` runs the `.sql` files of a directory not yet applied on the database, in name order, recording each in a `_crow_migrations` table, and says how many were new. It is the apply half of `crow db diff`, which drafts the statements a schema change needs (below).
+Migrations are the tool's, not a program's: `crow db apply <dir> <url>` runs the `.sql` files of a directory not yet applied on the database, in name order, recording each in a `_crow_migrations` table, and says how many were new. A file holds as many statements as it needs, and they and the record are one transaction, one run at a time: a file that fails half way leaves nothing of itself, and of two that apply a directory at once one applies each file. A file with a statement no transaction holds (a `VACUUM`, a `CREATE INDEX CONCURRENTLY`, a `BEGIN` of its own), and every file on ClickHouse, which has no transactions, runs statement by statement and is recorded after. It is the apply half of `crow db diff`, which drafts the statements a schema change needs (below).
 
 #### The schema a program declares
 
