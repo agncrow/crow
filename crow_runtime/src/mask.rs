@@ -271,7 +271,7 @@ pub fn list<T: AsCell>(items: &[T], cmp: Cmp, value: Cell) -> Result<Vec<bool>, 
 
 impl CrowColumn {
     /// The column's mask: each cell compared with the value, a missing
-    /// cell false; a moment compared as its text, as a cell of one reads.
+    /// cell false; a moment by its instant.
     pub fn mask(&self, cmp: Cmp, value: Cell) -> Result<Vec<bool>, String> {
         let n = self.len();
         let mut out = vec![false; n];
@@ -284,24 +284,15 @@ impl CrowColumn {
 }
 
 impl CrowColumn {
-    /// Row `i`'s moment as its text, as a cell of one reads.
-    fn moment_text(&self, i: usize) -> Option<String> {
+    /// Row `i` as a comparison reads it.
+    fn cell(&self, i: usize) -> Cell<'_> {
         match self.data.as_ref() {
-            Column::DateTime(ms, off) => Some(crate::frame::format_datetime(ms[i], off[i])),
-            _ => None,
-        }
-    }
-
-    /// Row `i` as a comparison reads it, a moment by its text.
-    fn cell<'a>(&'a self, i: usize, moment: &'a Option<String>) -> Cell<'a> {
-        match (self.data.as_ref(), moment) {
-            (_, Some(text)) => Cell::Text(text),
-            (Column::Float(v), _) => Cell::Number(v[i]),
-            (Column::Int(v), _) => Cell::Number(v[i] as f64),
-            (Column::Str(v), _) => Cell::Text(&v[i]),
-            (Column::Bool(v), _) => Cell::Bool(v[i]),
-            (Column::DateTime(ms, _), None) => Cell::Moment(ms[i]),
-            (Column::Vectors(..), _) => Cell::Other("a vector"),
+            Column::Float(v) => Cell::Number(v[i]),
+            Column::Int(v) => Cell::Number(v[i] as f64),
+            Column::Str(v) => Cell::Text(&v[i]),
+            Column::Bool(v) => Cell::Bool(v[i]),
+            Column::DateTime(ms, _) => Cell::Moment(ms[i]),
+            Column::Vectors(..) => Cell::Other("a vector"),
         }
     }
 
@@ -323,13 +314,9 @@ impl CrowColumn {
             return Ok(eq != (cmp == Cmp::Ne));
         }
         if self.len() > 0 {
-            let (a, b) = (self.moment_text(0), other.moment_text(0));
-            holds(cmp, self.cell(0, &a), false, other.cell(0, &b))?;
+            holds(cmp, self.cell(0), false, other.cell(0))?;
         }
-        let eq = (0..self.len()).all(|i| {
-            let (a, b) = (self.moment_text(i), other.moment_text(i));
-            decide(Cmp::Eq, self.cell(i, &a), self.valid[i] && other.valid[i], other.cell(i, &b))
-        });
+        let eq = (0..self.len()).all(|i| decide(Cmp::Eq, self.cell(i), self.valid[i] && other.valid[i], other.cell(i)));
         Ok(eq != (cmp == Cmp::Ne))
     }
 
@@ -339,13 +326,9 @@ impl CrowColumn {
             return Ok(cmp == Cmp::Ne);
         }
         if let Some(first) = items.first() {
-            let a = self.moment_text(0);
-            holds(cmp, self.cell(0, &a), false, first.as_cell())?;
+            holds(cmp, self.cell(0), false, first.as_cell())?;
         }
-        let eq = items.iter().enumerate().all(|(i, x)| {
-            let a = self.moment_text(i);
-            decide(Cmp::Eq, self.cell(i, &a), self.valid[i], x.as_cell())
-        });
+        let eq = items.iter().enumerate().all(|(i, x)| decide(Cmp::Eq, self.cell(i), self.valid[i], x.as_cell()));
         Ok(eq != (cmp == Cmp::Ne))
     }
 
@@ -949,5 +932,23 @@ mod tests {
         for p in ["c0 v0", "c0 v0 gt and", "c1 v0 gt", "c0 v0 gt c0 v0 lt", "c0 v0 xor"] {
             assert!(pick_where(&f, p, &cols, &[Cell::Number(1.0)]).unwrap_err().contains("a bug in Crow"), "{}", p);
         }
+    }
+
+    /// Two columns of moments, or a column and a list of them, are equal
+    /// where their instants are, whatever offset each was written in, as
+    /// two moments are (they had been compared as the text they show as,
+    /// and a column with a list of moments was refused as text with a
+    /// moment)
+    #[test]
+    fn moments_compare_whole_by_their_instants() {
+        let col = |ms: Vec<i64>, off: Vec<i16>| CrowColumn { valid: std::sync::Arc::new(crate::frame::Validity::all(ms.len())), data: std::sync::Arc::new(Column::DateTime(ms, off)) };
+        let (utc, ny) = (col(vec![1000, 2000], vec![0, 0]), col(vec![1000, 2000], vec![-240, -240]));
+        assert_eq!(utc.whole(Cmp::Eq, &ny), Ok(true));
+        assert_eq!(utc.whole(Cmp::Ne, &ny), Ok(false));
+        assert_eq!(utc.whole(Cmp::Eq, &col(vec![1000, 2001], vec![0, 0])), Ok(false));
+        let at = |ms: i64| crate::moments::Moment { ms, offset: 330 };
+        assert_eq!(utc.whole_list(Cmp::Eq, &[at(1000), at(2000)]), Ok(true));
+        assert_eq!(utc.whole_list(Cmp::Eq, &[at(1000), at(2001)]), Ok(false));
+        assert!(utc.whole_list(Cmp::Eq, &["1970-01-01T00:00:01Z".to_string(), String::new()]).is_err());
     }
 }
