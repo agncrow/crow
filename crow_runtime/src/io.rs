@@ -181,27 +181,19 @@ fn one_file(a: &str, b: &str) -> bool {
 }
 
 /// Parse CSV text into a Vec of BTreeMap<String, String>: the first row
-/// is the headers, each row after it a map.
+/// is the headers, each row after it a map — its lines and its fields read
+/// as `frame.load` reads them (a comma in quotes had parted a field, the
+/// quotes had stayed in the text, and a file's mark of its encoding in the
+/// first header).
 pub fn parse_csv_string(content: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let mut lines = content.lines();
-    let header_line = lines.next().ok_or_else(|| "csv: empty file".to_string())?;
-    let headers: Vec<&str> = header_line.split(',').map(|s| s.trim()).collect();
-    if headers.is_empty() {
-        return Err("csv: no headers found".to_string());
-    }
-    let mut rows = Vec::new();
-    for line in lines {
-        let line = line.trim();
-        if line.is_empty() { continue; }
-        let values: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        let mut row = BTreeMap::new();
-        for (i, header) in headers.iter().enumerate() {
-            let val = values.get(i).unwrap_or(&"");
-            row.insert(header.to_string(), val.to_string());
-        }
-        rows.push(row);
-    }
-    Ok(rows)
+    let text = crate::frame::csv_text(content);
+    let mut lines = crate::frame::lines_of(&text);
+    let headers = lines.next().map(crate::frame::fields_in).ok_or_else(|| "csv: empty file".to_string())?;
+    let row = |line: &str| {
+        let mut fields = crate::frame::fields_in(line).into_iter();
+        headers.iter().map(|h| (h.clone(), fields.next().unwrap_or_default())).collect()
+    };
+    Ok(lines.map(row).collect())
 }
 
 /// Fast numeric CSV loader — parses CSV directly into a flat Vec<f64>.
@@ -330,6 +322,20 @@ mod tests {
         assert!(fs_cp(&path("none.txt"), &path("b.txt")).is_err());
         assert_eq!(std::fs::read_to_string(path("b.txt")).unwrap(), "kept");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `csv` reads quotes as `frame.load` does: a cell in them holds its
+    /// commas, a quote in it written twice, and the marks are no part of
+    /// it; a file's mark of its encoding is no part of its first header
+    #[test]
+    fn a_csv_row_in_quotes_is_split_by_the_quoting_rules() {
+        let rows = parse_csv_string("\u{feff}name,\"note, long\"\n\"Smith, J\",hi\n\"say \"\"q\"\"\", b \n").unwrap();
+        assert_eq!((rows[0]["name"].as_str(), rows[0]["note, long"].as_str()), ("Smith, J", "hi"));
+        assert_eq!((rows[1]["name"].as_str(), rows[1]["note, long"].as_str()), ("say \"q\"", "b"));
+        let blanks = parse_csv_string("a,b\n  ,\n,x\n").unwrap();
+        assert_eq!(blanks.len(), 2);
+        assert_eq!(blanks[1]["b"], "x");
+        assert!(parse_csv_string("\u{feff}").is_err());
     }
 }
 

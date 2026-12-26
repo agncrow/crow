@@ -573,8 +573,7 @@ pub fn csv_frame(content: &str) -> Result<CrowFrame, String> {
     let header = lines_of(&content).next().ok_or_else(|| "load: empty file".to_string())?;
     let body = content[header.as_ptr() as usize - content.as_ptr() as usize + header.len()..].trim_start_matches('\r');
     let body = body.strip_prefix('\n').unwrap_or(body);
-    let header = header.trim();
-    let col_names: Vec<String> = if header.contains('"') { split_quoted(header) } else { header.split(',').map(|s| s.trim().to_string()).collect() };
+    let col_names = fields_in(header.trim());
     let ncols = col_names.len();
     // a file with a quoted cell is split by the quoting rules, line by
     // line; one without takes the byte search
@@ -585,7 +584,7 @@ pub fn csv_frame(content: &str) -> Result<CrowFrame, String> {
     // distinct values (a symbol, a side)
     let mut sample: Vec<Vec<String>> = Vec::new();
     for line in lines_of(body).take(SAMPLE_ROWS) {
-        sample.push(fields_of(line, quoted, ncols));
+        sample.push(fields_of(line, ncols));
     }
     let present = |ci: usize| sample.iter().map(|f| f[ci].as_str()).filter(|s| !s.is_empty()).collect::<Vec<&str>>();
     let kinds: Vec<Kind> = (0..ncols).map(|ci| kind_of(&present(ci))).collect();
@@ -664,7 +663,7 @@ fn kind_of(present: &[&str]) -> Kind {
 
 /// The body's lines, each without its line break (a `\r` before it too)
 /// and with empty lines left out.
-fn lines_of(body: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn lines_of(body: &str) -> impl Iterator<Item = &str> {
     let bytes = body.as_bytes();
     let mut start = 0;
     memchr::memchr_iter(b'\n', bytes)
@@ -683,14 +682,16 @@ fn lines_of(body: &str) -> impl Iterator<Item = &str> {
         })
 }
 
+/// A line's fields: by the quoting rules where it has a quote, each trimmed
+/// where it has none.
+pub(crate) fn fields_in(line: &str) -> Vec<String> {
+    if line.contains('"') { split_quoted(line) } else { line.split(',').map(|f| f.trim().to_string()).collect() }
+}
+
 /// A line's fields, `ncols` of them (a short line's rest empty, a long
-/// line's extra fields dropped), each trimmed.
-fn fields_of(line: &str, quoted: bool, ncols: usize) -> Vec<String> {
-    let mut fields: Vec<String> = if quoted && line.contains('"') {
-        split_quoted(line)
-    } else {
-        line.split(',').map(|f| f.trim().to_string()).collect()
-    };
+/// line's extra fields dropped).
+fn fields_of(line: &str, ncols: usize) -> Vec<String> {
+    let mut fields = fields_in(line);
     fields.resize(ncols, String::new());
     fields
 }
