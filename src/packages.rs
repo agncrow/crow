@@ -356,9 +356,17 @@ pub fn install(
     deps_of: &dyn Fn(&Path) -> Result<Vec<(String, String)>, String>,
 ) -> Result<Vec<String>, String> {
     let modules = root.join("crow_modules");
-    std::fs::create_dir_all(&modules).map_err(|e| format!("crow_modules/: {}", e))?;
     let lock_path = root.join("crow.lock");
     let old = Lock::read(&lock_path);
+    // (a name that is none of theirs had been passed over: `--update
+    // modles` said "done", and `models` stayed where it was)
+    if let Some(name) = update.iter().find(|u| !deps.iter().any(|(n, _)| n == *u) && !old.entries.contains_key(*u)) {
+        let mut held: Vec<&str> = deps.iter().map(|(n, _)| n.as_str()).chain(old.entries.keys().map(|n| n.as_str())).collect();
+        held.sort();
+        held.dedup();
+        return Err(format!("no dependency is named '{}': the project's are {}", name, held.join(", ")));
+    }
+    std::fs::create_dir_all(&modules).map_err(|e| format!("crow_modules/: {}", e))?;
     let mut lock = Lock::default();
     let mut said: Vec<String> = Vec::new();
     let who = |by: &Option<String>| by.as_ref().map(|p| format!("the package {}", p)).unwrap_or_else(|| "the project".to_string());
@@ -1049,6 +1057,10 @@ mod tests {
         let said = install(&project, &deps, &[], false, &none).unwrap();
         assert!(said.iter().any(|l| l.contains("restored")), "{:?}", said);
         assert!(verify(&project).is_ok());
+        // a name to update that is no dependency's is said: it had been
+        // passed over, and the install "done"
+        let e = install(&project, &deps, &["modles".to_string()], false, &none).unwrap_err();
+        assert_eq!(e, "no dependency is named 'modles': the project's are models");
         // --update takes what the tag names now
         install(&project, &deps, &["models".to_string()], false, &none).unwrap();
         assert_ne!(Lock::read(&project.join("crow.lock")).entries["models"].commit, first);
