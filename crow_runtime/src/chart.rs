@@ -42,10 +42,12 @@ impl Scale {
     }
 
     pub fn map(&self, v: f64) -> f64 {
-        if (self.d1 - self.d0).abs() < f64::EPSILON {
+        // (halves: a domain past the largest float is no infinity)
+        let half = self.d1 / 2.0 - self.d0 / 2.0;
+        if half == 0.0 {
             return (self.r0 + self.r1) / 2.0;
         }
-        self.r0 + (v - self.d0) / (self.d1 - self.d0) * (self.r1 - self.r0)
+        self.r0 + (v / 2.0 - self.d0 / 2.0) / half * (self.r1 - self.r0)
     }
 }
 
@@ -68,36 +70,56 @@ pub fn nice_step(rough: f64) -> f64 {
     nice * mag
 }
 
+/// The step between y-axis ticks: a nice one, `target` of them covering
+/// [min, max]. (Halves: a range past the largest float is no infinity.)
+fn y_step(min: f64, max: f64, target: usize) -> f64 {
+    nice_step((max / 2.0 - min / 2.0).abs().max(f64::MIN_POSITIVE) / target as f64 * 2.0)
+}
+
 /// Y-axis ticks: ~`target` nice values covering [min, max].
 pub fn y_ticks(min: f64, max: f64, target: usize) -> Vec<f64> {
     if !(min.is_finite() && max.is_finite()) || target == 0 {
         return vec![];
     }
     let (min, max) = if min <= max { (min, max) } else { (max, min) };
-    let span = (max - min).max(f64::MIN_POSITIVE);
-    let step = nice_step(span / target as f64);
-    let first = (min / step).ceil() * step;
-    let mut out = Vec::new();
-    let mut v = first;
-    // f64 accumulation drift guard: bound the count, snap to step grid
-    let mut i = 0u32;
-    while v <= max + step * 1e-9 && i < 1000 {
-        out.push((v / step).round() * step);
-        v += step;
-        i += 1;
-    }
+    let step = y_step(min, max, target);
+    let first = (min / step).ceil();
+    // (counted from the first, so sums do not drift; a step finer than the
+    // values' own digits gives one tick again and again, which is one)
+    let mut out: Vec<f64> = (0..=target * 3).map(|i| (first + i as f64) * step).take_while(|v| *v <= max + step * 1e-9).collect();
+    out.dedup();
     out
+}
+
+/// A y-axis tick's label, to the places its step needs: `0.002`, `100.05`,
+/// `1.5e-8`, `2000`.
+fn tick_label(v: f64, step: f64) -> String {
+    // (nudged: a power of ten's logarithm may fall just short of whole)
+    let power = |x: f64| (x.abs().log10() + 1e-9).floor() as i32;
+    let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
+    let places = -power(step);
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    if places > 5 {
+        let text = format!("{:.*e}", (power(v) + places).max(0) as usize, v);
+        return match text.split_once('e') {
+            Some((digits, e)) => format!("{}e{}", trim(digits), e),
+            None => text,
+        };
+    }
+    trim(&format!("{:.*}", places.max(0) as usize, v))
 }
 
 /// Pad a y-domain so lines don't kiss the frame; degenerate domains
 /// (flat series) get a symmetric band.
 pub fn pad_domain(min: f64, max: f64) -> (f64, f64) {
-    if (max - min).abs() < f64::EPSILON {
-        let pad = if min == 0.0 { 1.0 } else { min.abs() * 0.05 };
-        return (min - pad, max + pad);
-    }
-    let pad = (max - min) * 0.05;
-    (min - pad, max + pad)
+    let pad = match max / 2.0 - min / 2.0 {
+        0.0 if min == 0.0 => 1.0,
+        0.0 => min.abs() * 0.05,
+        half => half * 0.1,
+    };
+    ((min - pad).max(f64::MIN), (max + pad).min(f64::MAX))
 }
 
 /// Step ladder for time axes, in seconds.
@@ -266,6 +288,32 @@ mod tests {
         // The VIVK day: 0 → 3.92 wants steps of 1
         let t = y_ticks(0.0, 3.92, 5);
         assert_eq!(t, vec![0.0, 1.0, 2.0, 3.0]);
+    }
+
+    /// Every line of the value axis has a label of its own, whatever the
+    /// values' size: those under a hundredth had all been `0`, those a
+    /// thousandth apart all `100`, and a day's range on a large number a
+    /// thousand lines.
+    #[test]
+    fn y_labels_tell_the_ticks_apart() {
+        let labels = |lo: f64, hi: f64| -> Vec<String> {
+            let (lo, hi) = pad_domain(lo, hi);
+            y_ticks(lo, hi, 4).into_iter().map(|v| tick_label(v, y_step(lo, hi, 4))).collect()
+        };
+        assert_eq!(labels(0.001, 0.004), ["0.001", "0.002", "0.003", "0.004"]);
+        assert_eq!(labels(100.001, 100.004), ["100.001", "100.002", "100.003", "100.004"]);
+        assert_eq!(labels(1.2e-8, 2.4e-8), ["1.5e-8", "2e-8"]);
+        assert_eq!(labels(12.0, 13.5), ["12", "12.5", "13", "13.5"]);
+        assert_eq!(labels(-2500.0, 2500.0), ["-2000", "0", "2000"]);
+        for (lo, hi) in [(1e17, 1e17 + 16.0), (1e15, 1e15 + 1.0), (-1e308, 1e308), (5e-324, 1e-320), (7.0, 7.0), (0.0, 0.0), (1e300, 1e300)] {
+            let shown = labels(lo, hi);
+            assert!((1..=12).contains(&shown.len()), "{} to {}: {:?}", lo, hi, shown);
+            let mut once = shown.clone();
+            once.dedup();
+            assert_eq!(once, shown, "{} to {}", lo, hi);
+        }
+        let (lo, hi) = pad_domain(-1e308, 1e308);
+        assert!((Scale::new(lo, hi, 0.0, 100.0).map(0.0) - 50.0).abs() < 1e-9);
     }
 
     #[test]
@@ -527,11 +575,12 @@ pub fn render_svg(spec: &ChartSpec) -> Result<String, String> {
     ));
 
     // Gridlines + y ticks
+    let step = y_step(ymin, ymax, 4);
     for yt in y_ticks(ymin, ymax, 4) {
         let y = sy.map(yt);
         svg.push_str(&format!(
             "<line x1=\"{x0}\" y1=\"{y:.1}\" x2=\"{x1}\" y2=\"{y:.1}\" stroke=\"var(--crow-border)\" stroke-width=\"1\"/><text x=\"{tx}\" y=\"{ty:.1}\" text-anchor=\"end\" fill=\"var(--crow-muted)\" font-size=\"11\">{lab}</text>",
-            tx = x0 - 6.0, ty = y + 4.0, lab = trim_num(yt)
+            tx = x0 - 6.0, ty = y + 4.0, lab = tick_label(yt, step)
         ));
     }
     // Time ticks
@@ -650,11 +699,12 @@ pub fn render_svg(spec: &ChartSpec) -> Result<String, String> {
             "<g class=\"crow-pane\"><line x1=\"{x0}\" y1=\"{y:.1}\" x2=\"{x1}\" y2=\"{y:.1}\" stroke=\"var(--crow-border)\" stroke-width=\"1\"/>",
             y = top - gap / 2.0
         ));
+        let step = y_step(lo, hi, 2);
         for yt in y_ticks(lo, hi, 2) {
             let y = psy.map(yt);
             svg.push_str(&format!(
                 "<text x=\"{tx}\" y=\"{ty:.1}\" text-anchor=\"end\" fill=\"var(--crow-muted)\" font-size=\"10\">{lab}</text>",
-                tx = x0 - 6.0, ty = y + 3.5, lab = trim_num(yt)
+                tx = x0 - 6.0, ty = y + 3.5, lab = tick_label(yt, step)
             ));
         }
         for lv in &pane.levels {
@@ -713,15 +763,6 @@ pub fn render_svg(spec: &ChartSpec) -> Result<String, String> {
 
     svg.push_str("</svg>");
     Ok(svg)
-}
-
-fn trim_num(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-9 {
-        format!("{}", v.round() as i64)
-    } else {
-        let s = format!("{:.2}", v);
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
 }
 
 /// A seek band's click, as the page sends it back: the bucket's time.
