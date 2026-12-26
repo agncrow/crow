@@ -1,0 +1,22 @@
+--- A NaN has one place in every order of a tensor's numbers, as numpy
+--- gives it: last where they ascend, first where they descend, once among
+--- the ones that differ, and where `argmax` and `argmin` point. (Beside a
+--- NaN, numbers repeated on each side of it had stayed twice and out of
+--- order, and `clip` had made the NaN its lower bound.)
+use math
+xs = [3.0, 1.0, nan, 1.0, 3.0, 2.0]
+log[unique[xs]]
+log[sort[xs]]
+log[argsort[xs]]
+log[topk[xs, 3]]
+log[argmax[xs], argmin[xs]]
+log[clip[xs, 1.5, 2.5]]
+log[argmax[[nan, 1.0]], argmax[[1.0, nan]], argmin[[2.0, 1.0, nan]]]
+many = []
+for i in range[60]
+    if i % 3 eq 0
+        many = push[many, nan]
+    else
+        many = push[many, float[(i * 37) % 11]]
+log[unique[many]]
+log[len[argsort[many]], argsort[many][0], argsort[many][59]]
