@@ -28,6 +28,14 @@ fn _media_of[path]
 fn _quoted[s]
     return replace[replace[replace[s, '"', '%22'], '\r', '%0D'], '\n', '%0A']
 
+--- a request's header lines without those that say what its body is
+fn _without_body[lines]
+    kept = []
+    for line in lines
+        if not starts[lower[line], 'content-']
+            kept = push[kept, line]
+    return kept
+
 --- what a request sends, as its fixture names it (the spec, Requests): the
 --- body as written, a form as its encoded pairs, files by field and path
 fn _sent_as[body, fields, files]
@@ -130,8 +138,10 @@ fn request[url, method, body, headers, queried, fields, files, save, timeout]
     asked = full
     asked_as = method
     got = exchange[full, method, lines, body_bytes, timeout]
-    --- a redirect followed, as a browser follows one: up to ten, a 303
-    --- (and a 301 or 302 of a POST) as a GET without the body
+    --- a redirect followed, as a browser follows one: up to ten, a 303 of
+    --- anything but a HEAD (and a 301 or 302 of a POST) as a GET without
+    --- the body and what describes it, and what says who asks left behind
+    --- where another server answers
     hops = 0
     while hops lt 10
         if not got.ok
@@ -140,10 +150,13 @@ fn request[url, method, body, headers, queried, fields, files, save, timeout]
         moved = code eq 301 or code eq 302 or code eq 303 or code eq 307 or code eq 308
         if not moved or 'location' not in got.headers
             break
-        full = redirected[full, got.headers['location']]
-        if code eq 303 or ((code eq 301 or code eq 302) and method eq 'POST')
+        to = redirected[full, got.headers['location']]
+        lines = redirected_lines[lines, full, to]
+        full = to
+        if (code eq 303 and method ne 'HEAD') or ((code eq 301 or code eq 302) and method eq 'POST')
             method = 'GET'
             body_bytes = bytes['']
+            lines = _without_body[lines]
         hops = hops + 1
         got = exchange[full, method, lines, body_bytes, timeout]
     if not got.ok
@@ -207,6 +220,7 @@ test the_helpers_spell_what_the_wire_needs[]
     assert[_media_of['report.csv'] eq 'text/csv' and _media_of['x.PNG'] eq 'image/png' and _media_of['noext'] eq 'application/octet-stream']
     assert[_quoted['a"b\r\nc'] eq 'a%22b%0D%0Ac']
     assert['PATCH' in _methods[] and len[_methods[]] eq 7]
+    assert[_without_body[['Content-Type: text/csv', 'accept: text/html', 'content-language: en']] eq ['accept: text/html']]
     kept = write['core-note.txt', 'one\ntwo']
     assert[kept.ok and read['core-note.txt'] eq 'one\ntwo']
     assert[not read['no-such-file-here'].ok and read['no-such-file-here'].kind eq 'io']

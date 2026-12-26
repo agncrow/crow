@@ -53,7 +53,30 @@ fn _hex_value[s]
         value = value * 16 + found
     return value
 
---- a URL taken apart, or the reason it is not an http(s) one
+--- a path and its query as a request line holds them: a byte that would
+--- end the line or a word of it (a space, a line break, a control) and one
+--- past ASCII percent-encoded; what is encoded already stays as it is
+fn _line_path[path]
+    b = bytes[path]
+    plain = true
+    for i in range[len[b]]
+        if byte[b, i] lte 32 or byte[b, i] gte 127
+            plain = false
+    if plain
+        return path
+    out = ''
+    for i in range[len[b]]
+        c = byte[b, i]
+        one = slice[b, i, i + 1]
+        if c lte 32 or c gte 127
+            code = upper[hex[one]]
+            out = '`out`%`code`'
+        else
+            out = '`out``text[one]`'
+    return out
+
+--- a URL taken apart, or the reason it is not an http(s) one. Its host
+--- ends at the path or at the query; an IPv6 address is in brackets
 fn _parse_url[url]
     tls = starts[url, 'https://']
     plain = starts[url, 'http://']
@@ -65,30 +88,39 @@ fn _parse_url[url]
     else
         rest = slice[url, 7, len[url]]
     rest = split[rest, '#'][0]
-    hostport = split[rest, '/'][0]
+    hostport = split[split[rest, '/'][0], '?'][0]
     path = slice[rest, len[hostport], len[rest]]
-    if len[path] eq 0
-        path = '/'
+    if not starts[path, '/']
+        path = '/`path`'
+    if '@' in hostport
+        return error['a URL that carries a user is not read: hand the authorization as a header', 'sys']
     host = hostport
     port = 80
     if tls
         port = 443
     named = split[hostport, ':']
+    if starts[hostport, '[']
+        host = split[slice[hostport, 1, len[hostport]], ']'][0]
+        named = split[slice[hostport, len[host] + 2, len[hostport]], ':']
     if len[named] eq 2
-        host = named[0]
+        if not starts[hostport, '[']
+            host = named[0]
         port = _whole_of[named[1]]
         if port lt 0
             return error['\'`hostport`\' is no host and port', 'sys']
     if len[host] eq 0
         return error['\'`url`\' names no host', 'sys']
-    return Url[tls, host, port, path]
+    return Url[tls, host, port, _line_path[path]]
 
 --- the host as a request's `host` header names it: with its port, where
 --- the port is not the scheme's own
 fn _host_line[parts]
+    host = parts.host
+    if ':' in host
+        host = '[`host`]'
     if (parts.tls and parts.port ne 443) or (not parts.tls and parts.port ne 80)
-        return '`parts.host`:`parts.port`'
-    return parts.host
+        return '`host`:`parts.port`'
+    return host
 
 --- how long the next read may wait: what is left of the deadline
 fn _left[deadline]
@@ -135,9 +167,36 @@ fn _read_until[s, deadline, buffer, n]
         have = have + len[got]
     return concat[chunks]
 
+--- a trailer read to its blank line, the last of a chunked body: left on
+--- a connection kept for another request, it would begin the next answer
+fn _past_trailer[s, deadline, buffer]
+    rest = buffer
+    while true
+        line_end = find[rest, bytes['\r\n']]
+        if line_end eq 0
+            return 0
+        if line_end gt 0
+            rest = slice[rest, line_end + 2, len[rest]]
+        else
+            more = recv[s, 65536, _left[deadline]]
+            if not more.ok
+                return error[more.reason, 'sys']
+            if len[more] eq 0
+                return 0
+            rest = concat[rest, more]
+
+--- a connection the server closed before the last chunk: the end of what
+--- it sent is noted under `cut`, where a driver finds the reason a server
+--- writes there before it closes (a chunk of its own, or part of one)
+fn _cut_short[s, parts, rest]
+    last = concat[push[slice[parts, max[len[parts] - 2, 0], len[parts]], rest]]
+    note[s, 'cut', text[slice[last, max[len[last] - 16384, 0], len[last]], '�']]
+    return error['the server closed the connection mid-chunk', 'sys']
+
 --- a chunked body decoded: each chunk's size in hex on its own line, the
---- chunk, a line break, and a last chunk of size 0
-fn _dechunked[s, deadline, buffer]
+--- chunk, a line break, and a last chunk of size 0, the trailer after it
+--- where the connection is kept
+fn _dechunked[s, deadline, buffer, keep]
     parts = []
     rest = buffer
     while true
@@ -147,7 +206,7 @@ fn _dechunked[s, deadline, buffer]
             if not more.ok
                 return error[more.reason, 'sys']
             if len[more] eq 0
-                return error['the server closed the connection mid-chunk', 'sys']
+                return _cut_short[s, parts, rest]
             rest = concat[rest, more]
             line_end = find[rest, bytes['\r\n']]
         size_line = text[slice[rest, 0, line_end], '�']
@@ -156,13 +215,17 @@ fn _dechunked[s, deadline, buffer]
             return error['the server sent a chunk size that is none: \'`size_line`\'', 'sys']
         rest = slice[rest, line_end + 2, len[rest]]
         if size eq 0
+            if keep
+                past = _past_trailer[s, deadline, rest]
+                if not past.ok
+                    return error[past.reason, 'sys']
             break
         filled = _read_until[s, deadline, rest, size + 2]
         if not filled.ok
             return error[filled.reason, 'sys']
         rest = filled
         if len[rest] lt size + 2
-            return error['the server closed the connection mid-chunk', 'sys']
+            return _cut_short[s, parts, rest]
         parts = push[parts, slice[rest, 0, size]]
         rest = slice[rest, size + 2, len[rest]]
     return concat[parts]
@@ -170,20 +233,31 @@ fn _dechunked[s, deadline, buffer]
 --- `read_head[stream, deadline]`: a connection's answer's head read to
 --- its blank line — the status and its phrase, the headers (their names
 --- in lower case, repeats joined) — and, as the answer's `body`, what
---- came after the head: the start of a body, a socket's first frame
+--- came after the head: the start of a body, a socket's first frame. A
+--- head that only says more is coming (100 Continue, 103 Early Hints) is
+--- read past
 fn read_head[s, deadline]
     buffer = bytes['']
-    cut = find[buffer, bytes['\r\n\r\n']]
-    while cut lt 0
-        got = recv[s, 65536, _left[deadline]]
-        if not got.ok
-            return error[got.reason, 'sys']
-        if len[got] eq 0
-            return error['the server closed the connection before answering', 'sys']
-        buffer = concat[buffer, got]
+    while true
         cut = find[buffer, bytes['\r\n\r\n']]
-    head = text[slice[buffer, 0, cut], '�']
-    rest = slice[buffer, cut + 4, len[buffer]]
+        while cut lt 0
+            got = recv[s, 65536, _left[deadline]]
+            if not got.ok
+                return error[got.reason, 'sys']
+            if len[got] eq 0
+                return error['the server closed the connection before answering', 'sys']
+            buffer = concat[buffer, got]
+            cut = find[buffer, bytes['\r\n\r\n']]
+        head = _head_of[text[slice[buffer, 0, cut], '�'], slice[buffer, cut + 4, len[buffer]]]
+        if not head.ok
+            return error[head.reason, 'sys']
+        if head.status lt 100 or head.status gte 200 or head.status eq 101
+            return head
+        buffer = head.body
+
+--- a head's lines as an answer: the status and its phrase, the headers,
+--- and what came after the head as its body
+fn _head_of[head, rest]
     lines = split[head, '\r\n']
     status_line = lines[0]
     words = split[status_line, ' ']
@@ -208,8 +282,9 @@ fn read_head[s, deadline]
     return answer[status, phrase, headers, rest]
 
 --- a connection's answer read whole: the head, then the body as the
---- headers say it comes
-fn _read_answer[s, deadline, method]
+--- headers say it comes; one that ends before the length its head says
+--- is no answer
+fn _read_answer[s, deadline, method, keep]
     got = read_head[s, deadline]
     if not got.ok
         return error[got.reason, 'sys']
@@ -224,7 +299,7 @@ fn _read_answer[s, deadline, method]
         if 'transfer-encoding' in headers
             chunked = len[split[lower[headers['transfer-encoding']], 'chunked']] gt 1
         if chunked
-            decoded = _dechunked[s, deadline, rest]
+            decoded = _dechunked[s, deadline, rest, keep]
             if not decoded.ok
                 return error[decoded.reason, 'sys']
             body = decoded
@@ -237,6 +312,9 @@ fn _read_answer[s, deadline, method]
                 filled = _read_until[s, deadline, rest, length]
                 if not filled.ok
                     return error[filled.reason, 'sys']
+                have = len[filled]
+                if have lt length
+                    return error['the server closed the connection after `have` of `length` bytes', 'sys']
                 body = slice[filled, 0, length]
             else
                 whole = _read_rest[s, deadline, rest]
@@ -270,6 +348,35 @@ fn exchange[url, method, head_lines, body_bytes, timeout]
         return error[_unanswered[got.reason, timeout], 'sys']
     return got
 
+--- whether a header line holds what would end it early: a line break, or
+--- a zero byte
+fn _breaks[line]
+    b = bytes[line]
+    for i in range[len[b]]
+        if byte[b, i] eq 10 or byte[b, i] eq 13 or byte[b, i] eq 0
+            return true
+    return false
+
+--- a request's head: the method, the path, the host, `connection`, the
+--- body's length, and the header lines given. The lines a request has one
+--- of are the client's own, but for a `host` the program names. A line
+--- that holds a line break is refused: what follows it would be a header,
+--- or a request, of its own
+fn _head_lines[hostline, method, path, given, size, connection]
+    host = hostline
+    kept = ''
+    for line in given
+        name = lower[trim[split[line, ':'][0]]]
+        if _breaks[line]
+            named = split[split[name, '\n'][0], '\r'][0]
+            return error['the header \'`named`\' holds a line break', 'sys']
+        if name eq 'host'
+            host = trim[slice[line, len[split[line, ':'][0]] + 1, len[line]]]
+        else
+            if name ne 'content-length' and name ne 'connection' and name ne 'transfer-encoding'
+                kept = '`kept``line`\r\n'
+    return '`method` `path` HTTP/1.1\r\nhost: `host`\r\nconnection: `connection`\r\ncontent-length: `size`\r\n`kept`\r\n'
+
 --- `exchange_on[stream, hostline, method, path, lines, body, deadline, keep]`:
 --- one request on a connection already open — the method, the path, the
 --- host line, `connection: keep-alive` when the connection is kept for
@@ -277,17 +384,23 @@ fn exchange[url, method, head_lines, body_bytes, timeout]
 --- header lines given — and its answer read: what `exchange` does on a
 --- connection of its own
 fn exchange_on[s, hostline, method, path, head_lines, body_bytes, deadline, keep]
-    size = len[body_bytes]
     connection = 'close'
     if keep
         connection = 'keep-alive'
-    head = '`method` `path` HTTP/1.1\r\nhost: `hostline`\r\nconnection: `connection`\r\ncontent-length: `size`\r\n'
-    for line in head_lines
-        head = '`head``line`\r\n'
-    sent = send[s, concat[bytes['`head`\r\n'], body_bytes]]
+    head = _head_lines[hostline, method, path, head_lines, len[body_bytes], connection]
+    if not head.ok
+        return error[head.reason, 'sys']
+    sent = send[s, concat[bytes[head], body_bytes]]
     if not sent.ok
+        --- (a server that refuses a request may answer before it has read
+        --- the body, and close: what it said is the answer. The connection,
+        --- left inside the body, takes no other request: `spent`)
+        early = _read_answer[s, min[deadline, now[] + 5.0], method, false]
+        if early.ok
+            note[s, 'spent', 'yes']
+            return early
         return error[sent.reason, 'sys']
-    return _read_answer[s, deadline, method]
+    return _read_answer[s, deadline, method, keep]
 
 --- `upgrade[url, timeout]`: a connection to a `ws://` or `wss://` URL's
 --- host, upgraded to a WebSocket as RFC 6455 says — the handshake's key
@@ -334,20 +447,72 @@ fn upgrade[url, timeout]
         return error['cannot open a socket to `url`: the server\'s accept key does not match', 'sys']
     return socket_of[s, url, got.body]
 
---- where a redirect sends the request: the location, made absolute
+--- a path without its `.` and `..`: each `..` takes the folder before it
+fn _undotted[path]
+    own = split[path, '?'][0]
+    asked = slice[path, len[own], len[path]]
+    kept = []
+    segments = split[own, '/']
+    for segment in segments
+        if segment eq '..'
+            if len[kept] gt 1
+                kept = slice[kept, 0, len[kept] - 1]
+        else
+            if segment ne '.'
+                kept = push[kept, segment]
+    last = segments[len[segments] - 1]
+    if last eq '.' or last eq '..'
+        kept = push[kept, '']
+    walked = join[kept, '/']
+    return '`walked``asked`'
+
+--- where a redirect sends the request: the location read against the URL
+--- that answered it, as RFC 3986 reads one — a URL of its own, another
+--- host after `//`, a path from the root after `/`, a query alone, or a
+--- path beside the URL's own
 fn redirected[from, location]
-    if starts[location, 'http://'] or starts[location, 'https://']
-        return location
+    to = split[trim[location], '#'][0]
+    first = split[to, '/'][0]
+    if ends[first, ':'] and starts[to, '`first`//']
+        return '`lower[first]``slice[to, len[first], len[to]]`'
     parts = _parse_url[from]
     if not parts.ok
         return from
-    scheme = 'http://'
+    scheme = 'http:'
     if parts.tls
-        scheme = 'https://'
+        scheme = 'https:'
+    if starts[to, '//']
+        return '`scheme``to`'
     hostport = _host_line[parts]
-    if starts[location, '/']
-        return '`scheme``hostport``location`'
-    return '`scheme``hostport`/`location`'
+    if len[to] eq 0
+        return '`scheme`//`hostport``parts.path`'
+    own = split[parts.path, '?'][0]
+    path = to
+    if starts[to, '?']
+        path = '`own``to`'
+    else
+        if not starts[to, '/']
+            folders = split[own, '/']
+            folder = join[slice[folders, 0, len[folders] - 1], '/']
+            path = '`folder`/`to`'
+    walked = _undotted[path]
+    return '`scheme`//`hostport``walked`'
+
+--- the header lines a redirect takes along: what says who asks (an
+--- authorization, a cookie) stays with the server it was given for, or
+--- goes with it from http to https on one host
+fn redirected_lines[lines, from, to]
+    a = _parse_url[from]
+    b = _parse_url[to]
+    if not a.ok or not b.ok
+        return lines
+    stays = lower[a.host] eq lower[b.host] and ((a.tls eq b.tls and a.port eq b.port) or (not a.tls and a.port eq 80 and b.tls and b.port eq 443))
+    kept = []
+    for line in lines
+        name = lower[trim[split[line, ':'][0]]]
+        if stays or (name ne 'authorization' and name ne 'cookie' and name ne 'proxy-authorization')
+            kept = push[kept, line]
+    return kept
 
 --- the URL with a query's pairs added, each name and value URL-encoded,
 --- after the `?` it has or one it is given
@@ -392,7 +557,8 @@ fn _refused[verb, path, got]
 --- ten; the answer whatever its status
 fn _get[url, lines, timeout]
     full = url
-    got = exchange[full, 'GET', lines, bytes[''], timeout]
+    held = lines
+    got = exchange[full, 'GET', held, bytes[''], timeout]
     hops = 0
     while hops lt 10
         if not got.ok
@@ -401,9 +567,11 @@ fn _get[url, lines, timeout]
         moved = code eq 301 or code eq 302 or code eq 303 or code eq 307 or code eq 308
         if not moved or 'location' not in got.headers
             break
-        full = redirected[full, got.headers['location']]
+        to = redirected[full, got.headers['location']]
+        held = redirected_lines[held, full, to]
+        full = to
         hops = hops + 1
-        got = exchange[full, 'GET', lines, bytes[''], timeout]
+        got = exchange[full, 'GET', held, bytes[''], timeout]
     return got
 
 --- ── S3: an object read or written, signed with the environment's credentials ──
@@ -539,12 +707,16 @@ fn _s3[path, method, payload]
     if len[endpoint] gt 0
         while ends[endpoint, '/']
             endpoint = slice[endpoint, 0, len[endpoint] - 1]
-        after = split[endpoint, '://']
-        host = split[after[len[after] - 1], '/'][0]
         eb = _uri_encode[bucket_name]
         ek = _uri_encode[key]
-        uri = '/`eb`/`ek`'
-        url = '`endpoint``uri`'
+        url = '`endpoint`/`eb`/`ek`'
+        --- (what is signed is what is sent: the host as the request names
+        --- it, without the scheme's own port, and the path whole)
+        at = _parse_url[url]
+        if not at.ok
+            return error['cannot `verb` \'`path`\': `at.reason`', 'sys']
+        host = _host_line[at]
+        uri = at.path
     else
         host = '`bucket_name`.s3.`region`.amazonaws.com'
         ek = _uri_encode[key]
@@ -667,15 +839,104 @@ test a_url_is_taken_apart[]
     assert[with_query['http://h/p?', map[q = 'y']] eq 'http://h/p?q=y']
     assert[with_query['http://h/p#top', map[q = 'y']] eq 'http://h/p?q=y#top']
     assert[with_query['http://h/p', map[]] eq 'http://h/p']
-    assert[redirected['http://h:81/a/b', '/c'] eq 'http://h:81/c']
-    assert[redirected['https://h/a/b', 'c'] eq 'https://h/c']
-    assert[redirected['http://h/a', 'https://other/x'] eq 'https://other/x']
     assert[_hex_value['1A'] eq 26 and _hex_value['0'] eq 0 and _hex_value['zz'] eq -1 and _hex_value[''] eq -1]
     assert[_whole_of['204'] eq 204 and _whole_of[' 7 '] eq 7 and _whole_of['x'] eq -1 and _whole_of[''] eq -1]
     assert[_unanswered['no data from h:80 in 0.5 s', 0.5] eq 'no answer in 0.5 s']
     assert[_unanswered['no data from h:80 in 600 s', 0.0] eq 'no answer in time']
     assert[_unanswered['connection refused', 0.5] eq 'connection refused']
     assert[remote['http://x'] and remote['s3://b/k'] and not remote['data/x.csv']]
+
+--- a host ends at the query too, an IPv6 address is in brackets, a user
+--- is refused by name, and a path holds nothing that ends a request's line
+test a_url_names_its_host_and_its_path[]
+    q = _parse_url['http://h:81?x=1']
+    assert[q.host eq 'h' and q.port eq 81 and q.path eq '/?x=1']
+    six = _parse_url['http://[::1]:8080/a']
+    assert[six.host eq '::1' and six.port eq 8080 and six.path eq '/a' and _host_line[six] eq '[::1]:8080']
+    bare = _parse_url['https://[fe80::2]/']
+    assert[bare.host eq 'fe80::2' and bare.port eq 443 and _host_line[bare] eq '[fe80::2]']
+    user = _parse_url['http://ada:pw@h/']
+    assert[user.reason eq 'a URL that carries a user is not read: hand the authorization as a header']
+    assert[_parse_url['http://h/a b\r\nx: é%20'].path eq '/a%20b%0D%0Ax:%20%C3%A9%20']
+
+--- a redirect's location is read as RFC 3986 reads one against the URL
+--- that answered it (its own examples, section 5.4)
+test a_redirect_goes_where_its_location_says[]
+    assert[redirected['http://h:81/a/b', '/c'] eq 'http://h:81/c']
+    assert[redirected['https://h/a/b', 'c'] eq 'https://h/a/c']
+    assert[redirected['http://h/a', 'https://other/x'] eq 'https://other/x']
+    assert[redirected['https://h/a', '//other/x'] eq 'https://other/x']
+    from = 'http://a/b/c/d;p?q'
+    assert[redirected[from, 'g'] eq 'http://a/b/c/g' and redirected[from, './g'] eq 'http://a/b/c/g' and redirected[from, 'g/'] eq 'http://a/b/c/g/']
+    assert[redirected[from, '?y'] eq 'http://a/b/c/d;p?y' and redirected[from, 'g?y'] eq 'http://a/b/c/g?y' and redirected[from, 'g#s'] eq 'http://a/b/c/g']
+    assert[redirected[from, '..'] eq 'http://a/b/' and redirected[from, '../g'] eq 'http://a/b/g' and redirected[from, '../../g'] eq 'http://a/g']
+    assert[redirected[from, '../../../g'] eq 'http://a/g' and redirected[from, '/./g'] eq 'http://a/g' and redirected[from, ''] eq from]
+
+--- what says who asks goes to the server it was given for alone
+test a_redirect_to_another_server_takes_no_authorization[]
+    lines = ['Authorization: Bearer t', 'accept: text/html', 'cookie: a=1']
+    assert[redirected_lines[lines, 'https://h/a', 'https://h:443/b'] eq lines]
+    assert[redirected_lines[lines, 'http://h/a', 'https://H/b'] eq lines]
+    assert[redirected_lines[lines, 'https://h/a', 'https://other/b'] eq ['accept: text/html']]
+    assert[redirected_lines[lines, 'https://h/a', 'http://h/b'] eq ['accept: text/html']]
+    assert[redirected_lines[lines, 'https://h/a', 'https://h:8443/b'] eq ['accept: text/html']]
+
+--- a request's head has one of each line of the client's own, and a
+--- line that would begin another is refused by its name, not its value
+test a_requests_head_holds_the_lines_it_is_given[]
+    head = _head_lines['h', 'GET', '/', ['Host: other', 'content-length: 7', 'Connection: upgrade', 'x-a: 1'], 0, 'close']
+    assert[head eq 'GET / HTTP/1.1\r\nhost: other\r\nconnection: close\r\ncontent-length: 0\r\nx-a: 1\r\n\r\n']
+    split_in_two = _head_lines['h', 'GET', '/', ['X-Name: secret\r\nx-b: 2'], 0, 'close']
+    assert[split_in_two.reason eq 'the header \'x-name\' holds a line break']
+
+--- a connection whose other side said something, and closed
+fn _said[words]
+    l = listen['127.0.0.1', 0]
+    c = open['127.0.0.1', _whole_of[split[address[l], ':'][1]], false, 5.0]
+    s = accept[l, 5.0]
+    sent = send[s, bytes[words]]
+    close[s]
+    return c
+
+--- a head that only says more is coming is read past; a body shorter
+--- than its length, or cut inside a chunk, is no answer
+test an_answer_is_read_whole_or_refused[]
+    soon = now[] + 5.0
+    early = _read_answer[_said['HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi'], soon, 'GET', false]
+    assert[early.status eq 200 and text[early.body, '?'] eq 'hi' and 'link' not in early.headers]
+    short = _read_answer[_said['HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nnine byte'], soon, 'GET', false]
+    assert[short.reason eq 'the server closed the connection after 9 of 100 bytes']
+    cut = _said['HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n10\r\nout of memory']
+    broken = _read_answer[cut, soon, 'GET', false]
+    assert[broken.reason eq 'the server closed the connection mid-chunk' and noted[cut, 'cut'] eq 'helloout of memory']
+    whole = _said['HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n3\r\nwhy\r\n']
+    broken = _read_answer[whole, soon, 'GET', false]
+    assert[broken.reason eq 'the server closed the connection mid-chunk' and noted[whole, 'cut'] eq 'hellowhy']
+
+--- a server that answers before it has read the body, and closes, is
+--- heard: an upload refused had said `Broken pipe`, and not why
+test an_answer_before_the_bodys_end_is_the_answer[]
+    c = _said['HTTP/1.1 413 Too Large\r\ncontent-length: 8\r\nconnection: close\r\n\r\ntoo much']
+    got = exchange_on[c, 'h', 'POST', '/', [], bytes[20000000], now[] + 5.0, false]
+    assert[got.ok and got.status eq 413 and text[got.body, '?'] eq 'too much', got.reason]
+    assert[noted[c, 'spent'] eq 'yes']
+    gone = exchange_on[_said[''], 'h', 'POST', '/', [], bytes[20000000], now[] + 5.0, false]
+    assert[starts[gone.reason, 'cannot send to 127.0.0.1:'], gone.reason]
+
+--- a chunked answer on a connection kept for another request is read to
+--- its last line break, which had begun the next answer when it came in
+--- a piece of its own
+test a_kept_connection_is_read_to_the_answers_end[]
+    l = listen['127.0.0.1', 0]
+    c = open['127.0.0.1', _whole_of[split[address[l], ':'][1]], false, 5.0]
+    s = accept[l, 5.0]
+    soon = now[] + 5.0
+    rest = send[s, bytes['x-last: 1\r\n\r\n']]
+    one = _dechunked[c, soon, bytes['3\r\none\r\n0\r\n'], true]
+    assert[text[one, '?'] eq 'one']
+    more = send[s, bytes['HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\ntwo']]
+    two = _read_answer[c, soon, 'GET', true]
+    assert[two.ok and text[two.body, '?'] eq 'two']
 
 --- a format is its extension, or what the server says, or what the bytes say
 test a_format_is_its_extension_or_what_the_server_says[]

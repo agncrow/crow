@@ -149,6 +149,7 @@ log[format_sniffed['application/json', bytes['']]]
 log[format_sniffed['', bytes['PAR1...']]]
 log[with_query['https://x.example.com/q?a=1', map[q = 'crow lang']]]
 log[redirected['https://x.example.com/a/b', '/c']]
+log[redirected_lines[['accept: text/html', 'cookie: id=1'], 'https://x.example.com/a', 'https://other.example.com/b']]
 a = answer[200, 'OK', map[], bytes['hi']]
 log[a.status]
 log[text[a.body, '?']]
@@ -169,6 +170,7 @@ json
 parquet
 https://x.example.com/q?a=1&q=crow%20lang
 https://x.example.com/c
+['accept: text/html']
 200
 hi
 ```

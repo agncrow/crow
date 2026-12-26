@@ -1709,7 +1709,14 @@ pub fn recv(s: &CrowStream, most: i64, seconds: f64) -> Result<Bytes, String> {
             };
             let us = micros(slice);
             if s.0.timeout_us.swap(us, std::sync::atomic::Ordering::Relaxed) != us {
-                conn.tcp().set_read_timeout(slice).map_err(|e| e.to_string())?;
+                match conn.tcp().set_read_timeout(slice) {
+                    // (macOS takes no option on a connection the other side
+                    // has reset; no read on it waits, and what came before
+                    // the end is there to read: a server's last words were
+                    // lost to `Invalid argument`)
+                    Err(e) if e.raw_os_error().is_none() || e.kind() != std::io::ErrorKind::InvalidInput => return Err(e.to_string()),
+                    _ => {}
+                }
             }
             let r = match conn {
                 Net::Plain(t) => t.read(&mut buf[..want]),
@@ -1883,6 +1890,21 @@ mod listener_tests {
         let pid = ended.id() as i64;
         ended.wait().unwrap();
         assert!(!alive(pid));
+    }
+
+    /// What the other side said before it closed is read, though the
+    /// connection was reset since: a server that refuses a request before
+    /// its body's end, and closes, has said why
+    #[test]
+    fn the_last_words_before_a_reset_are_read() {
+        let l = listen("127.0.0.1", 0).unwrap();
+        let port = address(&l).rsplit(':').next().unwrap().parse().unwrap();
+        let client = open("127.0.0.1", port, false, 2.0).unwrap();
+        let server = accept(&l, 2.0).unwrap();
+        send(&server, &Bytes(b"too much".to_vec())).unwrap();
+        close(&server);
+        assert!(send(&client, &Bytes(vec![0; 20_000_000])).unwrap_err().starts_with("cannot send to"));
+        assert_eq!(recv(&client, 100, 2.0).unwrap(), Bytes(b"too much".to_vec()));
     }
 
     /// A listener on a port the system picks is named by it; a client that

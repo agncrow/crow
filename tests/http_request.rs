@@ -6,7 +6,9 @@
 //! multipart body, and a success's bytes can be saved to a file. A server
 //! that does not answer (in time), a method that is none, a body on a GET
 //! and a body beside a form are the call's error, of kind 'http'. The
-//! readers take a URL's headers, query and timeout too.
+//! readers take a URL's headers, query and timeout too. A redirect is
+//! followed, and takes what says who asks to the same server alone; a body
+//! cut short and a header that holds a line break are errors.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
@@ -16,7 +18,8 @@ use std::process::Command;
 /// written `B`, a line break `|`) — 201 for a POST, 204 (and nothing) for a
 /// DELETE, 404 at /missing, the bytes 0 to 255 at /image, an answer three
 /// seconds late at /slow, headers in time and the body three seconds late
-/// at /stall, 200 otherwise.
+/// at /stall, half a body and no more at /short, a 303 to another path at
+/// /here, a 307 to the server on another port at /to/<port>, 200 otherwise.
 fn answer(stream: std::net::TcpStream) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut first = String::new();
@@ -52,6 +55,21 @@ fn answer(stream: std::net::TcpStream) {
         let _ = out.flush();
         std::thread::sleep(std::time::Duration::from_secs(3));
         let _ = out.write_all(b"ial!!!");
+        return;
+    }
+    if path == "/short" {
+        let mut out = stream;
+        let _ = write!(out, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhalf!");
+        return;
+    }
+    let to = match path.strip_prefix("/to/") {
+        Some(port) => Some(("307 Temporary Redirect", format!("//127.0.0.1:{}/landed", port))),
+        None if path.starts_with("/a/here") => Some(("303 See Other", "../landed?by=303".to_string())),
+        None => None,
+    };
+    if let Some((status, location)) = to {
+        let mut out = stream;
+        let _ = write!(out, "HTTP/1.1 {}\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status, location);
         return;
     }
     let said = format!("{} {} type={} auth={} body={}", method, path, kind, auth, body);
@@ -141,11 +159,26 @@ stalled = read['`url`/stall', timeout = 0.5]
 log[stalled.reason]
 stalledreq = request['`url`/stall', timeout = 0.5]
 log[stalledreq.reason]
+key = map[authorization = 'Bearer k']
+here = request['`url`/a/here', 'POST', 'words', headers = key]
+log[here.body]
+port = args[][1]
+there = request['`url`/to/`port`', 'POST', 'words', headers = key]
+log[there.body]
+readthere = read['`url`/to/`port`', headers = key]
+log[readthere]
+short = request['`url`/short']
+log[short.reason]
+broken = request['`url`/x', headers = map[note = 'one\r\nauthorization: two']]
+log[broken.reason]
+bare = request['`url`?q=1']
+log[bare.body]
 ";
 
 #[test]
 fn a_program_requests_another_server_in_both_modes() {
     let port = echo_server();
+    let other = echo_server();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/crow_http_request_app");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("main.co"), PROGRAM).unwrap();
@@ -182,11 +215,17 @@ GET /search?q=a%20b type= auth= body=\n\
 cannot read '{url}/slow': no answer in 0.5 s\n\
 cannot read 'hello.txt' with headers, a query or a timeout: they go with an http:// or https:// URL\n\
 cannot read '{url}/stall': no answer in 0.5 s\n\
-cannot request '{url}/stall': no answer in 0.5 s\n"
+cannot request '{url}/stall': no answer in 0.5 s\n\
+GET /landed?by=303 type= auth=Bearer k body=\n\
+POST /landed type=text/plain; charset=utf-8 auth= body=words\n\
+GET /landed type= auth= body=\n\
+cannot request '{url}/short': the server closed the connection after 5 of 10 bytes\n\
+cannot request '{url}/x': the header 'note' holds a line break\n\
+GET /?q=1 type= auth= body=\n"
     );
     for mode in [&["run", "-i"][..], &["run"][..]] {
         let _ = std::fs::remove_file(dir.join("got.bin"));
-        let out = Command::new(env!("CARGO_BIN_EXE_crow")).args(mode).arg("main.co").arg(&url).current_dir(&dir).env("CROW_BUILD_PROFILE", "dev").output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_crow")).args(mode).arg("main.co").arg(&url).arg(other.to_string()).current_dir(&dir).env("CROW_BUILD_PROFILE", "dev").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), said, "{:?}: {}", mode, String::from_utf8_lossy(&out.stderr));
         // the answer's bytes, as they came
         assert_eq!(std::fs::read(dir.join("got.bin")).unwrap(), (0..=255u8).collect::<Vec<u8>>(), "{:?}", mode);
