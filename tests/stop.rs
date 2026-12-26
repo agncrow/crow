@@ -94,7 +94,7 @@ fn crow_stop_stops_crow_dev_and_the_program_it_serves() {
 fn a_stale_pidfile_naming_another_process_is_not_signalled() {
     let here = project("stale", 3444);
     // a process of another directory that took the number a pidfile holds
-    let mut other = Kept(Command::new("sleep").arg("30").current_dir(std::env::temp_dir()).spawn().unwrap());
+    let mut other = Kept(Command::new("sleep").arg("600").current_dir(std::env::temp_dir()).spawn().unwrap());
     std::fs::create_dir_all(here.join(".crow")).unwrap();
     std::fs::write(here.join(".crow").join("app.pid"), other.0.id().to_string()).unwrap();
     let said = stop(&here);
@@ -111,7 +111,7 @@ fn a_stale_pidfile_naming_another_process_is_not_signalled() {
 #[test]
 fn a_stale_book_pidfile_naming_another_process_is_not_signalled() {
     let here = project("stale_book", 3445);
-    let mut other = Kept(Command::new("sleep").arg("30").current_dir(std::env::temp_dir()).spawn().unwrap());
+    let mut other = Kept(Command::new("sleep").arg("600").current_dir(std::env::temp_dir()).spawn().unwrap());
     std::fs::create_dir_all(here.join(".crow")).unwrap();
     std::fs::write(here.join(".crow").join("book.pid"), other.0.id().to_string()).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_crow")).args(["stop", "book"]).current_dir(&here).output().unwrap();
@@ -121,7 +121,7 @@ fn a_stale_book_pidfile_naming_another_process_is_not_signalled() {
     assert!(!ended(&mut other), "the other process was not signalled");
     assert!(!here.join(".crow").join("book.pid").exists(), "the stale pidfile is let go");
     // a book of this project's own is still found
-    let book = Kept(Command::new("sleep").arg("30").current_dir(&here).spawn().unwrap());
+    let book = Kept(Command::new("sleep").arg("600").current_dir(&here).spawn().unwrap());
     std::fs::write(here.join(".crow").join("book.pid"), book.0.id().to_string()).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_crow")).args(["stop", "book"]).current_dir(&here).output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
