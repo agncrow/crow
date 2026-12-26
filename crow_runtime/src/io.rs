@@ -151,10 +151,33 @@ pub fn fs_mv(src: &str, dst: &str) -> Result<(), String> {
     std::fs::rename(src, dst).map_err(|e| format!("cannot mv '{}' to '{}': {}", src, dst, e))
 }
 
-/// `cp[src, dst]`.
+/// `cp[src, dst]`. A file copied onto itself is left as it is: a copy
+/// opens what it writes first, which empties it before a byte is read.
 pub fn fs_cp(src: &str, dst: &str) -> Result<(), String> {
     note_file_write();
+    if one_file(src, dst) {
+        return Ok(());
+    }
     std::fs::copy(src, dst).map(|_| ()).map_err(|e| format!("cannot cp '{}' to '{}': {}", src, dst, e))
+}
+
+/// Whether two paths name one file: by its number on its disk, which a
+/// symbolic link and a hard link share with what they name.
+#[cfg(unix)]
+fn one_file(a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.is_file() && (x.dev(), x.ino()) == (y.dev(), y.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn one_file(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y && x.is_file(),
+        _ => false,
+    }
 }
 
 /// Parse CSV text into a Vec of BTreeMap<String, String>: the first row
@@ -280,6 +303,33 @@ mod tests {
     fn test_parse_csv_header_only() {
         let rows = parse_csv_string("a,b,c\n").unwrap();
         assert_eq!(rows.len(), 0);
+    }
+
+    /// `cp` of a file onto itself leaves it as it is, by whichever path it
+    /// is named (the copy opened it to write first, which emptied it, and
+    /// answered that it had been made)
+    #[test]
+    fn a_file_copied_onto_itself_is_kept() {
+        let dir = std::env::temp_dir().join(format!("crow_cp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+        std::fs::write(path("a.txt"), "kept").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(path("a.txt"), path("link.txt")).unwrap();
+            std::fs::hard_link(path("a.txt"), path("hard.txt")).unwrap();
+        }
+        let others = if cfg!(unix) { vec![path("a.txt"), path("./a.txt"), path("link.txt"), path("hard.txt")] } else { vec![path("a.txt"), path("./a.txt")] };
+        for same in &others {
+            fs_cp(&path("a.txt"), same).unwrap();
+            fs_cp(same, &path("a.txt")).unwrap();
+            assert_eq!(std::fs::read_to_string(path("a.txt")).unwrap(), "kept", "{}", same);
+        }
+        fs_cp(&path("a.txt"), &path("b.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(path("b.txt")).unwrap(), "kept");
+        assert!(fs_cp(&path("none.txt"), &path("b.txt")).is_err());
+        assert_eq!(std::fs::read_to_string(path("b.txt")).unwrap(), "kept");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
