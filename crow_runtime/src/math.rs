@@ -964,6 +964,19 @@ mod tests {
         assert_eq!(zeros(&[3, 0]).map(|t| t.shape().to_vec()), Ok(vec![3, 0]));
     }
 
+    /// The size of a complex number whose parts squared pass what a float
+    /// holds, either way: 3·10^200 and 4·10^200 had measured inf, and
+    /// 3·10^-200 and 4·10^-200, 0.
+    #[test]
+    fn a_magnitude_squares_no_part_out_of_range() {
+        let m = |a: f64, b: f64| magnitude(&complex(a, b)).map(|t| t.to_vec()[0]).expect("two parts");
+        for scale in [1e200, 1e-200] {
+            let got = m(3.0 * scale, 4.0 * scale);
+            assert!((got / (5.0 * scale) - 1.0).abs() < 1e-15, "{got}");
+        }
+        assert_eq!((m(3.0, 4.0), m(0.0, 0.0), m(-2.0, 0.0)), (5.0, 0.0, 2.0));
+    }
+
     #[test]
     fn a_distributions_parameters_are_checked() {
         assert_eq!(poisson(-1.0, &[]).map(|_| ()), Err("poisson: lambda must be > 0".to_string()));

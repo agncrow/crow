@@ -98,9 +98,10 @@ impl CrowTensor {
         )
     }
 
-    /// Magnitude (absolute value) of a complex tensor: sqrt(re² + im²).
+    /// Magnitude (absolute value) of a complex tensor: sqrt(re² + im²),
+    /// neither squared where the square passes what a float holds.
     pub fn magnitude(re: &CrowTensor, im: &CrowTensor) -> CrowTensor {
-        re.zip_with(im, |r: f64, i: f64| (r * r + i * i).sqrt())
+        re.zip_with(im, f64::hypot)
     }
 
     /// Phase (angle) of a complex tensor: atan2(im, re).
