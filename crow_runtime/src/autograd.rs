@@ -222,6 +222,15 @@ pub fn gradient(inputs: &[CrowTensor], f: impl FnOnce(&[Traced]) -> Result<Trace
     if already {
         return Err("grad: a function grad differentiates cannot call grad".to_string());
     }
+    // (closed however `f` ends: a stop inside it unwinds past this function,
+    // and the thread may live on, a server's or a test's)
+    struct Closed;
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            TAPE.with(|t| t.borrow_mut().take());
+        }
+    }
+    let closed = Closed;
     TAPE.with(|t| *t.borrow_mut() = Some(Vec::new()));
     let leaves: Vec<Traced> = inputs
         .iter()
@@ -232,6 +241,7 @@ pub fn gradient(inputs: &[CrowTensor], f: impl FnOnce(&[Traced]) -> Result<Trace
         .collect();
     let out = f(&leaves);
     let tape = TAPE.with(|t| t.borrow_mut().take()).unwrap_or_default();
+    drop(closed);
     let out = out?;
     if out.value.len() != 1 {
         return Err(format!("grad: the function answers a tensor of shape {:?}, and a gradient is of a function that answers a number", out.value.shape()));
@@ -1211,6 +1221,19 @@ mod tests {
         });
         assert_eq!(nested.map(|_| ()), Err("grad: a function grad differentiates cannot call grad".to_string()));
         assert!(TAPE.with(|t| t.borrow().is_none()), "the tape is closed after a gradient");
+    }
+
+    /// A function that stops inside `grad` closes the tape on its way out:
+    /// the thread's next `grad` had been refused as one inside another.
+    #[test]
+    fn a_stop_inside_grad_closes_the_tape() {
+        let x = CrowTensor::from_vec(vec![1.0, 2.0], vec![2]);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gradient(std::slice::from_ref(&x), |v| if v.len() == 1 { panic!("a stop") } else { Ok(sum(&v[0])) })
+        }));
+        assert!(stopped.is_err());
+        assert!(TAPE.with(|t| t.borrow().is_none()), "the tape is closed");
+        assert_eq!(gradient(std::slice::from_ref(&x), |v| Ok(sum(&v[0]))).map(|g| g[0].to_vec()), Ok(vec![1.0, 1.0]));
     }
 
     /// Slices of one vector add their gradients into the vector's where
