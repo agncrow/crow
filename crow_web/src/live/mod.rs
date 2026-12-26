@@ -54,6 +54,8 @@ enum LiveAction {
     Asked,
     /// The serve[…, refresh = N] interval fired — re-render this session.
     RefreshTick,
+    /// A minute passed: the page is open, and its kept session waits from now.
+    KeepTick,
     /// A background recompute landed, or another session wrote a table
     /// this page reads — render again.
     Wake,
@@ -915,6 +917,36 @@ fn keep_session_in(dir: &std::path::Path, token: &str, state: &CrowLiveState) {
 fn forget_kept(token: &str) {
     if let Some(path) = kept_path(std::path::Path::new(KEPT_DIR), token).filter(|_| keeping()) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A page is open: its kept session waits ten minutes from now, whether its
+/// facts moved a minute ago or this morning. Once a minute, for the program,
+/// the files no tab came back for go too.
+fn keep_open(token: &str) {
+    static SWEPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let dir = std::path::Path::new(KEPT_DIR);
+    keep_open_in(dir, token);
+    let mut swept = crow_runtime::lock(&SWEPT);
+    if swept.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(60)) {
+        *swept = Some(std::time::Instant::now());
+        sweep_kept_in(dir);
+    }
+}
+
+fn keep_open_in(dir: &std::path::Path, token: &str) {
+    if let Some(path) = kept_path(dir, token) {
+        let _ = std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    }
+}
+
+/// (twice the wait: no open page's file is that old)
+fn sweep_kept_in(dir: &std::path::Path) {
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+        if file.file_name() != ".gitignore" && age.is_some_and(|age| age > PendingSessions::GRACE * 2) {
+            let _ = std::fs::remove_file(file.path());
+        }
     }
 }
 
@@ -4729,6 +4761,9 @@ where
                         refresh_interval
                             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+                        let mut keep_interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                        keep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
                         // Events are applied one at a time, in arrival order; a
                         // handler runs off this loop on its working copy while
                         // the page stays live, and holds the queue until it ends
@@ -4806,6 +4841,7 @@ where
                                     }
                                 }
                                 _ = refresh_interval.tick() => LiveAction::RefreshTick,
+                                _ = keep_interval.tick(), if keeping() => LiveAction::KeepTick,
                                 _ = session.wake.notified() => LiveAction::Wake,
                                 done = async {
                                     match running.as_mut() {
@@ -4918,6 +4954,7 @@ where
                                     render = true;
                                     tick = true;
                                 }
+                                LiveAction::KeepTick => keep_open(&resume),
                                 LiveAction::Wake => {
                                     // a recompute landed, another session wrote a
                                     // table this page reads, or a sign-in ended
@@ -9022,6 +9059,31 @@ mod tests {
         assert!(back.get("mode").is_none(), "a fact the program no longer declares stays behind");
         assert!(kept_session_in(&dir, "abc123", &init).is_none(), "good once");
         assert!(kept_path(&dir, "../../etc/passwd").is_none(), "a token is never a path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kept session waits from when its page was last open: a page nobody
+    /// had clicked for ten minutes had lost its session at a restart, its
+    /// file as old as its last change. A file no tab came back for goes.
+    #[test]
+    fn a_kept_session_waits_from_when_its_page_was_open() {
+        let dir = std::env::temp_dir().join(format!("crow_kept_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = CrowLiveState::new();
+        state.set("n", serde_json::json!(7));
+        for token in ["abc1", "abc2"] {
+            keep_session_in(&dir, token, &state);
+        }
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for file in [".gitignore", "abc1.json", "abc2.json"] {
+            std::fs::File::options().append(true).open(dir.join(file)).and_then(|f| f.set_modified(an_hour_ago)).unwrap();
+        }
+        keep_open_in(&dir, "abc1");
+        sweep_kept_in(&dir);
+        assert!(!dir.join("abc2.json").exists(), "no tab came back for it");
+        assert!(dir.join(".gitignore").exists());
+        let back = kept_session_in(&dir, "abc1", &state).expect("the open page's session was kept");
+        assert_eq!(back.get_i64("n", 0), 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
