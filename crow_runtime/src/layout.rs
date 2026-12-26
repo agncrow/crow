@@ -619,16 +619,10 @@ impl TableOf<'_> {
         self.key.and_then(|k| self.frame.columns.iter().position(|c| c == k)).unwrap_or(0)
     }
 
-    /// A row's key cell as its click sends it back: a number as itself, a
-    /// text in quotes, its own quotes marked.
+    /// A row's key cell as its click sends it back, as JSON: a number as
+    /// itself, anything else as its text (a backslash or a line break in it
+    /// too: `C:\temp` had reached the handler with a tab in it).
     fn key_args(&self, r: usize) -> String {
-        let k = self.key_index();
-        let cell = self.frame.data[k].fmt_cell(r, self.frame.validity[k][r]);
-        if self.numeric(k) && self.frame.validity[k][r] { format!("[{}]", cell.trim()) } else { format!("[\"{}\"]", cell.replace('"', "\\\"")) }
-    }
-
-    /// The same cell as JSON, as an action that asks first carries it.
-    fn key_json(&self, r: usize) -> String {
         let k = self.key_index();
         let cell = self.frame.data[k].fmt_cell(r, self.frame.validity[k][r]);
         if self.numeric(k) && self.frame.validity[k][r] { format!("[{}]", cell.trim()) } else { serde_json::json!([cell]).to_string() }
@@ -642,7 +636,7 @@ impl TableOf<'_> {
     /// asks first.
     fn action(&self, label: &str, h: &str, r: usize) -> (String, String) {
         match self.confirm.iter().find(|(l, _)| l == label) {
-            Some((_, text)) => ("__ask".to_string(), ask_args(h, Some(&self.key_json(r)), text)),
+            Some((_, text)) => ("__ask".to_string(), ask_args(h, Some(&self.key_args(r)), text)),
             None => (h.to_string(), self.key_args(r)),
         }
     }
@@ -1404,6 +1398,26 @@ mod tests {
         let paged = frame_table_html(&f, None, None, None, &[], &[], &[], &[], Some(Paging { size: 2, index: 0, at: 1 }), sorted(Some(("sym", false))));
         assert_eq!(rows(&paged), ["b", "c"], "the second page of the sorted rows");
         assert!(!frame_table_html(&f, None, None, None, &[], &[], &[], &[], None, None).contains("__sort"), "a table not sorted draws plain headers");
+    }
+
+    /// A row's key reaches its handler as the cell holds it: a backslash had
+    /// been taken for JSON's escape (`C:\temp` came as `C:`, a tab, `emp`),
+    /// and a line break or a tab left arguments no reader could parse.
+    #[test]
+    fn a_rows_key_reaches_its_handler_whole() {
+        use crate::frame::{Column, CrowFrame};
+        let keys = ["C:\\temp", "a\\\"b", "two\nlines", "a\ttab", "say \"hi\"", "AAPL"];
+        let f = CrowFrame::new(vec!["path".to_string()], vec![Column::strs(keys.iter().map(|k| k.to_string()).collect())], vec![vec![true; keys.len()]]);
+        let html = frame_table_html(&f, Some("open"), None, None, &[], &[], &[], &[], None, None);
+        let sent: Vec<String> = html
+            .split("data-crow-args=\"")
+            .skip(1)
+            .map(|rest| {
+                let args = rest.split('"').next().unwrap_or("").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+                serde_json::from_str::<Vec<String>>(&args).map(|a| a.join(",")).unwrap_or_else(|e| format!("{}: {}", args, e))
+            })
+            .collect();
+        assert_eq!(sent, keys);
     }
 
     /// A paged table draws its page and says which; past its last page it
