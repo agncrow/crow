@@ -248,9 +248,16 @@ fn version_of(spec: &str) -> String {
     spec.rsplit_once('@').map_or(spec.to_string(), |(_, r)| r.to_string())
 }
 
+/// Git, run on the repository its arguments and its directory name, and no
+/// other: a git that runs crow — a hook, `git rebase --exec` — tells its
+/// children which repository and index are its own, and `crow install` from
+/// one had checked a dependency's tag out in the reader's repository.
 fn git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(args);
+    for own in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"] {
+        cmd.env_remove(own);
+    }
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
