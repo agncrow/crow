@@ -198,7 +198,8 @@ pub struct Candle {
 }
 
 /// Lay out candles across the x-range: even bands, 20% gap, minimum
-/// 1px body. o/h/l/c slices must be equal length.
+/// 1px body. o/h/l/c slices must be equal length. A row missing one of its
+/// four prices has no candle, as a line has a gap there.
 pub fn candles(
     opens: &[f64],
     highs: &[f64],
@@ -215,6 +216,7 @@ pub fn candles(
     let band = (sx_r1 - sx_r0) / n as f64;
     let body_w = (band * 0.8).max(1.0);
     (0..n)
+        .filter(|&i| [opens[i], highs[i], lows[i], closes[i]].iter().all(|v| v.is_finite()))
         .map(|i| {
             let cx = sx_r0 + band * (i as f64 + 0.5);
             let (o, c) = (opens[i], closes[i]);
@@ -446,6 +448,13 @@ fn extent(series: &[&[f64]]) -> (f64, f64) {
     }
 }
 
+/// The moments a chart spans, a second at least: the first and the last,
+/// wherever they stand in the frame, a missing one nowhere.
+fn time_span(ts: &[f64]) -> (f64, f64) {
+    let (t0, t1) = extent(&[ts]);
+    (t0, t1.max(t0 + 1.0))
+}
+
 /// Text inside an attribute of the drawing.
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -499,8 +508,7 @@ pub fn render_svg(spec: &ChartSpec) -> Result<String, String> {
     let x1 = spec.width - mr;
 
     // Domains
-    let t0 = spec.ts[0];
-    let t1 = spec.ts[n - 1].max(t0 + 1.0);
+    let (t0, t1) = time_span(spec.ts);
     let (o, h, l, c) = spec.candles;
     let mut main_series: Vec<&[f64]> = vec![l, h];
     for (_, vs) in &spec.lines {
@@ -730,8 +738,8 @@ pub fn seek_clicks(spec: &ChartSpec) -> Vec<(String, String)> {
     if n == 0 || check_budget(n, "chart").is_err() {
         return Vec::new();
     }
-    let t0 = spec.ts[0];
-    if time_ticks(t0, spec.ts[n - 1].max(t0 + 1.0), spec.tz, 6).is_err() {
+    let (t0, t1) = time_span(spec.ts);
+    if time_ticks(t0, t1, spec.tz, 6).is_err() {
         return Vec::new();
     }
     spec.ts.iter().filter(|t| t.is_finite()).map(|t| (h.to_string(), seek_args(*t))).collect()
@@ -782,6 +790,35 @@ mod render_tests {
         assert_eq!(svg.matches("crow-seek").count(), 3);
         // the pane's own series takes the next palette color
         assert!(svg.contains("var(--crow-series-2)"));
+    }
+
+    /// Every x the main pane's first line is drawn at, in the order drawn.
+    fn line_xs(svg: &str) -> Vec<f64> {
+        let d = svg.split("class=\"crow-series-close\" d=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
+        d.split(['M', 'L']).filter(|p| !p.is_empty()).filter_map(|p| p.split(' ').next()?.parse().ok()).collect()
+    }
+
+    /// A missing value leaves its mark out and the rest in place: a candle
+    /// with one had been written with `y1="NaN"`, and a first moment missing
+    /// put every line at `NaN`. Rows that run backwards in time stay on the
+    /// chart: they were drawn thousands of pixels to its left.
+    #[test]
+    fn a_missing_value_leaves_the_rest_of_the_chart_in_place() {
+        let (ts, close, gap) = ([0.0, 60.0, 120.0], [1.0, 2.0, 1.5], f64::NAN);
+        let mut s = spec(&ts, &close, &close);
+        let (o, h, l, c) = ([1.0, 1.0, 2.0], [2.0, gap, 3.0], [0.5, gap, 1.5], [1.5, 1.2, 2.5]);
+        s.candles = (&o, &h, &l, &c);
+        let svg = render_svg(&s).unwrap();
+        assert!(!svg.contains("NaN"), "{}", svg);
+        assert_eq!(svg.matches("stroke-width=\"1\"/><rect").count(), 2, "two candles: {}", svg);
+        for ts in [[gap, 60.0, 120.0], [0.0, 60.0, gap], [120.0, 60.0, 0.0], [60.0, 120.0, 0.0]] {
+            let svg = render_svg(&spec(&ts, &close, &close)).unwrap();
+            assert!(!svg.contains("NaN"), "{:?}: {}", ts, svg);
+            let xs = line_xs(&svg);
+            assert!(xs.len() >= 2 && xs.iter().all(|x| (54.0..=390.0).contains(x)), "{:?} drawn at {:?}", ts, xs);
+        }
+        let nothing = [gap, gap, gap];
+        assert!(!render_svg(&spec(&nothing, &close, &nothing)).unwrap().contains("NaN"));
     }
 
     /// A chart is an image whose name says what it draws, for a reader who
