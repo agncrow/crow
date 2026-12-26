@@ -1031,7 +1031,15 @@ fn infer_and_convert_refs(raw: &[&str], valid: &[bool]) -> Column {
 ///           2024-01-15T10:30:00+05:30, 2024-01-15T10:30:00-08:00,
 /// a fraction of a second (`10:30:00.123`, kept to the millisecond) and
 /// an offset of hours alone (`-08`, as Postgres writes one) or `-0800`.
+/// None for a day its month lacks (`2024-02-30`), an offset of a day or
+/// more, and a day past the moments a moment holds.
 pub fn parse_datetime(s: &str) -> Option<(i64, i16)> {
+    // the number two digits write, and nothing else (a sign had read too)
+    let two = |b: &[u8], at: usize| match (b.get(at), b.get(at + 1)) {
+        (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => Some(u32::from(x - b'0') * 10 + u32::from(y - b'0')),
+        _ => None,
+    };
+    let held = |ms: i64| ms.abs() <= crate::moments::MOST_MS;
     let s = s.trim();
     // the year: four digits, or ISO 8601's expanded form outside 0 to 9999
     // — a sign and four digits or more (`-0005`, `+10000`), as `str` writes
@@ -1051,19 +1059,15 @@ pub fn parse_datetime(s: &str) -> Option<(i64, i16)> {
 
     // Date-only: -MM-DD after the year
     if s.len() == 6 && b[0] == b'-' && b[3] == b'-' {
-        let month: u32 = s.get(1..3)?.parse().ok()?;
-        let day: u32 = s.get(4..6)?.parse().ok()?;
-        let millis = date_to_epoch_millis(year, month, day, 0, 0, 0)?;
-        return Some((millis, 0));
+        let millis = date_to_epoch_millis(year, two(b, 1)?, two(b, 4)?, 0, 0, 0)?;
+        return held(millis).then_some((millis, 0));
     }
 
-    // DateTime: -MM-DDTHH:MM:SS[offset] after the year
-    if s.len() >= 15 && b[0] == b'-' && b[3] == b'-' && (b[6] == b'T' || b[6] == b' ') {
-        let month: u32 = s.get(1..3)?.parse().ok()?;
-        let day: u32 = s.get(4..6)?.parse().ok()?;
-        let hour: u32 = s.get(7..9)?.parse().ok()?;
-        let min: u32 = s.get(10..12)?.parse().ok()?;
-        let sec: u32 = s.get(13..15)?.parse().ok()?;
+    // DateTime: -MM-DDTHH:MM:SS[offset] after the year (the colons are
+    // asked for: `10:30+05`, a time without seconds, had read its offset's
+    // hours as its seconds)
+    if s.len() >= 15 && b[0] == b'-' && b[3] == b'-' && (b[6] == b'T' || b[6] == b' ') && b[9] == b':' && b[12] == b':' {
+        let (month, day, hour, min, sec) = (two(b, 1)?, two(b, 4)?, two(b, 7)?, two(b, 10)?, two(b, 13)?);
 
         let mut rest = s.get(15..)?;
         // a fraction of a second, kept to the millisecond
@@ -1085,18 +1089,18 @@ pub fn parse_datetime(s: &str) -> Option<(i64, i16)> {
         } else if (rest.starts_with('+') || rest.starts_with('-')) && matches!(rest.len(), 3 | 5 | 6) {
             // +HH:MM, -HHMM or -HH
             let sign: i16 = if rest.starts_with('-') { -1 } else { 1 };
-            let oh: i16 = rest[1..3].parse().ok()?;
-            let om: i16 = match rest.len() {
+            let r = rest.as_bytes();
+            let oh = two(r, 1)?;
+            let om = match r.len() {
                 3 => 0,
-                5 => rest[3..5].parse().ok()?,
-                _ => {
-                    if &rest[3..4] != ":" {
-                        return None;
-                    }
-                    rest[4..6].parse().ok()?
-                }
+                5 => two(r, 3)?,
+                _ if r[3] != b':' => return None,
+                _ => two(r, 4)?,
             };
-            sign * (oh * 60 + om)
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            sign * (oh * 60 + om) as i16
         } else {
             return None;
         };
@@ -1104,15 +1108,24 @@ pub fn parse_datetime(s: &str) -> Option<(i64, i16)> {
         // Convert to UTC epoch millis: subtract offset to get UTC
         let local_millis = date_to_epoch_millis(year, month, day, hour, min, sec)? + frac_millis;
         let utc_millis = local_millis - (offset_minutes as i64) * 60_000;
-        return Some((utc_millis, offset_minutes));
+        return held(utc_millis).then_some((utc_millis, offset_minutes));
     }
 
     None
 }
 
-/// Convert date/time components to epoch milliseconds (UTC).
+/// Convert date/time components to epoch milliseconds (UTC): none for a
+/// day its month lacks (it had been read as one of the next month's), nor
+/// for a year far past the moments a moment holds.
 fn date_to_epoch_millis(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
-    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&month) || !(1..=last).contains(&day) || hour > 23 || min > 59 || sec > 59 || year.unsigned_abs() > 300_000 {
         return None;
     }
     // Days from epoch (1970-01-01) using a simplified algorithm
@@ -3157,5 +3170,27 @@ mod datetime_tests {
         assert_eq!(spelled.data[0].as_ref(), &Column::Bool(vec![true, false]));
         assert_eq!(spelled.data[1].as_ref(), &Column::strs(vec!["x".into(), "y, z".into()]));
         assert_eq!(split_quoted("\"a,b\", c ,\"\"\"q\"\"\",d"), vec!["a,b", "c", "\"q\"", "d"]);
+    }
+
+    /// Text that names no day is no date: a day its month lacks (it had
+    /// been read as one of the next month's), an offset of a day or more or
+    /// one with a letter in it (cut inside an `é`, it had stopped the
+    /// program), and a day past the moments a moment holds
+    #[test]
+    fn a_day_that_does_not_exist_is_no_date() {
+        for s in ["2024-02-30", "2023-02-29", "1900-02-29", "2024-04-31", "2024-06-31T10:00:00Z", "2024-+1-05", "2024-01-+5"] {
+            assert_eq!(parse_datetime(s), None, "{}", s);
+        }
+        for s in ["2024-02-29", "2000-02-29", "2024-12-31", "0000-02-29"] {
+            assert!(parse_datetime(s).is_some(), "{}", s);
+        }
+        for tail in ["+aéb", "+12é45", "+é1", "+1é", "+99:99", "+24:00", "+05:60", "+-1:30", "+0-30"] {
+            assert_eq!(parse_datetime(&format!("2024-01-15T10:30:00{}", tail)), None, "{}", tail);
+        }
+        assert_eq!(parse_datetime("2024-01-15T10:30:00-23:59").map(|(_, o)| o), Some(-1439));
+        assert_eq!(parse_datetime("+275760-09-13").map(|(ms, _)| ms), Some(crate::moments::MOST_MS));
+        for s in ["+275760-09-14", "+275760-09-13T00:00:00-00:01", "-300000-01-01", "+2147483647-01-01"] {
+            assert_eq!(parse_datetime(s), None, "{}", s);
+        }
     }
 }

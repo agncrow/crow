@@ -243,9 +243,15 @@ impl Moment {
     pub fn from_parts(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: f64, tz: &str) -> Result<Moment, String> {
         let whole = second.floor();
         let millis = ((second - whole) * 1000.0).round() as i64;
-        let naive = chrono::NaiveDate::from_ymd_opt(year as i32, month as u32, day as u32)
-            .and_then(|d| d.and_hms_opt(hour as u32, minute as u32, whole as u32))
-            .ok_or_else(|| format!("invalid date or time: {}-{:02}-{:02} {:02}:{:02}:{:02}", year, month, day, hour, minute, whole as i64))?;
+        // (each part as it was given: a second before 0 had been read as 0,
+        // and a year or a month past 32 bits as its low 32 bits)
+        let part = |n: i64| u32::try_from(n).ok();
+        let naive = i32::try_from(year)
+            .ok()
+            .and_then(|y| chrono::NaiveDate::from_ymd_opt(y, part(month)?, part(day)?))
+            .filter(|_| (0.0..60.0).contains(&second))
+            .and_then(|d| d.and_hms_opt(part(hour)?, part(minute)?, whole as u32))
+            .ok_or_else(|| format!("invalid date or time: {}-{:02}-{:02} {:02}:{:02}:{:02}", year, month, day, hour, minute, whole))?;
         if let Some(offset) = fixed_offset(tz) {
             let fixed = chrono::FixedOffset::east_opt(i32::from(offset) * 60).ok_or_else(|| format!("'{}' is no zone", tz))?;
             let dt = fixed.from_local_datetime(&naive).single().ok_or_else(|| format!("'{}' is no zone", tz))?;
@@ -580,5 +586,40 @@ mod tests {
         assert!(Moment::from_parts(2026, 2, 30, 0, 0, 0.0, "UTC").is_err());
         assert!(Moment::from_parts(2026, 3, 8, 2, 30, 0.0, "America/New_York").is_err(), "a DST gap");
         assert!(zone("Mars/Olympus").is_err());
+    }
+
+    /// A date or time that does not exist is the reason, whatever its
+    /// parts: a second before 0 had been read as 0, and a year or a month
+    /// past 32 bits as what was left of it
+    #[test]
+    fn a_moment_of_parts_that_do_not_exist_is_refused() {
+        let at = |y, mo, d, h, mi, s: f64| Moment::from_parts(y, mo, d, h, mi, s, "UTC").map(|t| t.to_string());
+        assert_eq!(at(2026, 1, 5, 10, 30, 59.5), Ok("2026-01-05T10:30:59.500Z".to_string()));
+        for bad in [at(2026, 1, 5, 10, 30, -5.0), at(2026, 1, 5, 10, 30, f64::NAN), at(2026, 1, 5, 10, 30, 60.0), at(4_294_969_322, 1, 5, 0, 0, 0.0), at(2026, 4_294_967_297, 5, 0, 0, 0.0), at(2026, 1, -1, 0, 0, 0.0), at(2026, 1, 5, -1, 0, 0.0)] {
+            assert!(bad.is_err_and(|e| e.starts_with("invalid date or time: ")));
+        }
+        assert!(at(-300_000, 1, 1, 0, 0, 0.0).is_err());
+        assert_eq!(at(-5, 1, 1, 0, 0, 0.0), Ok("-0005-01-01".to_string()));
+    }
+
+    /// A time without seconds keeps an offset of hours alone (its hours
+    /// had been read as the time's seconds, in UTC)
+    #[test]
+    fn a_time_without_seconds_keeps_its_offset() {
+        let read = |s: &str| Moment::parse(s).map(|t| t.to_string());
+        for (s, says) in [("2024-01-15T10:30+05", "2024-01-15T10:30:00+05:00"), ("2024-01-15 10:30-08", "2024-01-15T10:30:00-08:00"), ("2024-01-15T10:30+05:30", "2024-01-15T10:30:00+05:30"), ("2024-01-15T10:30", "2024-01-15T10:30:00Z")] {
+            assert_eq!(read(s), Ok(says.to_string()), "{}", s);
+        }
+        assert!(read("2024-01-15T10x30y00").is_err());
+    }
+
+    /// Text of a day that does not exist is no moment, with a time or
+    /// without, and an offset's letters stop nothing
+    #[test]
+    fn text_of_no_day_is_no_moment() {
+        for s in ["2024-02-30", "2023-02-29 10:30", "2024-04-31T10:30:00Z", "2024-01-15T10:30:00+aéb", "2024-01-15é10:30", "2024-01-1é10:30:00", "+275760-09-14"] {
+            assert!(Moment::parse(s).is_err(), "{}", s);
+            assert!(Moment::parse_in(s, "America/New_York").is_err(), "{}", s);
+        }
     }
 }
