@@ -7,13 +7,9 @@
 //! a number past 64 bits — or a shift whose answer may pass them — to the
 //! `…_big` forms (int_width, `table::big_form`), so both modes answer every
 //! digit.
-use crate::int::Int;
+use crate::int::{Int, MOST_BITS};
 use dashu_int::ops::{BitTest, UnsignedAbs};
 use dashu_int::IBig;
-
-/// The most bits a shift may make a number take: past it the number is
-/// none a program could hold (2^32 bits is half a gigabyte).
-const MOST_BITS: i64 = 1 << 32;
 
 /// `bitand[a, b]`: the bits both have.
 pub fn and(a: i64, b: i64) -> i64 {

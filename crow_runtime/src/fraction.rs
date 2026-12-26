@@ -65,15 +65,15 @@ impl Frac {
         let Some(n) = e.to_i64() else {
             return Err(format!("{} ^ {}: an exponent past 64 bits makes a number no memory holds", self, e));
         };
-        let k = n.unsigned_abs();
-        if k > u32::MAX as u64 {
+        let Ok(k) = u32::try_from(n.unsigned_abs()) else {
             return Err(format!("{} ^ {}: an exponent past 32 bits makes a number no memory holds", self, e));
-        }
+        };
         if n < 0 && self.is_zero() {
             return Err("division by zero".to_string());
         }
-        let num = self.0.numerator().pow(k as usize);
-        let den = IBig::from(self.0.denominator().clone()).pow(k as usize);
+        let shown = || format!("{} ^ {}", self, e);
+        let num = crate::int::power(self.0.numerator(), k, shown)?;
+        let den = crate::int::power(&IBig::from(self.0.denominator().clone()), k, shown)?;
         Ok(Frac(if n >= 0 { RBig::from_parts_signed(num, den) } else { RBig::from_parts_signed(den, num) }))
     }
 

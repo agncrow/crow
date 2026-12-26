@@ -207,11 +207,11 @@ impl Dec {
         let Some(n) = e.to_i64() else {
             return Err(format!("{} ^ {}: an exponent past 64 bits makes a number no memory holds", self, e));
         };
-        let k = n.unsigned_abs();
-        if k > u32::MAX as u64 {
+        let Ok(k) = u32::try_from(n.unsigned_abs()) else {
             return Err(format!("{} ^ {}: an exponent past 32 bits makes a number no memory holds", self, e));
-        }
-        let up = Dec::new(self.digits.pow(k as usize), self.scale.checked_mul(k as u32).ok_or_else(|| format!("{} ^ {}: too many places", self, e))?, self.prec);
+        };
+        let digits = crate::int::power(&self.digits, k, || format!("{} ^ {}", self, e))?;
+        let up = Dec::new(digits, self.scale.checked_mul(k).ok_or_else(|| format!("{} ^ {}: too many places", self, e))?, self.prec);
         if n >= 0 {
             Ok(up)
         } else {

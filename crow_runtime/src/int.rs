@@ -14,6 +14,23 @@ pub enum Int {
     Big(Arc<IBig>),
 }
 
+/// The most bits a whole number is given: past it the number is none a
+/// program could hold (2^32 bits is half a gigabyte).
+pub const MOST_BITS: i64 = 1 << 32;
+
+/// `base` to the power `n`, `shown` the power as the program wrote it: a
+/// number past [`MOST_BITS`] is refused before any of it is made, by the
+/// fewest bits it can have (`99999999 ^ 4294967295` had multiplied on until
+/// the machine's memory ran out).
+pub(crate) fn power(base: &IBig, n: u32, shown: impl Fn() -> String) -> Result<IBig, String> {
+    use dashu_int::ops::{BitTest, UnsignedAbs};
+    let least = (base.clone().unsigned_abs().bit_len() as u128).saturating_sub(1) * u128::from(n);
+    if least >= MOST_BITS as u128 {
+        return Err(format!("{}: a number of {} bits or more is past what a whole number holds", shown(), least + 1));
+    }
+    Ok(base.pow(n as usize))
+}
+
 impl Default for Int {
     fn default() -> Self {
         Int::Small(0)
@@ -192,10 +209,10 @@ impl Int {
             }
             _ => {}
         }
-        let Some(n) = e.to_i64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= u32::MAX as usize) else {
+        let Some(n) = e.to_i64().and_then(|n| u32::try_from(n).ok()) else {
             return Err(format!("{} ^ {}: an exponent past 32 bits makes a number no memory holds", self, e));
         };
-        Ok(Int::of_big(self.big().pow(n)))
+        power(&self.big(), n, || format!("{} ^ {}", self, e)).map(Int::of_big)
     }
 
     /// The int a text writes: digits, a sign before them, nothing around.
@@ -443,6 +460,29 @@ impl std::fmt::Display for Int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A power past 2^32 bits is refused before a digit is made, whatever
+    /// kind of number is raised (each had multiplied on until the machine's
+    /// memory ran out); one below it is answered.
+    #[test]
+    fn a_power_no_memory_holds_is_refused() {
+        use crate::{decimal::Dec, fraction::Frac};
+        let past = "is past what a whole number holds";
+        let (base, e) = (Int::Small(99_999_999), Int::Small(4_294_967_295));
+        let refused = base.pow(&e).map(|_| ()).expect_err("past the bits");
+        assert_eq!(refused, format!("99999999 ^ 4294967295: a number of 111669149671 bits or more {past}"));
+        assert!(Int::Small(-7).pow(&Int::Small(3_000_000_000)).is_err_and(|e| e.contains(past)));
+        let d = Dec::parse("1.5").expect("a decimal");
+        for n in [4_000_000_000i64, -4_000_000_000] {
+            assert!(d.pow(&Int::Small(n)).is_err_and(|e| e.contains(past)), "{n}");
+        }
+        let f = Frac::of_parts(&Int::Small(1), &Int::Small(300)).expect("a fraction");
+        for n in [4_000_000_000i64, -4_000_000_000] {
+            assert!(f.pow(&Int::Small(n)).is_err_and(|e| e.contains(past)), "{n}");
+        }
+        assert_eq!(Int::Small(3).pow(&Int::Small(100)).map(|n| n.to_string()), Ok("515377520732011331036461129765621272702107522001".to_string()));
+        assert_eq!(Int::Small(2).pow(&Int::Small(64)).map(|n| n.to_string()), Ok("18446744073709551616".to_string()));
+    }
 
     /// Arithmetic past 64 bits is exact and comes back to 64 bits where its
     /// answer fits; a quotient rounds toward zero and a remainder has the
