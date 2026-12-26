@@ -1627,7 +1627,7 @@ fn reads_only(value: &Expr, fns: &BTreeMap<&str, &[Stmt]>) -> bool {
     let mut ok = true;
     let mut todo: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut look = |stmts: &[Stmt], ok: &mut bool, todo: &mut Vec<String>| {
+    let look = |stmts: &[Stmt], ok: &mut bool, todo: &mut Vec<String>| {
         each_expr_and_piece(stmts, &mut |e| match e {
             // (called, or handed to what calls it: `any[rows, big]`)
             Expr::Ident(n) if fns.contains_key(n.as_str()) => todo.push(n.clone()),
