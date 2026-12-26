@@ -360,11 +360,7 @@ pub fn install(
     let lock_path = root.join("crow.lock");
     let old = Lock::read(&lock_path);
     let mut lock = Lock::default();
-    let mut said = Vec::new();
-    // the project's dependencies, then each package's own as they are met:
-    // name, source, and the package that asked (none: the project)
-    let mut queue: std::collections::VecDeque<(String, String, Option<String>)> = deps.iter().map(|(n, s)| (n.clone(), s.clone(), None)).collect();
-    let mut wanted: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    let mut said: Vec<String> = Vec::new();
     let who = |by: &Option<String>| by.as_ref().map(|p| format!("the package {}", p)).unwrap_or_else(|| "the project".to_string());
     // what a requirer attested a version hashes to, held to the bytes once
     // the package is installed (and to every other attestation of it)
@@ -383,56 +379,119 @@ pub fn install(
         }
         Ok(())
     };
-    while let Some((name, spec, by)) = queue.pop_front() {
-        folder_name(&name, &who(&by))?;
-        let (spec, hash) = split_attested(&spec);
-        if let Some((have, first)) = wanted.get(&name).cloned() {
-            // (one source however it is spelled: a local path by the
-            // folder it names)
-            if one_source(root, &have, &spec) {
-                attested(&name, &hash, &by, &lock, &modules)?;
-                continue;
-            }
-            // two versions of one package: the higher of one major is taken
-            // for both, and the install says so
-            match higher(&have, &spec) {
-                Some(true) => said.push(format!("{}: {} wanted by {}, {} by {} — {} taken for both", name, version_of(&have), who(&first), version_of(&spec), who(&by), version_of(&spec))),
-                Some(false) => {
-                    said.push(format!("{}: {} wanted by {}, {} by {} — {} taken for both", name, version_of(&have), who(&first), version_of(&spec), who(&by), version_of(&have)));
+    // two versions of one package: the higher of one major is taken for
+    // both, and the install says so, once
+    let joined = |said: &mut Vec<String>, name: &str, have: &str, first: &Option<String>, want: &str, by: &Option<String>, taken: &str| {
+        let line = format!("{}: {} wanted by {}, {} by {} — {} taken for both", name, version_of(have), who(first), version_of(want), who(by), version_of(taken));
+        if !said.contains(&line) {
+            said.push(line);
+        }
+    };
+    // the packages wanted at a version higher than the one met first, each
+    // with its higher source and who asked for it: the project's
+    // dependencies are read again from the start with the higher in its
+    // place, so what the lower version asked for is nobody's. (Carried on
+    // with, the lower version's own dependencies had stayed installed and
+    // locked, and one the two versions want at different majors had been
+    // refused as "wanted at two sources … by the package a … by the
+    // package a".)
+    let mut raised: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    // what this install has put in place: each package's source, and what
+    // its crowfile asks for
+    let mut placed: BTreeMap<String, (String, Vec<(String, String)>)> = BTreeMap::new();
+    let wanted = 'read: loop {
+        // the project's dependencies, then each package's own as they are
+        // met: name, source, and the package that asked (none: the project)
+        let mut queue: std::collections::VecDeque<(String, String, Option<String>)> = deps.iter().map(|(n, s)| (n.clone(), s.clone(), None)).collect();
+        let mut wanted: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        // (said once the reading ends: a version raised later may ask for
+        // the one the others do)
+        let mut refused: Option<String> = None;
+        while let Some((name, spec, by)) = queue.pop_front() {
+            folder_name(&name, &who(&by))?;
+            let (spec, hash) = split_attested(&spec);
+            if let Some((have, first)) = wanted.get(&name).cloned() {
+                // (one source however it is spelled: a local path by the
+                // folder it names)
+                if one_source(root, &have, &spec) {
                     attested(&name, &hash, &by, &lock, &modules)?;
                     continue;
                 }
-                None => {
-                    return Err(format!(
-                        "{} is wanted at two sources — '{}' by {} and '{}' by {}: a project holds one version of a package, and only tags of one major can be joined (the higher is taken), so name the one they can share",
-                        name,
-                        have,
-                        who(&first),
-                        spec,
-                        who(&by)
-                    ))
+                match higher(&have, &spec) {
+                    Some(true) => {
+                        joined(&mut said, &name, &have, &first, &spec, &by, &spec);
+                        raised.insert(name, (spec, by));
+                        continue 'read;
+                    }
+                    // (a hash attested after the lower version is of its
+                    // bytes, not of the ones taken: held to these, a right
+                    // one had been refused where the higher was met first)
+                    Some(false) => {
+                        joined(&mut said, &name, &have, &first, &spec, &by, &have);
+                        continue;
+                    }
+                    None => {
+                        refused.get_or_insert_with(|| {
+                            format!(
+                                "{} is wanted at two sources — '{}' by {} and '{}' by {}: a project holds one version of a package, and only tags of one major can be joined (the higher is taken), so name the one they can share",
+                                name,
+                                have,
+                                who(&first),
+                                spec,
+                                who(&by)
+                            )
+                        });
+                        continue;
+                    }
                 }
             }
-        }
-        wanted.insert(name.clone(), (spec.clone(), by.clone()));
-        let refresh = update_all || update.contains(&name);
-        let (dest, line) = install_one(&root.to_path_buf(), &modules, &name, &spec, &old, refresh, &mut lock, &mut said)?;
-        attested(&name, &hash, &by, &lock, &modules)?;
-        if let Some(line) = line {
-            said.push(match &by {
-                Some(p) => format!("{} (for {})", line, p),
-                None => line,
-            });
-        }
-        // its own dependencies, a path it names read from where it is
-        let real = std::fs::canonicalize(&dest).unwrap_or(dest.clone());
-        for (n, s) in deps_of(&real)? {
-            let s = match parse(&s)? {
-                Source::Local(p) if p.is_relative() => real.join(p).display().to_string(),
-                _ => s,
+            let (spec, hash, by) = match raised.get(&name) {
+                Some((higher_spec, asker)) if higher(&spec, higher_spec) == Some(true) => (higher_spec.clone(), None, asker.clone()),
+                _ => (spec, hash, by),
             };
-            queue.push_back((n, s, Some(name.clone())));
+            wanted.insert(name.clone(), (spec.clone(), by.clone()));
+            let here = placed.get(&name).filter(|(s, _)| *s == spec).map(|(_, asks)| asks.clone());
+            let asks = match here {
+                Some(asks) => asks,
+                None => {
+                    let refresh = update_all || update.contains(&name);
+                    lock.entries.remove(&name);
+                    let (dest, line) = install_one(&root.to_path_buf(), &modules, &name, &spec, &old, refresh, &mut lock, &mut said)?;
+                    if let Some(line) = line {
+                        said.push(match &by {
+                            Some(p) => format!("{} (for {})", line, p),
+                            None => line,
+                        });
+                    }
+                    // its own dependencies, a path it names read from where it is
+                    let real = std::fs::canonicalize(&dest).unwrap_or(dest.clone());
+                    let mut asks = Vec::new();
+                    for (n, s) in deps_of(&real)? {
+                        let s = match parse(&s)? {
+                            Source::Local(p) if p.is_relative() => real.join(p).display().to_string(),
+                            _ => s,
+                        };
+                        asks.push((n, s));
+                    }
+                    placed.insert(name.clone(), (spec.clone(), asks.clone()));
+                    asks
+                }
+            };
+            attested(&name, &hash, &by, &lock, &modules)?;
+            queue.extend(asks.into_iter().map(|(n, s)| (n, s, Some(name.clone()))));
         }
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        break wanted;
+    };
+    // what a version not taken asked for, and nothing else does, is put
+    // back out
+    for name in placed.keys().filter(|n| !wanted.contains_key(*n)) {
+        lock.entries.remove(name);
+        let dest = modules.join(name);
+        let _ = std::fs::remove_file(&dest).or_else(|_| std::fs::remove_dir_all(&dest));
+        said.push(format!("{}: taken out again — only a version that was not taken asked for it", name));
     }
     std::fs::write(&lock_path, lock.text()).map_err(|e| format!("crow.lock: {}", e))?;
     Ok(said)
@@ -748,6 +807,92 @@ mod tests {
         std::fs::write(vectors.join("crowfile"), format!("deps = map[models = '{}']\n", at("v1.0.0"))).unwrap();
         let err = install(&project, &deps, &[], false, &crate::crowfile_deps).unwrap_err();
         assert!(err.contains("models is wanted at two sources") && err.contains("v1.0.0") && err.contains("by the package vectors"), "{}", err);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A version not taken asks for nothing: once the higher of two is,
+    /// what only the lower one's crowfile named is neither installed nor
+    /// locked, and what both name is wanted as the higher names it. They
+    /// had stayed queued: `c`, wanted by a's v1.0.0 and v1.1.0 at two
+    /// majors, had been refused as "wanted at two sources … by the package
+    /// a … by the package a", and `d` stayed installed and locked.
+    #[test]
+    fn a_version_not_taken_asks_for_nothing() {
+        let base = std::env::temp_dir().join(format!("crow_pkg_raised_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let g = |args: &[&str], dir: &Path| git(&[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat(), Some(dir)).unwrap();
+        let at = |name: &str, tag: &str| format!("file://{}@{}", base.join(name).display(), tag);
+        let release = |name: &str, tag: &str, asks: &[(&str, String)]| {
+            let dir = base.join(name);
+            if !dir.exists() {
+                std::fs::create_dir_all(&dir).unwrap();
+                g(&["init", "--quiet"], &dir);
+            }
+            let asks: Vec<String> = asks.iter().map(|(n, s)| format!("{} = '{}'", n, s)).collect();
+            std::fs::write(dir.join("crowfile"), format!("version = '{}'\ndeps = map[{}]\n", tag, asks.join(", "))).unwrap();
+            std::fs::write(dir.join("main.co"), format!("fn which[]\n    return '{} {}'\n", name, tag)).unwrap();
+            g(&["add", "."], &dir);
+            g(&["commit", "--quiet", "-m", tag], &dir);
+            g(&["tag", tag], &dir);
+        };
+        release("c", "v1.0.0", &[]);
+        release("c", "v2.0.0", &[]);
+        release("d", "v1.0.0", &[]);
+        release("a", "v1.0.0", &[("c", at("c", "v1.0.0")), ("d", at("d", "v1.0.0"))]);
+        release("a", "v1.1.0", &[("c", at("c", "v2.0.0"))]);
+        release("b", "v1.0.0", &[("a", at("a", "v1.1.0"))]);
+        // (it asks for the c a's higher version does, and is met before b)
+        release("e", "v1.0.0", &[("c", at("c", "v2.0.0"))]);
+        let project = base.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let deps = vec![("a".to_string(), at("a", "v1.0.0")), ("e".to_string(), at("e", "v1.0.0")), ("b".to_string(), at("b", "v1.0.0"))];
+        for again in [false, true] {
+            let said = install(&project, &deps, &[], false, &crate::crowfile_deps).unwrap();
+            assert_eq!(said.iter().filter(|l| l.contains("a: v1.0.0 wanted by the project, v1.1.0 by the package b — v1.1.0 taken for both")).count(), 1, "{}: {:?}", again, said);
+            let lock = Lock::read(&project.join("crow.lock"));
+            let held: Vec<(&str, &str)> = lock.entries.iter().map(|(n, e)| (n.as_str(), e.spec.rsplit('@').next().unwrap())).collect();
+            assert_eq!(held, [("a", "v1.1.0"), ("b", "v1.0.0"), ("c", "v2.0.0"), ("e", "v1.0.0")], "{}: {:?}", again, said);
+            assert!(std::fs::read_to_string(project.join("crow_modules/c/main.co")).unwrap().contains("c v2.0.0"));
+            assert!(!project.join("crow_modules/d").exists(), "only a's v1.0.0 asked for d");
+            assert!(verify(&project).is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A hash attested after a version is that version's: where the higher
+    /// of two is taken, the lower one's attestation is not held to the
+    /// higher one's bytes, whichever is met first. Met second it had been,
+    /// and refused a right one.
+    #[test]
+    fn a_hash_attested_after_a_version_not_taken_is_not_held() {
+        let base = std::env::temp_dir().join(format!("crow_pkg_attest_lower_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bare = tagged_repo(&base);
+        let (project, vectors) = (base.join("app"), base.join("vectors"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&vectors).unwrap();
+        let at = |tag: &str| format!("file://{}//models@{}", bare.display(), tag);
+        let hash_of = |tag: &str| {
+            install(&project, &[("models".to_string(), at(tag))], &[], false, &none).unwrap();
+            Lock::read(&project.join("crow.lock")).entries["models"].hash.clone()
+        };
+        let (low, high) = (hash_of("v0.1.0"), hash_of("v0.1.1"));
+        assert_ne!(low, high);
+        for (project_wants, vectors_wants) in [
+            (at("v0.1.1"), format!("{}#{}", at("v0.1.0"), low)),
+            (format!("{}#{}", at("v0.1.0"), low), at("v0.1.1")),
+            (at("v0.1.0"), format!("{}#{}", at("v0.1.1"), high)),
+        ] {
+            std::fs::write(vectors.join("crowfile"), format!("deps = map[models = '{}']\n", vectors_wants)).unwrap();
+            let deps = vec![("models".to_string(), project_wants), ("vectors".to_string(), vectors.display().to_string())];
+            install(&project, &deps, &[], false, &crate::crowfile_deps).unwrap();
+            assert_eq!(Lock::read(&project.join("crow.lock")).entries["models"].spec, at("v0.1.1"));
+        }
+        // the version taken is held to its own, whoever attested it
+        std::fs::write(vectors.join("crowfile"), format!("deps = map[models = '{}#{}']\n", at("v0.1.1"), low)).unwrap();
+        let deps = vec![("models".to_string(), at("v0.1.0")), ("vectors".to_string(), vectors.display().to_string())];
+        let err = install(&project, &deps, &[], false, &crate::crowfile_deps).unwrap_err();
+        assert!(err.contains("models at v0.1.1 does not hash as the package vectors attested"), "{}", err);
         let _ = std::fs::remove_dir_all(&base);
     }
 
