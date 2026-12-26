@@ -123,17 +123,20 @@ impl CrowTensor {
 
     /// Hamming window of length n.
     pub fn hamming(n: usize) -> CrowTensor {
-        let data: Vec<f64> = (0..n)
-            .map(|i| 0.54 - 0.46 * (2.0 * PI * i as f64 / (n as f64 - 1.0)).cos())
-            .collect();
-        CrowTensor::from_vec(data, vec![n])
+        Self::window(n, |turn| 0.54 - 0.46 * turn.cos())
     }
 
     /// Hanning (Hann) window of length n.
     pub fn hanning(n: usize) -> CrowTensor {
-        let data: Vec<f64> = (0..n)
-            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (n as f64 - 1.0)).cos()))
-            .collect();
+        Self::window(n, |turn| 0.5 * (1.0 - turn.cos()))
+    }
+
+    /// `n` points across one turn, both ends included; one point is 1.
+    fn window(n: usize, at: impl Fn(f64) -> f64) -> CrowTensor {
+        if n == 1 {
+            return CrowTensor::from_vec(vec![1.0], vec![1]);
+        }
+        let data: Vec<f64> = (0..n).map(|i| at(2.0 * PI * i as f64 / (n as f64 - 1.0))).collect();
         CrowTensor::from_vec(data, vec![n])
     }
 
@@ -331,6 +334,17 @@ mod tests {
         let v = w.to_vec();
         approx_eq(v[0], 0.0, 1e-10);
         approx_eq(v[4], 0.0, 1e-10);
+    }
+
+    /// A window of one point is 1, as numpy's (it had been NaN, 0 over the
+    /// no steps from one point to itself), so a transform by windows of
+    /// one point answers the signal; a window of none is empty.
+    #[test]
+    fn a_window_of_one_point_is_one() {
+        assert_eq!((CrowTensor::hamming(1).to_vec(), CrowTensor::hanning(1).to_vec()), (vec![1.0], vec![1.0]));
+        assert_eq!((CrowTensor::hamming(0).len(), CrowTensor::hanning(0).len()), (0, 0));
+        let (re, im) = CrowTensor::from_vec(vec![3.0, -4.0], vec![2]).stft(1, 1);
+        assert_eq!((re.shape().to_vec(), re.to_vec(), im.to_vec()), (vec![2, 1], vec![3.0, -4.0], vec![0.0, 0.0]));
     }
 
     #[test]
