@@ -760,15 +760,22 @@ fn key_of(codes: &[Vec<u32>], row: usize) -> Option<Key> {
     }
 }
 
-/// Both frames' cells of one key, coded alike: equal cells share a code,
-/// a missing cell `u32::MAX`; cells of two kinds compare as they show.
+/// A float as a join's key: its bits, 0 and -0 one key as they are equal,
+/// and none of a NaN, which equals nothing.
+fn float_key(x: f64) -> Option<u64> {
+    (!x.is_nan()).then(|| (x + 0.0).to_bits())
+}
+
+/// Both frames' cells of one key, coded alike: equal cells share a code, a
+/// missing cell and a NaN `u32::MAX`; cells of two kinds compare as they
+/// show.
 fn shared_codes<'a>(l: &'a Column, lv: &Validity, r: &'a Column, rv: &Validity) -> (Vec<u32>, Vec<u32>) {
-    fn both<K: std::hash::Hash + Eq>(lk: impl Iterator<Item = K>, lv: &Validity, rk: impl Iterator<Item = K>, rv: &Validity) -> (Vec<u32>, Vec<u32>) {
+    fn both<K: std::hash::Hash + Eq>(lk: impl Iterator<Item = Option<K>>, lv: &Validity, rk: impl Iterator<Item = Option<K>>, rv: &Validity) -> (Vec<u32>, Vec<u32>) {
         let mut seen: HashMap<K, u32> = HashMap::new();
-        let mut code = |k: K, present: bool| -> u32 {
-            if !present {
+        let mut code = |k: Option<K>, present: bool| -> u32 {
+            let Some(k) = k.filter(|_| present) else {
                 return u32::MAX;
-            }
+            };
             let next = seen.len() as u32;
             *seen.entry(k).or_insert(next)
         };
@@ -776,22 +783,24 @@ fn shared_codes<'a>(l: &'a Column, lv: &Validity, r: &'a Column, rv: &Validity) 
         let right: Vec<u32> = rk.enumerate().map(|(i, k)| code(k, rv[i])).collect();
         (left, right)
     }
+    let floats = |v: &'a [f64]| v.iter().map(|&x| float_key(x));
+    let ints = |v: &'a [i64]| v.iter().map(|&x| float_key(x as f64));
     match (l, r) {
-        (Column::Int(a), Column::Int(b)) => both(a.iter().copied(), lv, b.iter().copied(), rv),
-        (Column::DateTime(a, _), Column::DateTime(b, _)) => both(a.iter().copied(), lv, b.iter().copied(), rv),
-        (Column::Float(a), Column::Float(b)) => both(a.iter().map(|x| x.to_bits()), lv, b.iter().map(|x| x.to_bits()), rv),
+        (Column::Int(a), Column::Int(b)) => both(a.iter().map(Some), lv, b.iter().map(Some), rv),
+        (Column::DateTime(a, _), Column::DateTime(b, _)) => both(a.iter().map(Some), lv, b.iter().map(Some), rv),
+        (Column::Float(a), Column::Float(b)) => both(floats(a), lv, floats(b), rv),
         // (equal vectors share a code, by their numbers' bits)
         (Column::Vectors(wa, a), Column::Vectors(wb, b)) => both(
-            (0..l.len()).map(|i| a[i * wa..(i + 1) * wa].iter().map(|x| (*x + 0.0).to_bits()).collect::<Vec<u64>>()),
+            (0..l.len()).map(|i| Some(a[i * wa..(i + 1) * wa].iter().map(|x| (*x + 0.0).to_bits()).collect::<Vec<u64>>())),
             lv,
-            (0..r.len()).map(|i| b[i * wb..(i + 1) * wb].iter().map(|x| (*x + 0.0).to_bits()).collect::<Vec<u64>>()),
+            (0..r.len()).map(|i| Some(b[i * wb..(i + 1) * wb].iter().map(|x| (*x + 0.0).to_bits()).collect::<Vec<u64>>())),
             rv,
         ),
         // a number is a number: an int side and a float side match where
         // their values are equal (coded as text, they had not)
-        (Column::Int(a), Column::Float(b)) => both(a.iter().map(|&x| (x as f64).to_bits()), lv, b.iter().map(|x| (*x + 0.0).to_bits()), rv),
-        (Column::Float(a), Column::Int(b)) => both(a.iter().map(|x| (*x + 0.0).to_bits()), lv, b.iter().map(|&x| (x as f64).to_bits()), rv),
-        (Column::Bool(a), Column::Bool(b)) => both(a.iter().copied(), lv, b.iter().copied(), rv),
+        (Column::Int(a), Column::Float(b)) => both(ints(a), lv, floats(b), rv),
+        (Column::Float(a), Column::Int(b)) => both(floats(a), lv, ints(b), rv),
+        (Column::Bool(a), Column::Bool(b)) => both(a.iter().map(Some), lv, b.iter().map(Some), rv),
         (Column::Str(a), Column::Str(b)) => {
             // a side held by a dictionary is coded once per distinct value
             fn code<'a>(seen: &mut HashMap<&'a str, u32>, k: &'a str) -> u32 {
@@ -815,7 +824,7 @@ fn shared_codes<'a>(l: &'a Column, lv: &Validity, r: &'a Column, rv: &Validity) 
         (a, b) => {
             let shown = |c: &Column, v: &Validity| -> Vec<String> { (0..c.len()).map(|i| if v[i] { c.fmt_cell(i, true) } else { String::new() }).collect() };
             let (la, rb) = (shown(a, lv), shown(b, rv));
-            both(la.iter(), lv, rb.iter(), rv)
+            both(la.iter().map(Some), lv, rb.iter().map(Some), rv)
         }
     }
 }
@@ -848,18 +857,23 @@ impl CrowFrame {
         // built and no hash of the left side's rows beyond the probe —
         // a day of 871,527 rows joined to a 40-row universe had spent
         // most of its time coding both sides first
-        // (a number is a number: an int and a float of one value match, as
-        // two values do, so both sides are read as the bits of a float —
-        // exact for every int below 2^53, and a NaN matches nothing)
-        fn whole(c: &Column) -> Option<Vec<u64>> {
+        // (two columns of ints match digit by digit: read as floats, two
+        // ids past 2^53 had matched each other's rows. An int and a float
+        // of one value match, as two values do, both read as floats, and a
+        // NaN matches nothing)
+        let (lkey, rkey) = (self.data[li[0]].as_ref(), other.data[ri[0]].as_ref());
+        let alike = matches!((lkey, rkey), (Column::Int(_), Column::Int(_)) | (Column::DateTime(..), Column::DateTime(..)));
+        let whole = |c: &Column| -> Option<Vec<u64>> {
             match c {
-                Column::Int(v) => Some(v.iter().map(|&x| (x as f64).to_bits()).collect()),
-                Column::DateTime(ms, _) => Some(ms.iter().map(|&x| (x as f64).to_bits()).collect()),
-                Column::Float(v) => Some(v.iter().map(|x| if x.is_nan() { u64::MAX } else { (*x + 0.0).to_bits() }).collect()),
+                Column::Int(v) | Column::DateTime(v, _) if alike => Some(v.iter().map(|&x| x as u64).collect()),
+                Column::Int(v) | Column::DateTime(v, _) => Some(v.iter().map(|&x| (x as f64).to_bits()).collect()),
+                Column::Float(v) => Some(v.iter().map(|&x| float_key(x).unwrap_or(0)).collect()),
                 _ => None,
             }
-        }
-        let by_value = !asof && exact == 1 && matches!(self.data[li[0]].as_ref(), Column::Int(_) | Column::DateTime(..) | Column::Float(_)) && matches!(other.data[ri[0]].as_ref(), Column::Int(_) | Column::DateTime(..) | Column::Float(_));
+        };
+        let nan = |c: &Column, row: usize| matches!(c, Column::Float(v) if v[row].is_nan());
+        let number = |c: &Column| matches!(c, Column::Int(_) | Column::DateTime(..) | Column::Float(_));
+        let by_value = !asof && exact == 1 && number(lkey) && number(rkey);
         let coded: Vec<(Vec<u32>, Vec<u32>)> = if by_value { Vec::new() } else { (0..exact).map(|k| shared_codes(self.data[li[k]].as_ref(), self.validity[li[k]].as_ref(), other.data[ri[k]].as_ref(), other.validity[ri[k]].as_ref())).collect() };
         let lcodes: Vec<Vec<u32>> = coded.iter().map(|(l, _)| l.clone()).collect();
         let rcodes: Vec<Vec<u32>> = coded.iter().map(|(_, r)| r.clone()).collect();
@@ -868,11 +882,11 @@ impl CrowFrame {
         } else {
             let mut right_map: HashMap<Key, Vec<usize>> = HashMap::new();
             let mut right_by_value: HashMap<u64, Vec<usize>> = HashMap::new();
-            let (lvals, rvals) = if by_value { (whole(self.data[li[0]].as_ref()), whole(other.data[ri[0]].as_ref())) } else { (None, None) };
+            let (lvals, rvals) = if by_value { (whole(lkey), whole(rkey)) } else { (None, None) };
             let (lvalid, rvalid) = (self.validity[li[0]].as_ref(), other.validity[ri[0]].as_ref());
             if let Some(rvals) = &rvals {
                 for (row, &v) in rvals.iter().enumerate() {
-                    if rvalid[row] && v != u64::MAX {
+                    if rvalid[row] && !nan(rkey, row) {
                         right_by_value.entry(v).or_default().push(row);
                     }
                 }
@@ -889,7 +903,7 @@ impl CrowFrame {
             let mut matched_right: Vec<bool> = vec![false; other.nrows()];
             for row in 0..self.nrows() {
                 let hit = match &lvals {
-                    Some(lvals) => if lvalid[row] && lvals[row] != u64::MAX { right_by_value.get(&lvals[row]) } else { None },
+                    Some(lvals) => if lvalid[row] && !nan(lkey, row) { right_by_value.get(&lvals[row]) } else { None },
                     None => key_of(&lcodes, row).and_then(|k| right_map.get(&k)),
                 };
                 match how {
@@ -1649,5 +1663,29 @@ mod tests {
         assert_eq!(u.columns, vec!["id", "variable", "value"]);
         assert_eq!(column(&u, "value").0, Column::Float(vec![3.0, 4.0, 0.5, 1.5]));
         assert_eq!(column(&u, "variable").0, Column::strs(vec!["a".into(), "a".into(), "b".into(), "b".into()]));
+    }
+
+    /// Two ids past 2^53 a float cannot tell apart are two keys: a join
+    /// matches whole numbers digit by digit, by one key or by several, and
+    /// an int with a float where their values are equal (both had been read
+    /// as floats, and a row had matched its neighbours')
+    #[test]
+    fn a_join_tells_large_whole_numbers_apart() {
+        let id = 1_700_000_000_000_000_000;
+        let f = frame(&[("id", Column::Int(vec![id + 1, id + 2, 3]), None), ("one", Column::Int(vec![1; 3]), None), ("x", Column::Int(vec![10, 20, 30]), None)]);
+        let g = frame(&[("id", Column::Int(vec![id + 2, id + 1, 3]), None), ("one", Column::Int(vec![1; 3]), None), ("y", Column::Int(vec![200, 100, 300]), None)]);
+        for keys in [&["id"][..], &["id", "one"]] {
+            let j = f.join_keys(&g, keys, "inner").expect("joined");
+            assert_eq!((column(&j, "x").0, column(&j, "y").0), (Column::Int(vec![10, 20, 30]), Column::Int(vec![100, 200, 300])), "{:?}", keys);
+        }
+        // a float side: its value or none, and 0 is 0 whichever its sign
+        let h = frame(&[("id", Column::Float(vec![3.0, -0.0, f64::NAN]), None), ("one", Column::Int(vec![1; 3]), None), ("z", Column::Int(vec![7, 8, 9]), None)]);
+        let k = frame(&[("id", Column::Float(vec![0.0, f64::NAN]), None), ("one", Column::Int(vec![1; 2]), None), ("w", Column::Int(vec![1, 2]), None)]);
+        for keys in [&["id"][..], &["id", "one"]] {
+            let j = f.join_keys(&h, keys, "inner").expect("joined");
+            assert_eq!((column(&j, "x").0, column(&j, "z").0), (Column::Int(vec![30]), Column::Int(vec![7])), "{:?}", keys);
+            let j = h.join_keys(&k, keys, "inner").expect("joined");
+            assert_eq!((column(&j, "z").0, column(&j, "w").0), (Column::Int(vec![8]), Column::Int(vec![1])), "{:?}", keys);
+        }
     }
 }
