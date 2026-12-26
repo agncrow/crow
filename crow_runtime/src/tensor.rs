@@ -772,21 +772,14 @@ impl CrowTensor {
     }
 
     /// Create a 1D tensor with values from start (inclusive) to end (exclusive), stepping by step.
+    /// (Each is the start and its steps, their count worked out first: a step
+    /// added to the number before drifted, and one too small to move it,
+    /// 1.0 at 10^16, was added for ever.)
     pub fn arange(start: f64, end: f64, step: f64) -> Self {
         assert!(step != 0.0, "arange: step cannot be zero");
-        let mut data = Vec::new();
-        let mut v = start;
-        if step > 0.0 {
-            while v < end {
-                data.push(v);
-                v += step;
-            }
-        } else {
-            while v > end {
-                data.push(v);
-                v += step;
-            }
-        }
+        let before = |v: f64| if step > 0.0 { v < end } else { step < 0.0 && v > end };
+        let count = if before(start) { ((end - start) / step).ceil().max(1.0) as usize } else { 0 };
+        let data: Vec<f64> = (0..count).map(|i| if i == 0 { start } else { start + i as f64 * step }).take_while(|&v| before(v)).collect();
         let n = data.len();
         Self::from_vec(data, vec![n]).maybe_to_gpu()
     }
@@ -2447,6 +2440,29 @@ pub(crate) mod tests {
     fn test_arange_step() {
         let t = CrowTensor::arange(0.0, 10.0, 2.5);
         assert_eq!(t.to_vec(), vec![0.0, 2.5, 5.0, 7.5]);
+    }
+
+    /// A range's numbers are the start and each step from it, as many as lie
+    /// before the end, counted before any is made: a step added again and
+    /// again drifted (`arange[0.0, 1.0, 0.1]` held an eleventh number,
+    /// 0.9999999999999999), and one too small to move the start, 1.0 at
+    /// 10^16, was added until the machine's memory ran out.
+    #[test]
+    fn a_range_counts_its_numbers_and_steps_from_its_start() {
+        let r = |a: f64, b: f64, s: f64| CrowTensor::arange(a, b, s).to_vec();
+        // (numpy's own)
+        assert_eq!(r(0.0, 1.0, 0.1), vec![0.0, 0.1, 0.2, 0.30000000000000004, 0.4, 0.5, 0.6000000000000001, 0.7000000000000001, 0.8, 0.9]);
+        assert_eq!(r(0.0, -0.5, -0.1), vec![0.0, -0.1, -0.2, -0.30000000000000004, -0.4]);
+        assert_eq!(r(1.0, 0.0, -0.25), vec![1.0, 0.75, 0.5, 0.25]);
+        assert_eq!(r(1e16, 1e16 + 10.0, 1.0), [0.0, 0.0, 2.0, 4.0, 4.0, 4.0, 6.0, 8.0, 8.0, 8.0].map(|d| 1e16 + d).to_vec());
+        // the end is never one of them, however the last step rounds
+        let near = r(1e17, 1e17 + 100.0, 1.0);
+        assert!(near.len() == 88 && near.iter().all(|&v| v < 1e17 + 100.0), "{:?}", near);
+        // nothing before the end, and arguments that are no number
+        assert!(r(1.0, 0.0, 1.0).is_empty() && r(0.0, 1.0, -1.0).is_empty() && r(2.0, 2.0, 1.0).is_empty());
+        assert!(r(f64::NAN, 1.0, 1.0).is_empty() && r(0.0, f64::NAN, 1.0).is_empty() && r(0.0, 1.0, f64::NAN).is_empty());
+        assert_eq!(r(0.0, 1.0, f64::INFINITY), vec![0.0]);
+        assert_eq!(r(0.0, 1e-300, 1e300), vec![0.0]);
     }
 
     #[test]
