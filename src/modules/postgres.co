@@ -45,10 +45,18 @@ fn _u32_at[b, i]
 fn _message[kind, payload]
     return concat[bytes[kind], concat[pack[len[payload] + 4, 4], payload]]
 
-fn _read_exactly[s, n]
+--- how long a statement's answer is waited for: as long as it takes. The
+--- server is at work on it, and the seconds the connection was opened to
+--- wait (30) had failed a statement that took more, and run it again
+fn _as_long_as_it_takes[]
+    return 315360000.0
+
+--- `n` bytes, each piece waited for the seconds given (0.0, those the
+--- connection was opened to wait)
+fn _read_exactly[s, n, seconds]
     got = bytes['']
     while len[got] lt n
-        chunk = recv[s, n - len[got], 0]
+        chunk = recv[s, n - len[got], seconds]
         if not chunk.ok
             return error[chunk.reason, 'sys']
         if len[chunk] eq 0
@@ -57,12 +65,12 @@ fn _read_exactly[s, n]
     return got
 
 --- one message read: its kind byte followed by its payload
-fn _read_message[s]
-    header = _read_exactly[s, 5]
+fn _read_message[s, seconds]
+    header = _read_exactly[s, 5, seconds]
     if not header.ok
         return error[header.reason, 'sys']
     n = _u32_at[header, 1]
-    body = _read_exactly[s, n - 4]
+    body = _read_exactly[s, n - 4, seconds]
     if not body.ok
         return error[body.reason, 'sys']
     return concat[slice[header, 0, 1], body]
@@ -155,7 +163,7 @@ fn _scram[s, user, password]
     sent = send[s, _message['p', initial]]
     if not sent.ok
         return error[sent.reason, 'sys']
-    m = _read_message[s]
+    m = _read_message[s, 0.0]
     if not m.ok
         return m
     if byte[m, 0] eq 69
@@ -169,7 +177,7 @@ fn _scram[s, user, password]
     sent = send[s, _message['p', bytes[final]]]
     if not sent.ok
         return error[sent.reason, 'sys']
-    m = _read_message[s]
+    m = _read_message[s, 0.0]
     if not m.ok
         return m
     if byte[m, 0] eq 69
@@ -198,7 +206,7 @@ fn pg_open[parts]
         return error['postgres connection failed: `sent.reason`', 'sys']
     ready = false
     while not ready
-        m = _read_message[s]
+        m = _read_message[s, 0.0]
         if not m.ok
             return error['postgres connection failed: `m.reason`', 'sys']
         k = byte[m, 0]
@@ -228,52 +236,188 @@ fn pg_open[parts]
             ready = true
     return s
 
---- the answer read in large pieces until the server is ready again — a
---- piece that happens to end like a ready-for-query is told apart by the
---- kernel's "ends early" — as bytes
-fn _read_answer[s]
+--- the last bytes an answer has come to, six at most: a message that says
+--- the server is ready can come in two pieces, and told by a piece alone it
+--- was missed, and the answer waited for until the connection gave up
+fn _last_bytes[before, chunk]
+    n = len[chunk]
+    if n gte 6
+        return slice[chunk, n - 6, n]
+    both = concat[before, chunk]
+    n = len[both]
+    if n lte 6
+        return both
+    return slice[both, n - 6, n]
+
+--- whether an answer whose last bytes these are may end here: they are a
+--- ready-for-query (`Z`, its length 5, a state)
+fn _ends_ready[last]
+    return len[last] eq 6 and byte[last, 0] eq 90 and _u32_at[last, 1] eq 5
+
+--- whether the server has stopped to be sent rows: the last message of an
+--- answer's first bytes is a CopyInResponse (`G`)
+fn _awaits_rows[whole]
+    i = 0
+    kind = 0
+    while i + 5 lte len[whole]
+        kind = byte[whole, i]
+        i = i + 1 + _u32_at[whole, i + 1]
+    return kind eq 71 and i eq len[whole]
+
+--- a `COPY … FROM STDIN` run as a statement told that no rows follow: the
+--- server fails it, where it had waited for rows nobody sends
+fn _refuse_rows[s]
+    return send[s, _message['f', _cstr['rows are copied in by insert[conn, table, frame]']]]
+
+--- the answer read in large pieces until the server is ready again — one
+--- that happens to end like a ready-for-query is told apart by the
+--- kernel's "ends early" — as bytes; a piece is waited for the seconds
+--- given
+fn _read_answer[s, seconds]
     chunks = []
+    last = bytes['']
     done = false
     whole = bytes['']
     while not done
-        chunk = recv[s, 4194304, 0]
+        chunk = recv[s, 4194304, seconds]
         if not chunk.ok
             return error[chunk.reason, 'sys']
         if len[chunk] eq 0
             return error['the server closed the connection', 'sys']
         chunks = push[chunks, chunk]
-        n = len[chunk]
-        if n gte 6 and byte[chunk, n - 6] eq 90 and byte[chunk, n - 5] eq 0 and byte[chunk, n - 4] eq 0 and byte[chunk, n - 3] eq 0 and byte[chunk, n - 2] eq 5
+        last = _last_bytes[last, chunk]
+        if _ends_ready[last]
             whole = concat[chunks]
             decoded = frame_of_postgres[whole]
             if decoded.ok or not starts[decoded.reason, 'the answer ends early']
                 done = true
+        else
+            if len[chunks] eq 1 and len[chunk] lt 4096 and _awaits_rows[chunk]
+                told = _refuse_rows[s]
     return whole
 
 --- the answer read as `read_answer` reads it, and its rows: the check that
 --- the answer is whole is its decoding, so a query's rows are decoded once
 --- (they had been decoded twice, the second time to answer them)
-fn _read_rows[s]
+fn _read_rows[s, seconds]
     chunks = []
+    last = bytes['']
     while true
-        chunk = recv[s, 4194304, 0]
+        chunk = recv[s, 4194304, seconds]
         if not chunk.ok
             return error[chunk.reason, 'sys']
         if len[chunk] eq 0
             return error['the server closed the connection', 'sys']
         chunks = push[chunks, chunk]
-        n = len[chunk]
-        if n gte 6 and byte[chunk, n - 6] eq 90 and byte[chunk, n - 5] eq 0 and byte[chunk, n - 4] eq 0 and byte[chunk, n - 3] eq 0 and byte[chunk, n - 2] eq 5
+        last = _last_bytes[last, chunk]
+        if _ends_ready[last]
             rows = frame_of_postgres[concat[chunks]]
             if rows.ok
                 return rows
             if not starts[rows.reason, 'the answer ends early']
+                --- (whether the failure left a transaction undone: the state
+                --- the server says it is ready in)
+                note[s, 'state', '`byte[last, 5]`']
                 return error[rows.reason, 'db']
+        else
+            if len[chunks] eq 1 and len[chunk] lt 4096 and _awaits_rows[chunk]
+                told = _refuse_rows[s]
 
---- `?` outside quotes as $1, $2, … — a statement with no quote in it by its
---- pieces between `?`s (every query had been rebuilt a character at a time)
+--- whether a byte is one of a name's: a letter, a digit, `_`, `$`, or part
+--- of a letter past ASCII
+fn _in_name[c]
+    return c gte 128 or c eq 95 or c eq 36 or (c gte 48 and c lte 57) or (c gte 65 and c lte 90) or (c gte 97 and c lte 122)
+
+--- where the string or the quoted name that begins at a byte ends: at its
+--- closing quote, a doubled one being the quote itself, and in an `E'…'`
+--- one after a backslash
+fn _past_quote[b, i, escapes]
+    n = len[b]
+    quote = byte[b, i]
+    j = i + 1
+    while j lt n
+        c = byte[b, j]
+        if c eq 92 and escapes
+            j = j + 2
+        else
+            if c ne quote
+                j = j + 1
+            else
+                if j + 1 eq n or byte[b, j + 1] ne quote
+                    return j + 1
+                j = j + 2
+    return n
+
+--- where the comment that begins at a byte ends, one inside it counted
+fn _past_comment[b, i]
+    n = len[b]
+    depth = 0
+    j = i
+    while j + 1 lt n
+        c = byte[b, j]
+        after = byte[b, j + 1]
+        if c eq 47 and after eq 42
+            depth = depth + 1
+            j = j + 2
+        else
+            if c eq 42 and after eq 47
+                depth = depth - 1
+                j = j + 2
+                if depth eq 0
+                    return j
+            else
+                j = j + 1
+    return n
+
+--- where the text between dollar tags that begins at a byte ends (`$$…$$`,
+--- `$body$…$body$`); after the byte itself where no tag begins there
+fn _past_dollars[b, i]
+    n = len[b]
+    j = i + 1
+    while j lt n and byte[b, j] ne 36 and _in_name[byte[b, j]]
+        j = j + 1
+    if j eq n or byte[b, j] ne 36
+        return i + 1
+    tag = slice[b, i, j + 1]
+    at = find[slice[b, j + 1, n], tag]
+    if at lt 0
+        return n
+    return j + 1 + at + len[tag]
+
+--- where what begins at a byte of a statement ends: a string, a quoted
+--- name, a comment, a text between dollar tags, or else the byte itself
+fn _past[b, i]
+    n = len[b]
+    c = byte[b, i]
+    after = 0
+    if i + 1 lt n
+        after = byte[b, i + 1]
+    before = 0
+    if i gt 0
+        before = byte[b, i - 1]
+    if c eq 39
+        escapes = (before eq 69 or before eq 101) and (i eq 1 or not _in_name[byte[b, i - 2]])
+        return _past_quote[b, i, escapes]
+    if c eq 34
+        return _past_quote[b, i, false]
+    if c eq 45 and after eq 45
+        line = find[slice[b, i, n], bytes['\n']]
+        if line lt 0
+            return n
+        return i + line
+    if c eq 47 and after eq 42
+        return _past_comment[b, i]
+    if c eq 36 and not _in_name[before]
+        return _past_dollars[b, i]
+    return i + 1
+
+--- each `?` that stands for a parameter as $1, $2, …: one in a string, a
+--- quoted name, a comment or a text between dollar tags is what it is
+--- there, and a quote in one of those ends nothing outside it. A statement
+--- that holds none of them is numbered by its pieces between `?`s (every
+--- query had been rebuilt a character at a time)
 fn _numbered[sql]
-    if '\'' not in sql
+    if '\'' not in sql and '"' not in sql and '--' not in sql and '/*' not in sql and '$' not in sql
         pieces = split[sql, '?']
         whole = pieces[0]
         k = 1
@@ -281,21 +425,22 @@ fn _numbered[sql]
             whole = '`whole`$`k``pieces[k]`'
             k = k + 1
         return whole
-    out = ''
-    n = 0
-    in_string = false
-    for c in split[sql, '']
-        if len[c] gt 0
-            if c eq '\''
-                in_string = not in_string
-                out = '`out``c`'
-            else
-                if c eq '?' and not in_string
-                    n = n + 1
-                    out = '`out`$`n`'
-                else
-                    out = '`out``c`'
-    return out
+    b = bytes[sql]
+    n = len[b]
+    out = []
+    k = 0
+    begun = 0
+    i = 0
+    while i lt n
+        if byte[b, i] eq 63
+            k = k + 1
+            out = push[push[out, slice[b, begun, i]], bytes['$`k`']]
+            i = i + 1
+            begun = i
+        else
+            i = _past[b, i]
+    out = push[out, slice[b, begun, n]]
+    return text[concat[out], '?']
 
 --- a parameter's type id, by its kind: int8, float8, bool, or text (a
 --- cast like `?::date` is a cast from text)
@@ -320,6 +465,8 @@ fn _extended[sql, params, name, prepare]
     if not given.ok or type[given] ne 'array'
         return error['SQL params must be an array', 'db']
     count = len[given]
+    if count gt 65535
+        return error['a statement takes 65535 parameters at most, and this one was given `count`', 'db']
     types = pack[count, 2]
     bound = pack[count, 2]
     for p in given
@@ -397,76 +544,140 @@ fn _remember[s, fresh]
 --- `pg_query[parts, stream, sql, params]`: the statement run, its rows as
 --- a frame typed as the server names each column
 fn pg_query[parts, s, sql, params]
-    return _answered[s, sql, params]
+    return _answered[s, sql, params, _as_long_as_it_takes[]]
+
+--- whether the server refuses a statement for the name it was prepared
+--- under: its table has changed since (a column added under a `SELECT *`),
+--- or the program let the name go (`DEALLOCATE ALL`)
+fn _outlived[reason]
+    return 'cached plan must not change result type' in reason or ('prepared statement "s' in reason and 'does not exist' in reason)
 
 --- a statement run on the connection, its rows as a frame (a helper, not
 --- the row: a row called from Crow converts its arguments by its
 --- signature, and `'[]'` handed to an Encoded parameter would arrive as
---- the JSON string `"[]"`)
-fn _answered[s, sql, params]
+--- the JSON string `"[]"`). One whose name no longer serves is prepared
+--- again, where it had failed for as long as the connection lived; in a
+--- transaction, which the refusal undid, the next one prepares it
+fn _answered[s, sql, params, seconds]
+    rows = _run_once[s, sql, params, seconds]
+    if rows.ok
+        return rows
+    if params eq '[]' or not _outlived[rows.reason]
+        return rows
+    note[s, _statement_key[sql, params], '']
+    if noted[s, 'state'] ne '73'
+        return rows
+    return _run_once[s, sql, params, seconds]
+
+fn _run_once[s, sql, params, seconds]
     sent = _statement_sent[s, sql, params]
     if not sent.ok
         return error['postgres query error: `sent.reason`', sent.kind]
-    rows = _read_rows[s]
+    rows = _read_rows[s, seconds]
     if not rows.ok
         return error['postgres query error: `rows.reason`', rows.kind]
     kept = _remember[s, sent]
     return rows
 
---- the count a command's completion carries (`INSERT 0 3`, `UPDATE 2`)
-fn _command_count[whole]
+--- the tag of a command's completion (`INSERT 0 3`, `ROLLBACK`), empty
+--- where the answer holds none
+fn _command_tag[whole]
     i = 0
     while i + 5 lte len[whole]
-        kind = byte[whole, i]
         n = _u32_at[whole, i + 1]
-        if kind eq 67
-            tag = text[slice[whole, i + 5, i + n], '?']
-            words = split[trim[tag], ' ']
-            last = int[words[len[words] - 1]]
-            if last.ok
-                return last
-            return 0
+        if byte[whole, i] eq 67
+            return text[slice[whole, i + 5, i + n], '?']
         i = i + 1 + n
+    return ''
+
+--- the count a command's completion carries (`INSERT 0 3`, `UPDATE 2`)
+fn _command_count[whole]
+    words = split[trim[_command_tag[whole]], ' ']
+    last = int[words[len[words] - 1]]
+    if last.ok
+        return last
     return 0
 
 --- `pg_exec[parts, stream, sql, params]`: the statement run; the rows it
---- touched, as its completion says
+--- touched, as its completion says. A COMMIT the server answers with
+--- `ROLLBACK` committed nothing: a statement of the transaction had failed,
+--- and the server says so in the tag alone
 fn pg_exec[parts, s, sql, params]
     sent = _statement_sent[s, sql, params]
     if not sent.ok
         return error['postgres exec error: `sent.reason`', sent.kind]
-    whole = _read_answer[s]
+    whole = _read_answer[s, _as_long_as_it_takes[]]
     if not whole.ok
         return error['postgres exec error: `whole.reason`', 'sys']
     f = frame_of_postgres[whole]
     if not f.ok
         return error['postgres exec error: `f.reason`', 'db']
+    if sql eq 'COMMIT' and _command_tag[whole] eq 'ROLLBACK'
+        return error['a statement in the transaction had failed, and the server rolled back all of it', 'db']
     kept = _remember[s, sent]
     return _command_count[whole]
+
+--- a column's name as a statement holds it, in its quotes: a plain one as
+--- the server reads it without them (`Symbol` is `symbol`), any other as it
+--- is. A name comes from a frame, and a frame's from a file's header: one
+--- like `id) FROM PROGRAM 'x' --`, written as it came, was the statement
+fn _quoted_name[name]
+    folded = ''
+    plain = true
+    for c in split[name, '']
+        if len[c] gt 0
+            code = byte[bytes[c], 0]
+            if code gte 65 and code lte 90
+                small = lower[c]
+                folded = '`folded``small`'
+            else
+                folded = '`folded``c`'
+                if not _in_name[code]
+                    plain = false
+    shown = name
+    if plain
+        shown = folded
+    doubled = replace[shown, '"', '""']
+    return '"`doubled`"'
 
 --- `pg_insert[parts, stream, table, frame]`: the frame's rows copied in
 --- (`COPY … FROM STDIN`, the text format: `copy_of_frame`); the count
 fn pg_insert[parts, s, table, f]
     if len[f] eq 0
         return 0
-    names = join[f.columns, ', ']
-    sent = send[s, _message['Q', _cstr['COPY `table` (`names`) FROM STDIN']]]
+    names = []
+    for name in f.columns
+        names = push[names, _quoted_name[name]]
+    columns = join[names, ', ']
+    sent = send[s, _message['Q', _cstr['COPY `table` (`columns`) FROM STDIN']]]
     if not sent.ok
         return error['postgres insert error: `sent.reason`', 'sys']
-    m = _read_message[s]
-    if not m.ok
-        return error['postgres insert error: `m.reason`', 'sys']
-    if byte[m, 0] eq 69
-        why = _error_words[slice[m, 1, len[m]]]
-        rest = _read_answer[s]
-        return error['postgres insert error: `why`', 'db']
-    if byte[m, 0] ne 71
-        return error['postgres insert error: the server did not ask for the rows', 'db']
+    --- the server asks for the rows, a notice first maybe; whatever else it
+    --- answers is read to its end, or the next statement on the connection
+    --- would read it as its own answer
+    seconds = _as_long_as_it_takes[]
+    asked = false
+    while not asked
+        m = _read_message[s, seconds]
+        if not m.ok
+            return error['postgres insert error: `m.reason`', 'sys']
+        kind = byte[m, 0]
+        if kind eq 71
+            asked = true
+        else
+            if kind ne 78 and kind ne 83 and kind ne 65
+                why = 'the server did not ask for the rows'
+                if kind eq 69
+                    why = _error_words[slice[m, 1, len[m]]]
+                rest = _read_answer[s, seconds]
+                if not rest.ok
+                    return error['postgres insert error: `why`; `rest.reason`', 'sys']
+                return error['postgres insert error: `why`', 'db']
     data = copy_of_frame[f]
     sent = send[s, concat[_message['d', data], _message['c', bytes['']]]]
     if not sent.ok
         return error['postgres insert error: `sent.reason`', 'sys']
-    whole = _read_answer[s]
+    whole = _read_answer[s, seconds]
     if not whole.ok
         return error['postgres insert error: `whole.reason`', 'sys']
     done = frame_of_postgres[whole]
@@ -483,7 +694,7 @@ fn pg_describe[parts, s, sql]
     sent = send[s, concat[_message['P', parse], concat[_message['D', describe], _message['S', bytes['']]]]]
     if not sent.ok
         return error['postgres describe error: `sent.reason`', 'sys']
-    whole = _read_answer[s]
+    whole = _read_answer[s, 0.0]
     if not whole.ok
         return error['postgres describe error: `whole.reason`', 'sys']
     f = frame_of_postgres[whole]
@@ -515,7 +726,7 @@ fn pg_cancel[parts, s]
 
 --- `pg_check[parts, stream]`: the server answers (`SELECT 1`)
 fn pg_check[parts, s]
-    f = _answered[s, 'SELECT 1', '[]']
+    f = _answered[s, 'SELECT 1', '[]', 0.0]
     if not f.ok
         return error['postgres ping failed: `f.reason`', f.kind]
     return 0
@@ -541,3 +752,41 @@ test the_statements_messages_are_as_the_protocol_says[]
     assert[_part[parts, 'user'] eq 'u' and _port_of[parts] eq 5433]
     assert[not _extended['SELECT ?', 'nope', '', true].ok]
     assert[len[_extended['SELECT ?', '[1]', '', true]] gt 0]
+
+--- a `?` in a string, a quoted name, a comment or a text between dollar
+--- tags is no parameter, and a quote in one of those opens none
+test a_parameter_is_numbered_where_one_stands[]
+    assert[_numbered['SELECT ? -- it\'s the first\n, ?'] eq 'SELECT $1 -- it\'s the first\n, $2']
+    assert[_numbered['SELECT /* one? /* two? */ it\'s */ ?'] eq 'SELECT /* one? /* two? */ it\'s */ $1']
+    assert[_numbered['SELECT "it\'s?", ? FROM t'] eq 'SELECT "it\'s?", $1 FROM t']
+    assert[_numbered['SELECT $$is it?$$, $a$it\'s $$?$a$, ?'] eq 'SELECT $$is it?$$, $a$it\'s $$?$a$, $1']
+    assert[_numbered['SELECT E\'it\\\'s?\', ?'] eq 'SELECT E\'it\\\'s?\', $1']
+    assert[_numbered['SELECT \'C:\\\', ?'] eq 'SELECT \'C:\\\', $1']
+    assert[_numbered['SELECT \'it\'\'s?\', ? - ?'] eq 'SELECT \'it\'\'s?\', $1 - $2']
+    assert[_numbered['SELECT \'é?\', ? -- ?'] eq 'SELECT \'é?\', $1 -- ?']
+
+--- a frame's column names are names in the statement, whatever they hold
+test a_column_is_named_in_its_quotes[]
+    assert[_quoted_name['Symbol'] eq '"symbol"' and _quoted_name['order'] eq '"order"']
+    assert[_quoted_name['Net Pay'] eq '"Net Pay"' and _quoted_name['a"b'] eq '"a""b"']
+    assert[_quoted_name['id) FROM PROGRAM \'x\' --'] eq '"id) FROM PROGRAM \'x\' --"']
+
+--- an answer ends at its ready-for-query, in however many pieces it came
+test an_answer_ends_where_the_server_is_ready[]
+    ready = _message['Z', bytes['I']]
+    assert[_ends_ready[_last_bytes[bytes[''], ready]]]
+    begun = _last_bytes[bytes[''], concat[bytes['the rows'], slice[ready, 0, 2]]]
+    assert[not _ends_ready[begun]]
+    assert[_ends_ready[_last_bytes[begun, slice[ready, 2, 6]]]]
+    assert[not _ends_ready[_last_bytes[ready, bytes['x']]]]
+    assert[_awaits_rows[_message['G', concat[pack[0, 1], pack[0, 2]]]]]
+    assert[not _awaits_rows[_message['C', _cstr['COPY 3']]]]
+
+--- a statement holds as many parameters as its messages can count
+test a_statement_of_too_many_parameters_is_refused[]
+    many = []
+    for i in range[65536]
+        many = push[many, 1]
+    r = _extended['SELECT 1', encode[many], '', true]
+    assert[not r.ok]
+    assert[r.reason eq 'a statement takes 65535 parameters at most, and this one was given 65536']
