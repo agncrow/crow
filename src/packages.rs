@@ -46,7 +46,9 @@ pub fn parse(spec: &str) -> Result<Source, String> {
         };
         return Ok(Source::Local(path));
     }
-    let Some((place, reference)) = spec.rsplit_once('@').filter(|(p, r)| !p.is_empty() && !r.is_empty()) else {
+    // (no tag, branch or commit begins with a dash, and git reads one that
+    // does as an option: `…@-f` had installed the default branch)
+    let Some((place, reference)) = spec.rsplit_once('@').filter(|(p, r)| !p.is_empty() && !r.is_empty() && !r.starts_with('-')) else {
         return Err(format!("'{}' names no version: a git dependency ends with @ and a tag, a branch or a commit — 'github.com/org/repo@v1.0.0'", spec));
     };
     if let Some((scheme, rest)) = place.split_once("://") {
@@ -459,14 +461,18 @@ fn install_one(
             let _ = std::fs::remove_dir_all(&fetch);
             let fetch_s = fetch.to_string_lossy().to_string();
             let commit = match &locked {
+                // (`--` ends what git reads as an option before the url, and
+                // as a tag, a branch or a commit after the reference: a
+                // reference no tag had but a file did, `…@docs`, had checked
+                // out the file and installed the default branch)
                 Some(commit) => {
-                    git(&["clone", "--quiet", "--no-checkout", &url, &fetch_s], None).map_err(|e| format!("{}: cannot fetch {}: {}", name, url, e))?;
-                    git(&["checkout", "--quiet", commit], Some(&fetch)).map_err(|e| format!("{}: the locked commit {} is not in {}: {}", name, commit, url, e))?;
+                    git(&["clone", "--quiet", "--no-checkout", "--", &url, &fetch_s], None).map_err(|e| format!("{}: cannot fetch {}: {}", name, url, e))?;
+                    git(&["checkout", "--quiet", commit, "--"], Some(&fetch)).map_err(|e| format!("{}: the locked commit {} is not in {}: {}", name, commit, url, e))?;
                     commit.clone()
                 }
                 None => {
-                    git(&["clone", "--quiet", &url, &fetch_s], None).map_err(|e| format!("{}: cannot fetch {}: {}", name, url, e))?;
-                    git(&["checkout", "--quiet", &reference], Some(&fetch)).map_err(|_| format!("{}: {} has no tag, branch or commit '{}'", name, url, reference))?;
+                    git(&["clone", "--quiet", "--", &url, &fetch_s], None).map_err(|e| format!("{}: cannot fetch {}: {}", name, url, e))?;
+                    git(&["checkout", "--quiet", &reference, "--"], Some(&fetch)).map_err(|_| format!("{}: {} has no tag, branch or commit '{}'", name, url, reference))?;
                     git(&["rev-parse", "HEAD"], Some(&fetch))?
                 }
             };
@@ -524,6 +530,31 @@ mod tests {
         );
         assert_eq!(parse("../mine").unwrap(), Source::Local(PathBuf::from("../mine")));
         assert!(parse("github.com/agncrow/crow-models").unwrap_err().contains("names no version"));
+        assert!(parse("github.com/agncrow/crow-models@-f").unwrap_err().contains("names no version"), "an option of git's is no version");
+    }
+
+    /// A reference is a tag, a branch (one only the remote has too) or a
+    /// commit: one that is none of them and names a file of the repository
+    /// is refused, where git had checked the file out and the default
+    /// branch had been installed.
+    #[test]
+    fn a_reference_is_a_tag_a_branch_or_a_commit_and_never_a_file() {
+        let base = std::env::temp_dir().join(format!("crow_pkg_reference_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bare = tagged_repo(&base);
+        let project = base.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        git(&["branch", "steady", "v0.1.0"], Some(&bare)).unwrap();
+        let commit = git(&["rev-parse", "v0.1.1^{commit}"], Some(&bare)).unwrap();
+        let at = |reference: &str| vec![("models".to_string(), format!("file://{}//models@{}", bare.display(), reference))];
+        let line = || std::fs::read_to_string(project.join("crow_modules/models/line.co")).unwrap();
+        for (reference, holds) in [("v0.1.1", "* 1.0"), ("steady", "return b - a"), (commit.as_str(), "* 1.0"), (&commit[..9], "* 1.0"), ("v1.0.0", "* 2.0")] {
+            install(&project, &at(reference), &[], false, &none).unwrap();
+            assert!(line().contains(holds), "{}: {}", reference, line());
+        }
+        let err = install(&project, &at("models"), &[], false, &none).unwrap_err();
+        assert!(err.contains("has no tag, branch or commit 'models'"), "{}", err);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
