@@ -197,6 +197,18 @@ pub fn verified(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A dependency's name is the folder it is installed in under
+/// `crow_modules/`, and what `use` names: one folder's name and no path. A
+/// package's crowfile is read by the install too, and may compute its
+/// names: `../../notes` had deleted that folder of the reader's and
+/// installed over it, and `..` the project itself.
+fn folder_name(name: &str, by: &str) -> Result<(), String> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+        return Err(format!("{} names a dependency '{}': a dependency's name is the folder it is installed in under crow_modules/, one folder's name and no path", by, name.escape_debug()));
+    }
+    Ok(())
+}
+
 /// A tag read as a version: `v1.2.3` or `1.2.3`, its three numbers; none
 /// for a branch, a commit or any other tag.
 fn version(reference: &str) -> Option<(u64, u64, u64)> {
@@ -372,6 +384,7 @@ pub fn install(
         Ok(())
     };
     while let Some((name, spec, by)) = queue.pop_front() {
+        folder_name(&name, &who(&by))?;
         let (spec, hash) = split_attested(&spec);
         if let Some((have, first)) = wanted.get(&name).cloned() {
             // (one source however it is spelled: a local path by the
@@ -619,6 +632,35 @@ mod tests {
         let deps = vec![("market".to_string(), other.display().to_string()), ("models".to_string(), models.display().to_string())];
         let err = install(&project, &deps, &[], false, &crate::crowfile_deps).unwrap_err();
         assert!(err.contains("market is wanted at two sources") && err.contains("by the project") && err.contains("by the package models"), "{}", err);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A name that is a path is refused before anything of the install is
+    /// touched: a package whose crowfile computed `../../notes` had that
+    /// folder deleted and its dependency installed there, and `..` deleted
+    /// the project.
+    #[test]
+    fn a_name_that_is_a_path_is_refused_and_touches_nothing() {
+        let base = std::env::temp_dir().join(format!("crow_pkg_names_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (wide, other, project, notes) = (base.join("wide"), base.join("other"), base.join("app"), base.join("notes"));
+        for d in [&wide, &other, &project, &notes] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(notes.join("mine.txt"), "the reader's own").unwrap();
+        std::fs::write(project.join("main.co"), "log[1]\n").unwrap();
+        let deps = vec![("wide".to_string(), "../wide".to_string())];
+        for name in ["../../notes", "..", ".", "", "a/b", "a\\\\b", ".fetch-wide"] {
+            std::fs::write(wide.join("crowfile"), format!("deps = map[['{}'], ['../other']]\n", name)).unwrap();
+            let err = install(&project, &deps, &[], false, &crate::crowfile_deps).unwrap_err();
+            assert!(err.starts_with("the package wide names a dependency '") && err.contains("one folder's name and no path"), "{:?}: {}", name, err);
+            assert_eq!(std::fs::read_to_string(notes.join("mine.txt")).unwrap(), "the reader's own", "{:?}", name);
+            assert!(project.join("main.co").is_file(), "{:?}", name);
+        }
+        // the project's own names are held to it too
+        let err = install(&project, &[("../notes".to_string(), "../other".to_string())], &[], false, &none).unwrap_err();
+        assert!(err.starts_with("the project names a dependency '../notes'"), "{}", err);
+        assert!(notes.join("mine.txt").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 
