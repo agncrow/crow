@@ -738,8 +738,12 @@ impl Walk {
             // (through a record-or-none link too: a field held as a growing
             // int, read through one, had been read as a 64-bit int, and the
             // compiled program did not build; Rosetta Code, AVL tree)
+            // (`m.a` of a map is `m['a']`: its value, an item of the map —
+            // read as no place, the value stayed a 64-bit int beside a map of
+            // growing ones, and the compiled program did not build; parity 637)
             Expr::Field { base, name, .. } => match Some(base.ty()).as_ref().map(|t| t.payload()) {
                 Some(Ty::Record(s) | Ty::OptRecord(s)) => Some(Place::Field(s.clone(), name.clone())),
+                Some(Ty::Map(..)) => self.place_of(base).map(|p| Place::Items(Box::new(p))),
                 _ => None,
             },
             Expr::Index { base, .. } => self.place_of(base).map(|p| Place::Items(Box::new(p))),
@@ -1081,6 +1085,7 @@ impl Walk {
             // its own is read, or its field had read as any 64-bit int)
             Expr::Field { base, name, .. } => match Some(base.ty()).as_ref().map(|t| t.payload()) {
                 Some(Ty::Record(s) | Ty::OptRecord(s)) => self.read(&Place::Field(s.clone(), name.clone())),
+                Some(Ty::Map(..)) => self.items_at(base, 1),
                 // (a frame's column, a parsed value's field: 64-bit cells)
                 _ => Iv::I64,
             },
@@ -1615,6 +1620,7 @@ impl Walk {
             // its own is read, or its field had read as any 64-bit int)
             Expr::Field { base, name, .. } => match Some(base.ty()).as_ref().map(|t| t.payload()) {
                 Some(Ty::Record(s) | Ty::OptRecord(s)) => Some(Place::Field(s.clone(), name.clone())),
+                Some(Ty::Map(..)) => self.read_place(base).map(|p| Place::Items(Box::new(p))),
                 _ => None,
             },
             Expr::Index { base, .. } => self.read_place(base).map(|p| Place::Items(Box::new(p))),
@@ -3149,10 +3155,15 @@ impl<'a> Retype<'a> {
             }
             Expr::Field { base, name, ty } => {
                 self.expr(base);
-                if let Ty::Record(s) | Ty::OptRecord(s) = base.ty().payload() {
-                    if let Some(t) = self.sigs.fields.get(&(s.clone(), name.clone())) {
-                        *ty = t.clone();
+                match base.ty().payload() {
+                    Ty::Record(s) | Ty::OptRecord(s) => {
+                        if let Some(t) = self.sigs.fields.get(&(s.clone(), name.clone())) {
+                            *ty = t.clone();
+                        }
                     }
+                    // (a map's value, as `m['a']` below)
+                    Ty::Map(_, item) if has_big(item) || has_big(ty) => *ty = (**item).clone(),
+                    _ => {}
                 }
             }
             Expr::Index { base, indices, ty } => {
@@ -3552,12 +3563,18 @@ impl<'a> Retype<'a> {
                 for i in items.iter_mut() {
                     self.expr(i);
                 }
-                // a tensor's whole numbers are held as floats exactly within
-                // 64 bits: a big one is its 64 bits, or refused
-                if matches!(ty, Ty::Tensor(..)) {
+                // (a vector of whole numbers takes a growing one as it is, and
+                // stops at one past 2^53 as at a 64-bit one, in the words that
+                // say to grow the list with push: cut to 64 bits first, one past
+                // them had stopped as `a whole number past 64 bits where an int
+                // is held in 64 bits`, which named nothing the program wrote,
+                // and which of two came first depended on the mode; parity 637)
+                if let Ty::Tensor(el, _) = &*ty
+                    && matches!(el.payload(), Ty::Float)
+                {
                     for i in items.iter_mut() {
                         if matches!(i.ty().payload(), Ty::Big) {
-                            *i = to_type(take(i), &Ty::Int);
+                            *i = to_type(take(i), &Ty::Float);
                         }
                     }
                 }

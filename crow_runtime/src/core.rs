@@ -612,11 +612,6 @@ pub fn tensor_of_ints(v: &[i64]) -> crate::tensor::CrowTensor {
     crate::tensor::CrowTensor::from_vec(v.iter().map(|n| *n as f64).collect(), vec![v.len()])
 }
 
-/// A whole number as a tensor holds it: itself up to 2^53, past that the
-/// float nearest it, so a vector of ints kept as ints holds what the
-/// tensor would, in both modes. (Through the float every time, the round
-/// trip had cost a brainfuck interpreter a third of its time.)
-#[inline(always)]
 /// A computed whole number written into a vector of whole numbers, which
 /// holds its numbers as floats: exact to 2^53, stopped past it (Vijay,
 /// 2026-10-29: it had rounded silently — `[a, 3]` with `a = 2 ^ 60 + 1`
@@ -626,10 +621,15 @@ pub fn whole_in_vector(n: i64) -> Result<f64, String> {
 }
 
 /// The stop's words, both modes'.
-pub fn past_vector(n: i64) -> String {
+pub fn past_vector(n: impl std::fmt::Display) -> String {
     format!("{} is past 2^53, and a list of whole numbers written down is a vector, which holds its numbers as floats — grow the list with push, a list of ints, to keep every digit", n)
 }
 
+/// A whole number as a tensor holds it: itself up to 2^53, past that the
+/// float nearest it, so a vector of ints kept as ints holds what the
+/// tensor would, in both modes. (Through the float every time, the round
+/// trip had cost a brainfuck interpreter a third of its time.)
+#[inline(always)]
 pub fn held_int(n: i64) -> i64 {
     if n.unsigned_abs() <= 1 << 53 { n } else { held_far(n) }
 }

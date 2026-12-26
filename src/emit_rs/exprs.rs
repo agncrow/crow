@@ -761,7 +761,7 @@ impl Emitter {
             // (a tensor compared with a number is a mask, as tensor_arith
             // prints it: a failed number beside one had answered one bool's
             // default, and the branches had not agreed — crow check --self)
-            let tensor_and_number = |a: &Ty, b: &Ty| matches!(a, Ty::Tensor(..)) && matches!(b, Ty::Int | Ty::Float);
+            let tensor_and_number = |a: &Ty, b: &Ty| matches!(a, Ty::Tensor(..)) && matches!(b, Ty::Int | Ty::Big | Ty::Float);
             let result_type = match op {
                 _ if mask.is_some() => Ty::List(Box::new(Ty::Bool)),
                 // (of the tensor's shape, as `Ty::mask_of` says for the
@@ -1021,42 +1021,47 @@ impl Emitter {
                 _ => format!("{} {} {}", l, op_str, r),
             });
         }
-        if l_t && matches!(rti, Ty::Int | Ty::Float) {
+        // (a growing int as its nearest float, as the interpreter reads it
+        // beside a tensor: `f.n gt int['1']`, `m * int[text]` had not built)
+        let number = |s: &str, t: &Ty| if matches!(t, Ty::Big) { format!("({}).to_f64()", s) } else { format!("{} as f64", s) };
+        if l_t && matches!(rti, Ty::Int | Ty::Big | Ty::Float) {
+            let n = number(r, rti);
             return Some(match op {
-                "add" => format!("{}.add_scalar({} as f64)", l, r),
-                "sub" => format!("{}.sub_scalar({} as f64)", l, r),
-                "mul" | "elemmul" => format!("{}.mul_scalar({} as f64)", l, r),
-                "div" | "elemdiv" => format!("{}.div_scalar({} as f64)", l, r),
+                "add" => format!("{}.add_scalar({})", l, n),
+                "sub" => format!("{}.sub_scalar({})", l, n),
+                "mul" | "elemmul" => format!("{}.mul_scalar({})", l, n),
+                "div" | "elemdiv" => format!("{}.div_scalar({})", l, n),
                 // (the power computed once, after the tensor, and the
                 // closure's number named as the emitter's own: named `x`,
                 // a program's `t .^ x` raised each number to itself)
-                "elempow" => format!("{{ let _l· = &({}); let _p· = ({}) as f64; _l·.map(|_x·| _x·.powf(_p·)) }}", l, r),
+                "elempow" => format!("{{ let _l· = &({}); let _p· = {}; _l·.map(|_x·| _x·.powf(_p·)) }}", l, if matches!(rti, Ty::Big) { n } else { format!("({}) as f64", r) }),
                 // (a mask of the tensor's shape: a matrix's, its rows; the
                 // tensor first, then the number, as they are written: the
                 // number's effects had come before the tensor's; parity 627)
                 _ if cmp && lti.mask_of().truths_depth() >= 2 => format!(
-                    "{{ let _t· = &({}); let _s· = {} as f64; let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| _v· {} _s·).collect(); crow_runtime::mask::shaped::<{}>(_f·, _t·.shape()) }}",
+                    "{{ let _t· = &({}); let _s· = {}; let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| _v· {} _s·).collect(); crow_runtime::mask::shaped::<{}>(_f·, _t·.shape()) }}",
                     l,
-                    r,
+                    n,
                     op_str,
                     Self::truths_type(lti.mask_of().truths_depth())
                 ),
-                _ if cmp => format!("{{ let _t· = &({}); let _s· = {} as f64; _t·.to_vec().iter().map(|&_v·| _v· {} _s·).collect::<Vec<bool>>() }}", l, r, op_str),
+                _ if cmp => format!("{{ let _t· = &({}); let _s· = {}; _t·.to_vec().iter().map(|&_v·| _v· {} _s·).collect::<Vec<bool>>() }}", l, n, op_str),
                 _ => format!("{} {} {}", l, op_str, r),
             });
         }
-        if r_t && matches!(lti, Ty::Int | Ty::Float) {
+        if r_t && matches!(lti, Ty::Int | Ty::Big | Ty::Float) {
+            let n = number(l, lti);
             if cmp && rti.mask_of().truths_depth() >= 2 {
                 return Some(format!(
-                    "{{ let _s· = {} as f64; let _t· = &({}); let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| _s· {} _v·).collect(); crow_runtime::mask::shaped::<{}>(_f·, _t·.shape()) }}",
-                    l,
+                    "{{ let _s· = {}; let _t· = &({}); let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| _s· {} _v·).collect(); crow_runtime::mask::shaped::<{}>(_f·, _t·.shape()) }}",
+                    n,
                     r,
                     op_str,
                     Self::truths_type(rti.mask_of().truths_depth())
                 ));
             }
             if cmp {
-                return Some(format!("{{ let _s· = {} as f64; {}.to_vec().iter().map(|&_v·| _s· {} _v·).collect::<Vec<bool>>() }}", l, r, op_str));
+                return Some(format!("{{ let _s· = {}; {}.to_vec().iter().map(|&_v·| _s· {} _v·).collect::<Vec<bool>>() }}", n, r, op_str));
             }
             // (the number written first is computed first, then the tensor
             // whose method takes it: the tensor's effects had come first;
@@ -1070,7 +1075,7 @@ impl Emitter {
                 "elempow" => format!("({}).map(|_x·| _s·.powf(_x·))", r),
                 _ => return Some(format!("{} {} {}", l, op_str, r)),
             };
-            return Some(format!("{{ let _s· = {} as f64; {} }}", l, done));
+            return Some(format!("{{ let _s· = {}; {} }}", n, done));
         }
         None
     }
@@ -1083,7 +1088,9 @@ impl Emitter {
     /// is one.
     fn mask(&self, op: &str, l: &str, lt: &Ty, r: &str, rt: &Ty) -> Option<String> {
         let cmp = crow_runtime::mask::Cmp::named(op)?;
-        let cell = |t: &Ty| matches!(t, Ty::Int | Ty::Float | Ty::Str | Ty::Markup | Ty::Bool | Ty::Moment);
+        // (a whole number past 64 bits too, on either side: `xs gt 1` of a
+        // list grown past them had not built)
+        let cell = |t: &Ty| matches!(t, Ty::Int | Ty::Big | Ty::Float | Ty::Str | Ty::Markup | Ty::Bool | Ty::Moment);
         // a column (true) or a list of cells (false)
         let many = |t: &Ty| match t {
             Ty::Column(_) => Some(true),
@@ -1109,7 +1116,7 @@ impl Emitter {
     /// value — none for one Rust's operators compute (two numbers, two texts,
     /// two bools; two values of two kinds the lowering refused).
     fn comparison(&self, op: &str, l: &str, lt: &Ty, r: &str, rt: &Ty) -> Option<String> {
-        self.mask(op, l, lt, r, rt).or_else(|| self.whole(op, l, lt, r, rt)).or_else(|| self.json(op, l, lt, r, rt))
+        self.mask(op, l, lt, r, rt).or_else(|| self.whole(op, l, lt, r, rt)).or_else(|| self.parsed_lists(op, l, lt, r, rt)).or_else(|| self.json(op, l, lt, r, rt))
     }
 
     /// A frame's column compared whole (`eq`, `ne`) with a column, a list
@@ -1124,18 +1131,61 @@ impl Emitter {
             return None;
         }
         let cmp = crow_runtime::mask::Cmp::named(op)?;
-        let with = |t: &Ty| match t {
-            Ty::Column(_) => Some("whole"),
-            Ty::List(item) if matches!(item.as_ref(), Ty::Int | Ty::Float | Ty::Str | Ty::Markup | Ty::Bool) => Some("whole_list"),
-            Ty::Tensor(..) => Some("whole_tensor"),
-            _ => None,
-        };
-        let (column, other, method) = match (lt, rt) {
-            (Ty::Column(_), _) => ("_l·", "_r·", with(rt)?),
-            (_, Ty::Column(_)) => ("_r·", "_l·", with(lt)?),
+        let cell = |t: &Ty| matches!(t, Ty::Int | Ty::Big | Ty::Float | Ty::Str | Ty::Markup | Ty::Bool | Ty::Moment);
+        let (column, other, ot) = match (lt, rt) {
+            (Ty::Column(_), _) => ("_l·", "_r·", rt),
+            (_, Ty::Column(_)) => ("_r·", "_l·", lt),
             _ => return None,
         };
-        Some(format!("{{ let _l· = &({}); let _r· = &({}); {}.{}(crow_runtime::mask::Cmp::{:?}, {}){} }}", l, r, column, method, cmp, other, self.or_stop()))
+        // (a list whose items can fail — `int[s]` of each word — or are
+        // parsed, or are whole numbers past 64 bits, had not built)
+        let answer = match ot {
+            Ty::Column(_) => format!("{}.whole(crow_runtime::mask::Cmp::{:?}, {}){}", column, cmp, other, self.or_stop()),
+            Ty::Tensor(..) => format!("{}.whole_tensor(crow_runtime::mask::Cmp::{:?}, {}){}", column, cmp, other, self.or_stop()),
+            Ty::List(item) => match item.as_ref() {
+                t if cell(t) => format!("{}.whole_list(crow_runtime::mask::Cmp::{:?}, {}){}", column, cmp, other, self.or_stop()),
+                Ty::Json => format!("{}.whole_parsed(crow_runtime::mask::Cmp::{:?}, {})", column, cmp, other),
+                Ty::Result(t) if cell(t) => format!(
+                    "{}.whole_items(crow_runtime::mask::Cmp::{:?}, {o}.len(), |_i·| if {o}[_i·].ok {{ Some(crow_runtime::mask::Cell::from(&{o}[_i·].value)) }} else {{ None }}){}",
+                    column,
+                    cmp,
+                    self.or_stop(),
+                    o = other
+                ),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(format!("{{ let _l· = &({}); let _r· = &({}); {} }}", l, r, answer))
+    }
+
+    /// Two lists or maps compared whole, one of which holds parsed values:
+    /// each as its JSON, compared as the interpreter compares them — numbers
+    /// by value (Rust's `==` had told `2` from `2.0`, and had not built for a
+    /// list written down: `ids eq [1, 2]` of a response's ids). None for any
+    /// other two.
+    fn parsed_lists(&self, op: &str, l: &str, lt: &Ty, r: &str, rt: &Ty) -> Option<String> {
+        fn parsed(t: &Ty) -> bool {
+            match t {
+                Ty::Json => true,
+                Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => parsed(i),
+                _ => false,
+            }
+        }
+        // (what the runtime writes as JSON without the program's own records)
+        fn plain(t: &Ty) -> bool {
+            match t {
+                Ty::Int | Ty::Big | Ty::Float | Ty::Str | Ty::Markup | Ty::Bool | Ty::Moment | Ty::Json | Ty::Tensor(..) => true,
+                Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => plain(i),
+                _ => false,
+            }
+        }
+        let many = |t: &Ty| matches!(t, Ty::List(_) | Ty::Map(..) | Ty::Tensor(..));
+        if !matches!(op, "eq" | "ne") || !many(lt) || !many(rt) || !(parsed(lt) || parsed(rt)) || !plain(lt) || !plain(rt) {
+            return None;
+        }
+        let not = if op == "ne" { "!" } else { "" };
+        Some(format!("({}{{ let _l· = &({}); let _r· = &({}); crow_runtime::mask::same(&crow_runtime::json::ToJson::to_json(_l·), &crow_runtime::json::ToJson::to_json(_r·)) }})", not, l, r))
     }
 
     /// A parsed value compared (`eq`, `ne`) with a number, text or a bool,
@@ -1948,10 +1998,10 @@ impl Emitter {
                     .iter()
                     .map(|i| {
                         let v = self.expr(i);
-                        if whole && !matches!(Emitter::raw(i), Expr::Const(..)) && matches!(self.tt(i).payload(), Ty::Int) {
-                            format!("crow_runtime::core::whole_in_vector({}){}", v, self.or_stop())
-                        } else {
-                            format!("{} as f64", v)
+                        match self.tt(i).payload() {
+                            Ty::Int if whole && !matches!(Emitter::raw(i), Expr::Const(..)) => format!("crow_runtime::core::whole_in_vector({}){}", v, self.or_stop()),
+                            Ty::Big => format!("crow_runtime::int::whole_in_vector(&({})){}", v, self.or_stop()),
+                            _ => format!("{} as f64", v),
                         }
                     })
                     .collect();

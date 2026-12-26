@@ -4365,7 +4365,11 @@ impl<'a> Lowerer<'a> {
             },
             Expr::Index { base, .. } => self.holds_grown(base),
             Expr::Convert { expr, .. } | Expr::Unary { expr, .. } => self.holds_grown(expr),
-            Expr::Binary { op, l, r, .. } if matches!(op.as_str(), "add" | "sub" | "mul" | "div" | "mod" | "pow") => self.holds_grown(l) || self.holds_grown(r),
+            // (a power of two numerals past 64 bits, as a numeral past them:
+            // `b = 2 ^ 63`, `[b, 1]` had stopped where `[2 ^ 63, 1]` answers)
+            Expr::Binary { op, l, r, .. } if op == "pow" && matches!((&**l, &**r), (Expr::Const(Const::Int(b), _), Expr::Const(Const::Int(x), _)) if *x >= 0 && (*b as f64).abs().powf(*x as f64) >= 2f64.powi(63)) => true,
+            // (a remainder is under what divides, however large the rest)
+            Expr::Binary { op, l, r, .. } if matches!(op.as_str(), "add" | "sub" | "mul" | "div" | "pow") => self.holds_grown(l) || self.holds_grown(r),
             Expr::Call { target: Target::User(f), .. } => put(f, ""),
             Expr::Call { target: Target::Row(row), args, .. } => {
                 matches!(row.ret, crate::table::Kind::Big | crate::table::Kind::Bigs) || ((row.ret.generic() || row.big.is_some()) && args.iter().any(|a| self.holds_grown(a)))
@@ -11660,8 +11664,11 @@ log[drive[3]]
         assert!(refused.contains("`m[…] = …`: a row here holds 2 numbers, and the value written holds 3 numbers"), "{}", refused);
         // a function handed as a value: typed however far it is handed on,
         // and refused where nothing types it
+        // (its answer grows past 64 bits; what is handed answers within them)
         let ir = ir_of("fn double[x]\n    return x * 2\nfn apply[f, x]\n    return f[x]\nfn relay[f, x]\n    return apply[f, x]\nlog[relay[double, 21]]\n");
-        assert!(ir.contains("pure double(x: Int) -> Int"), "{}", ir);
+        assert!(ir.contains("pure double(x: Int) -> Big"), "{}", ir);
+        assert!(ir.contains("pure double·handed··(x: Int) -> Int"), "{}", ir);
+        assert!(ir.contains("call relay(fn double·handed··, 21)"), "{}", ir);
         let refused = refusal_of("fn scaled[v]\n    return v * 1.5\nfn with_both[g, x, y]\n    held = g\n    return apply[held, x] + apply[held, y]\nfn apply[f, x]\n    return f[x]\nlog[with_both[scaled, 2.0, 4.0]]\n");
         assert!(refused.contains("`scaled` is handed as a value, and nothing types its parameters"), "{}", refused);
         // a decomposition's pieces, each its own shape by position

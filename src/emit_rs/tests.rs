@@ -871,7 +871,7 @@ fn test_logical_operators_transpile() {
     assert!(rust.contains("(true) && (false)"), "and decides from the left\n{}", rust);
     assert!(rust.contains("(x) || (true)"), "or decides from the left\n{}", rust);
     let masks = transpile("m = [true, false]\nk = [true, true]\nlog[m and k]\n");
-    assert!(masks.contains("*_a· & *_b·"), "a mask joins item by item\n{}", masks);
+    assert!(masks.contains("crow_runtime::mask::joined_list(&(m), &(k), true)"), "a mask joins item by item, by the one rule of both modes\n{}", masks);
 }
 
 #[test]
@@ -965,7 +965,7 @@ fn test_then_chaining_transpile() {
 fn test_negative_index_transpile() {
     let rust = transpile("nums = [10, 20, 30]\nx = nums[-1]\n");
     // the runtime resolves a negative index, and stops on one outside
-    assert!(rust.contains("crow_runtime::core::number_at(&nums, _i·).unwrap_or_else(|e| crow_stop(2, e))"), "should resolve the index through the runtime's one read\n{}", rust);
+    assert!(rust.contains("let _v· = &(nums); crow_runtime::core::number_at(_v·, _i·).unwrap_or_else(|e| crow_stop(2, e))"), "should resolve the index through the runtime's one read\n{}", rust);
 }
 
 #[test]
@@ -1631,7 +1631,7 @@ fn a_failed_values_payload_converted_in_a_call_keeps_the_failure() {
 fn a_builtin_reading_text_takes_a_literal_or_an_indexed_read_without_a_copy() {
     let rust = transpile("rows = split['a b', ' ']\nfor i in range[len[rows]]\n    cells = split[rows[i], ' ']\n    log[len[cells]]\n");
     assert!(rust.contains("crow_runtime::text::split(\"a b\", \" \")"), "the literals are literals\n{}", rust);
-    assert!(rust.contains("let _v· = &rows; &_v·["), "the row is referenced\n{}", rust);
+    assert!(rust.contains("let _v· = &(rows); &_v·["), "the row is referenced\n{}", rust);
     assert!(!rust.contains("\" \".to_string()"), "no String for the separator\n{}", rust);
 }
 
@@ -2220,7 +2220,7 @@ fn test_reactive_vars_skipped_in_main() {
 #[test]
 fn test_mask_and_emits_elementwise_zip() {
     let rust = transpile("use frame\ndf = load['d.csv']\nm = df.age gt 5 and df.age lt 30\n");
-    assert!(rust.contains(".zip("), "and on bool masks should zip element-wise\n{}", rust);
+    assert!(rust.contains("crow_runtime::mask::joined"), "`and` of two masks joins them truth by truth\n{}", rust);
 }
 
 #[test]
@@ -2660,8 +2660,8 @@ fn a_vector_held_in_a_field_grows_where_it_lies() {
 #[test]
 fn a_list_that_can_fail_is_indexed_where_it_lies() {
     let rust = transpile("fn make[n]\n    if n lt 0\n        return error['negative']\n    xs = for i in range[n]\n        'w`i`'\n    return xs\n\nwords = make[3]\ntotal = 0\nfor i in range[len[words]]\n    total = total + len[words[i]]\nlog[total]\n");
-    assert!(rust.contains("let _v· = &(words).value;"), "{}", rust);
-    assert!(!rust.contains("let _v· = &(words).value.clone();"), "{}", rust);
+    assert!(rust.contains("let _v· = &((words).value);"), "{}", rust);
+    assert!(!rust.contains("(words).value.clone()"), "{}", rust);
 }
 
 /// An item of a list that is itself an item, `cells[k][i]`, is read through

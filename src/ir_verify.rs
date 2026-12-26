@@ -551,8 +551,11 @@ impl<'p> Verifier<'p> {
                 };
                 for i in items {
                     let t = self.expr(i);
+                    // (a vector of whole numbers takes a growing one, held
+                    // exactly or stopped where the vector is made)
+                    let grown = matches!((ty, &t), (Ty::Tensor(el, _), Ty::Big) if matches!(el.as_ref(), Ty::Int));
                     if let Some(el) = &el {
-                        if !fits(&t, el) && !numbers(&t, el) {
+                        if !fits(&t, el) && !numbers(&t, el) && !grown {
                             self.found(format!("a list of {} holds an item of type {}", el, t));
                         }
                     }

@@ -1841,23 +1841,25 @@ impl IrInterp {
                 CrowValue::ok(Value::Str(out))
             }
             Expr::ListLit(items, ty) => {
-                let mut vals = Vec::with_capacity(items.len());
-                for i in items {
-                    vals.push(self.eval(i)?);
-                }
                 // held as the IR types it: a list the program grows as one
                 // is a list, the compiled program's `Vec` (numbers written
                 // as a list literal had been a tensor however the IR typed
                 // them, whose own rows the values then picked)
-                // (a vector of whole numbers holds each exactly, or stops)
-                if let Ty::Tensor(e, _) = ty.payload()
-                    && matches!(e.as_ref(), Ty::Int)
-                    && let Some(n) = vals.iter().find_map(|v| match v.value {
-                        Value::Int(n) if n.unsigned_abs() > 1 << 53 => Some(n),
-                        _ => None,
-                    })
-                {
-                    return Err(crow_runtime::core::past_vector(n));
+                // (a vector of whole numbers holds each exactly, or stops
+                // where that one is computed, the later ones not computed, as
+                // the compiled list stops: what they did had shown in one mode)
+                let whole = matches!(ty.payload(), Ty::Tensor(e, _) if matches!(e.as_ref(), Ty::Int));
+                let mut vals = Vec::with_capacity(items.len());
+                for i in items {
+                    let v = self.eval(i)?;
+                    if whole {
+                        match &v.value {
+                            Value::Int(n) => crow_runtime::core::whole_in_vector(*n).map(|_| ())?,
+                            Value::Big(n) => crow_runtime::int::whole_in_vector(&crow_runtime::int::Int::Big(n.clone())).map(|_| ())?,
+                            _ => {}
+                        }
+                    }
+                    vals.push(v);
                 }
                 match ty.payload() {
                     Ty::List(_) => CrowValue::ok(Value::Array(std::sync::Arc::new(vals))),

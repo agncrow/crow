@@ -62,8 +62,11 @@ pub fn binop(
         return exact_binop(left, op, right);
     }
     // a whole number past 64 bits beside anything else is read as the
-    // nearest float there (a tensor's numbers are floats)
-    if matches!(l, Value::Big(_)) || matches!(r, Value::Big(_)) {
+    // nearest float there (a tensor's numbers are floats) — a list's whole
+    // numbers, each compared with it, exactly (`xs eq 2 ^ 70` had held for
+    // 2^70 + 1 too)
+    let listed = matches!((op, l, r), (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Lte | BinOp::Gte, Value::Array(_), _) | (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Lte | BinOp::Gte, _, Value::Array(_)));
+    if (matches!(l, Value::Big(_)) || matches!(r, Value::Big(_))) && !listed {
         let as_float = |v: &CrowValue| match &v.value {
             Value::Big(b) => CrowValue::ok(Value::Float(b.to_f64().value())),
             _ => v.clone(),
@@ -385,7 +388,7 @@ fn whole_kinds(a: &Value, b: &Value, cmp: Cmp) -> Result<(), String> {
             _ => None,
         }
     }
-    let cell = |c: &Cell| matches!(c, Cell::Number(_) | Cell::Int(_) | Cell::Text(_) | Cell::Bool(_));
+    let cell = |c: &Cell| matches!(c, Cell::Number(_) | Cell::Int(_) | Cell::Big(_) | Cell::Text(_) | Cell::Bool(_));
     if let (Some((n, x)), Some((m, y))) = (first(a), first(b))
         && n == m
         && cell(&x)
@@ -398,7 +401,7 @@ fn whole_kinds(a: &Value, b: &Value, cmp: Cmp) -> Result<(), String> {
 
 /// A value a mask compares with: a number, text or a bool.
 fn is_scalar(v: &Value) -> bool {
-    matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_) | Value::Moment(_) | Value::Dual(..))
+    matches!(v, Value::Int(_) | Value::Big(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_) | Value::Moment(_) | Value::Dual(..))
 }
 
 /// A value as a comparison reads it (crow_runtime::mask): a number, text
@@ -407,7 +410,7 @@ fn mask_cell(v: &Value) -> crow_runtime::mask::Cell<'_> {
     use crow_runtime::mask::Cell;
     match v {
         Value::Int(n) => Cell::Int(*n),
-        Value::Big(n) => Cell::Number(n.to_f64().value()),
+        Value::Big(n) => Cell::Big(n),
         Value::Decimal(_) => Cell::Other("a decimal"),
         Value::Fraction(_) => Cell::Other("a fraction"),
         Value::Float(x) | Value::Dual(x, _) => Cell::Number(*x),
@@ -766,10 +769,11 @@ pub fn values_equal(a: &CrowValue, b: &CrowValue) -> bool {
     }
     match (&a.value, &b.value) {
         // parsed values compare as JSON, and one with a value the program
-        // built compares with that value's JSON
-        (Value::Json(x), Value::Json(y)) => x == y,
-        (Value::Json(x), _) => crate::builtins::crow_to_json("", b).is_ok_and(|y| **x == y),
-        (_, Value::Json(y)) => crate::builtins::crow_to_json("", a).is_ok_and(|x| x == **y),
+        // built compares with that value's JSON — numbers by value, `2` equal
+        // to `2.0`, as they compare alone (in a list they had not been)
+        (Value::Json(x), Value::Json(y)) => crow_runtime::mask::same(x, y),
+        (Value::Json(x), _) => crate::builtins::crow_to_json("", b).is_ok_and(|y| crow_runtime::mask::same(x, &y)),
+        (_, Value::Json(y)) => crate::builtins::crow_to_json("", a).is_ok_and(|x| crow_runtime::mask::same(&x, y)),
         (Value::Int(x), Value::Int(y)) => x == y,
         // (an int in 64 bits is never `Big`: one of each are unequal)
         (Value::Big(x), Value::Big(y)) => x == y,
@@ -810,9 +814,10 @@ pub fn values_equal(a: &CrowValue, b: &CrowValue) -> bool {
         }
         (Value::Map(x), Value::Map(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && values_equal(va, vb)),
         (Value::IntMap(x), Value::IntMap(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && values_equal(va, vb)),
-        (Value::StructInstance(x), Value::StructInstance(y)) => {
-            std::sync::Arc::ptr_eq(x, y) || (x.name() == y.name() && x.len() == y.len() && x.fields().zip(y.fields()).all(|((ka, va), (kb, vb))| ka == kb && values_equal(va, vb)))
-        }
+        // (field by field where both are one record too: NaN and a failed
+        // value are equal to nothing, so a record holding either had equalled
+        // itself here and nowhere compiled; parity 639)
+        (Value::StructInstance(x), Value::StructInstance(y)) => x.name() == y.name() && x.len() == y.len() && x.fields().zip(y.fields()).all(|((ka, va), (kb, vb))| ka == kb && values_equal(va, vb)),
         (Value::Frame(x), Value::Frame(y)) => x == y,
         (Value::Sparse(x), Value::Sparse(y)) => x == y,
         (Value::Traced(x), Value::Traced(y)) => x.value == y.value,

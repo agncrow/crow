@@ -1130,7 +1130,9 @@ impl Emitter {
         fn compares(e: &Emitter, t: &Ty, seen: &mut BTreeSet<String>) -> bool {
             match t {
                 Ty::Int | Ty::Big | Ty::Decimal | Ty::Fraction | Ty::Float | Ty::Bool | Ty::Str | Ty::Markup | Ty::Json | Ty::Tensor(..) | Ty::Frame(_) | Ty::Column(_) => true,
-                Ty::Sparse => true,
+                // (and a moment, by instant: a record holding one had not
+                // built where it was compared; parity 639)
+                Ty::Sparse | Ty::Moment => true,
                 Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => compares(e, i, seen),
                 Ty::Record(n) | Ty::OptRecord(n) => e.record_compares(n, seen),
                 _ => false,
@@ -1282,7 +1284,7 @@ impl Emitter {
     /// Whether a value of this type encodes by the one JSON rule.
     fn ty_encodes(&self, t: &Ty, seen: &mut BTreeSet<String>) -> bool {
         match t {
-            Ty::Int | Ty::Big | Ty::Decimal | Ty::Fraction | Ty::Float | Ty::Bool | Ty::Str | Ty::Markup | Ty::Json | Ty::Tensor(..) => true,
+            Ty::Int | Ty::Big | Ty::Decimal | Ty::Fraction | Ty::Float | Ty::Bool | Ty::Str | Ty::Markup | Ty::Json | Ty::Tensor(..) | Ty::Moment => true,
             Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => self.ty_encodes(i, seen),
             Ty::Record(n) | Ty::OptRecord(n) => self.record_is(n, &|e, t, seen| e.ty_encodes(t, seen), seen),
             _ => false,

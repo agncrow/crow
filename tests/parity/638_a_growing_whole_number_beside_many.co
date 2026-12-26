@@ -1,0 +1,58 @@
+--- An int that may grow past 64 bits — one read from text, a running
+--- product — beside a column, a list, a vector or a matrix: compared with
+--- each of their numbers, exactly, and in arithmetic with them as its
+--- nearest float. Interpreted each answered; compiled none was built
+--- (`f.n gt int['1']`: E0308), nor was a column compared with a list of
+--- such ints, of results, of parsed values or of moments.
+use frame
+use math
+limit = int['2']
+f = frame.new[n = [1, 2, 3], x = [0.5, 2.0, 3.5]]
+log[f[f.n gt limit].n, f[f.x gte limit].x, f[limit gt f.n].n]
+log[f.n eq limit, f.n ne limit, limit eq f.x]
+log[f.n * limit, f.n + limit, f.x - limit, limit - f.x, f.n / limit]
+v = [1.5, 2.0, 4.0]
+w = [1, 2, 4]
+log[v gt limit, v * limit, v + limit, limit - v, limit / v, v .^ limit]
+log[w eq limit, w lt limit, w * limit, limit - w]
+t = [[1.0, 2.0], [3.0, 4.0]]
+log[t gt limit, t * limit, limit - t, t / limit, limit lte t]
+
+products = []
+p = 1
+for i in range[1, 25]
+    p = p * i
+    products = push[products, p]
+log[len[products[products gt 1000]], products[products eq 6], products[-1]]
+log[products[products gt products[20]]]
+big = 2 ^ 70
+near = push[push[push[[], big], big + 1], big - 1]
+log[near eq big, near gt big, near lte big, big lt near]
+log[f.n lt big, f.x gt big, f.n eq big, big gt f.n]
+log[big in near, (big + 2) in near]
+
+--- columns compared whole
+three = push[push[push[[], int['1']], int['2']], int['3']]
+log[f.n eq three, three eq f.n, f.n ne three]
+words = for s in ['1', '2', 'x']
+    int[s]
+log[f.n eq words, words ne f.n]
+j = json['{"ids": [1, 2, 3], "names": ["a", "b"], "mixed": [1, "b", null]}']
+ids = for x in j.ids
+    x
+names = for x in j.names
+    x
+mixed = for x in j.mixed
+    x
+log[f.n eq ids, ids eq f.n, f.x eq ids, ids eq [1, 2, 3], [1, 2, 3] eq ids, ids ne [1, 2, 4]]
+log[names eq ['a', 'b'], ids eq names, mixed eq mixed, f.n eq mixed]
+halves = push[push[push[[], 1.0], 2.0], 3.0]
+log[ids eq halves, halves eq ids]
+
+fn at[text]
+    m = moment[text]
+    if not m.ok
+        return moment[0]
+    return m
+g = frame.new[t = [at['2026-01-02'], at['2026-01-03']]]
+log[g.t eq [at['2026-01-02'], at['2026-01-03']], [at['2026-01-02'], at['2026-01-04']] eq g.t]

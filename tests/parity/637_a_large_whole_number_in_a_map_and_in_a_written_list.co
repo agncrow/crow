@@ -1,0 +1,35 @@
+--- An int past 64 bits read from a map with a dot, `m.total`, is the int the
+--- key holds, as `m['total']` is: both modes had stopped, `a whole number
+--- past 64 bits where an int is held in 64 bits`. And a list written down
+--- that holds a numeral or a power past 64 bits, through a variable or a
+--- parameter as well, is a list of ints that keeps every digit (spec,
+--- Numbers That Keep Every Digit): `b = 2 ^ 63`, `[b, 1]` had stopped where
+--- `[2 ^ 63, 1]` answered.
+m = map[total = 1, runs = 0]
+for i in range[1, 31]
+    m['total'] = m['total'] * i
+    m['runs'] = m['runs'] + 1
+log[m.total, m['total'], m.runs]
+log[m.total eq m['total'], m.total % 1000007, m.total / 3]
+
+fn totals[xs]
+    seen = map[sum = 0, product = 1]
+    for x in xs
+        seen['sum'] = seen['sum'] + x
+        seen['product'] = seen['product'] * x
+    return seen.product - seen.sum
+
+log[totals[range[1, 26]]]
+
+b = 2 ^ 63
+log[[b, 1], [1, b], len[[b, b]]]
+fn both[n]
+    return [n, n + 1]
+log[both[2 ^ 63]]
+c = 100000000000000000000
+log[[c, 0 - c]]
+
+--- (kept a vector where nothing written is past them)
+small = 2 ^ 10
+v = [small, 1]
+log[v * 2.0]

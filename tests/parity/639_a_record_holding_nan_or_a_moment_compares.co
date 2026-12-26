@@ -1,0 +1,24 @@
+--- A record compares field by field, and NaN and a value that failed are
+--- equal to nothing: interpreted, a record holding either had equalled
+--- itself (`p eq p`), where compiled it did not. A record holding a moment
+--- compares by instant and encodes as its text: compiled neither was built
+--- (E0369, E0599).
+struct P[x]
+struct Pair[a, b]
+struct Read[n, text]
+struct Visit[at, name]
+p = P[float['nan']]
+q = P[1.5]
+log[p eq p, p ne p, q eq q, q ne q]
+failed = Read[int['x'], 'x']
+log[failed eq failed, Read[int['1'], 'x'] eq Read[int['1'], 'x']]
+nested = Pair[p, 1]
+log[nested eq nested, [p] eq [p], map[k = p] eq map[k = p]]
+
+v = Visit[moment[0], 'first']
+w = Visit[moment[0], 'first']
+z = Visit[moment[60], 'first']
+log[v eq w, v eq z, v ne z, encode[v]]
+log[encode[[v, z]], encode[map[last = z]]]
+visits = [v, z]
+log[z in visits, Visit[moment[1], 'first'] in visits]

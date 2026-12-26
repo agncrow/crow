@@ -306,6 +306,15 @@ pub fn whole(digits: &str) -> Int {
     Int::parse(digits).unwrap_or_default()
 }
 
+/// A growing int written into a vector of whole numbers: held exactly to
+/// 2^53, stopped past it, as a 64-bit one is (`core::whole_in_vector`).
+pub fn whole_in_vector(n: &Int) -> Result<f64, String> {
+    match n.to_i64() {
+        Some(n) => crate::core::whole_in_vector(n),
+        None => Err(crate::core::past_vector(n.brief())),
+    }
+}
+
 /// The refusal of a whole number past 64 bits where 64 bits are taken, in
 /// one wording for both modes.
 pub fn past_64_bits(who: &str, number: &str) -> String {

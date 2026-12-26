@@ -86,6 +86,8 @@ pub enum Cell<'a> {
     /// A whole number: with another it compares exactly, with a float as
     /// one.
     Int(i64),
+    /// A whole number past 64 bits, compared as one within them is.
+    Big(&'a crate::int::IBig),
     Text(&'a str),
     Bool(bool),
     /// A moment, by its instant in milliseconds.
@@ -98,7 +100,7 @@ impl Cell<'_> {
     /// What it is, as a reason names it.
     pub fn kind(&self) -> &'static str {
         match self {
-            Cell::Number(_) | Cell::Int(_) => "a number",
+            Cell::Number(_) | Cell::Int(_) | Cell::Big(_) => "a number",
             Cell::Text(_) => "text",
             Cell::Bool(_) => "a bool",
             Cell::Moment(_) => "a moment",
@@ -110,7 +112,7 @@ impl Cell<'_> {
     /// numbers, text, bools — and an order only of numbers or of text.
     fn compares_with(&self, other: &Cell, cmp: Cmp) -> bool {
         match (self, other) {
-            (Cell::Number(_) | Cell::Int(_), Cell::Number(_) | Cell::Int(_)) | (Cell::Text(_), Cell::Text(_)) | (Cell::Moment(_), Cell::Moment(_)) => true,
+            (Cell::Number(_) | Cell::Int(_) | Cell::Big(_), Cell::Number(_) | Cell::Int(_) | Cell::Big(_)) | (Cell::Text(_), Cell::Text(_)) | (Cell::Moment(_), Cell::Moment(_)) => true,
             (Cell::Bool(_), Cell::Bool(_)) => !cmp.orders(),
             _ => false,
         }
@@ -126,6 +128,15 @@ impl<'a> From<&'a crate::moments::Moment> for Cell<'a> {
 impl<'a> From<&'a i64> for Cell<'a> {
     fn from(n: &'a i64) -> Self {
         Cell::Int(*n)
+    }
+}
+
+impl<'a> From<&'a crate::int::Int> for Cell<'a> {
+    fn from(n: &'a crate::int::Int) -> Self {
+        match n {
+            crate::int::Int::Small(n) => Cell::Int(*n),
+            crate::int::Int::Big(b) => Cell::Big(b),
+        }
     }
 }
 
@@ -167,6 +178,12 @@ impl AsCell for crate::moments::Moment {
 impl AsCell for i64 {
     fn as_cell(&self) -> Cell<'_> {
         Cell::Int(*self)
+    }
+}
+
+impl AsCell for crate::int::Int {
+    fn as_cell(&self) -> Cell<'_> {
+        Cell::from(self)
     }
 }
 
@@ -214,11 +231,22 @@ fn decide(cmp: Cmp, cell: Cell, present: bool, value: Cell) -> bool {
             (Cell::Int(a), Cell::Int(b)) => Some(a.cmp(&b)),
             (Cell::Int(a), Cell::Number(b)) => (a as f64).partial_cmp(&b),
             (Cell::Number(a), Cell::Int(b)) => a.partial_cmp(&(b as f64)),
+            (Cell::Big(a), Cell::Big(b)) => Some(a.cmp(b)),
+            (Cell::Big(a), Cell::Int(_)) => Some(past(a)),
+            (Cell::Int(_), Cell::Big(b)) => Some(past(b).reverse()),
+            (Cell::Big(a), Cell::Number(b)) => a.to_f64().value().partial_cmp(&b),
+            (Cell::Number(a), Cell::Big(b)) => a.partial_cmp(&b.to_f64().value()),
             (Cell::Text(a), Cell::Text(b)) => Some(a.cmp(b)),
             (Cell::Bool(a), Cell::Bool(b)) => Some(a.cmp(&b)),
             (Cell::Moment(a), Cell::Moment(b)) => Some(a.cmp(&b)),
             _ => None,
         })
+}
+
+/// A whole number past 64 bits beside any within them: above all of them,
+/// or below.
+fn past(n: &crate::int::IBig) -> Ordering {
+    if *n < crate::int::IBig::from(0) { Ordering::Less } else { Ordering::Greater }
 }
 
 /// The reason a comparison of two kinds has no answer — the words the
@@ -288,7 +316,7 @@ fn number_order(a: &serde_json::Number, b: &serde_json::Number) -> Option<Orderi
 /// Whether two JSON values are equal as the Crow values they are read as:
 /// numbers by value (`[1]` and `[1.0]` had not been equal, where `1` and
 /// `1.0` were), a list item by item, a map entry by entry.
-fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+pub fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value as J;
     match (a, b) {
         (J::Number(x), J::Number(y)) => number_order(x, y) == Some(Ordering::Equal),
@@ -366,6 +394,36 @@ impl CrowColumn {
         Ok(eq != (cmp == Cmp::Ne))
     }
 
+    /// `eq` or `ne` of the column and a list whose items can fail, whole:
+    /// `item` answers the one at a position, none where it failed, which
+    /// equals nothing, as a missing cell does.
+    pub fn whole_items<'a>(&self, cmp: Cmp, len: usize, item: impl Fn(usize) -> Option<Cell<'a>>) -> Result<bool, String> {
+        if self.len() != len {
+            return Ok(cmp == Cmp::Ne);
+        }
+        if len > 0
+            && let Some(first) = item(0)
+        {
+            holds(cmp, self.cell(0), false, first)?;
+        }
+        let eq = (0..len).all(|i| item(i).is_some_and(|x| decide(Cmp::Eq, self.cell(i), self.valid[i], x)));
+        Ok(eq != (cmp == Cmp::Ne))
+    }
+
+    /// `eq` or `ne` of the column and a list of parsed values, whole: each
+    /// cell with the item's own kind, which shows only as the program runs,
+    /// so one of another kind is unequal and no reason to stop. A moment is
+    /// the text it encodes as.
+    pub fn whole_parsed(&self, cmp: Cmp, items: &[serde_json::Value]) -> bool {
+        let equal = |i: usize, x: &serde_json::Value| match (self.data.as_ref(), json_cell(x)) {
+            (_, None) => false,
+            (Column::DateTime(ms, off), Some(Cell::Text(t))) => self.valid[i] && crate::frame::format_datetime(ms[i], off[i]) == t,
+            (_, Some(y)) => decide(Cmp::Eq, self.cell(i), self.valid[i], y),
+        };
+        let eq = self.len() == items.len() && items.iter().enumerate().all(|(i, x)| equal(i, x));
+        eq != (cmp == Cmp::Ne)
+    }
+
     /// `eq` or `ne` of the column and a tensor, whole: a vector's numbers,
     /// each a cell's partner (a matrix's items are rows, which no cell
     /// equals).
@@ -403,6 +461,13 @@ fn leaf(col: &Column, valid: &crate::frame::Validity, cmp: Cmp, value: Cell, sta
         (Column::Float(v), Cell::Number(y)) => numbers(&v[rows], valid, cmp, y, out),
         (Column::Float(v), Cell::Int(y)) => numbers(&v[rows], valid, cmp, y as f64, out),
         (Column::Int(v), Cell::Int(y)) => numbers(&v[rows], valid, cmp, y, out),
+        (Column::Float(v), Cell::Big(y)) => numbers(&v[rows], valid, cmp, y.to_f64().value(), out),
+        (Column::Int(_), Cell::Big(y)) => {
+            let every = cmp.of(Some(past(y).reverse()));
+            for (o, &ok) in out.iter_mut().zip(valid) {
+                *o = ok && every;
+            }
+        }
         (Column::Int(v), Cell::Number(y)) => {
             let xs: Vec<f64> = v[rows].iter().map(|&x| x as f64).collect();
             numbers(&xs, valid, cmp, y, out)
