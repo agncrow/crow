@@ -387,10 +387,39 @@ pub fn find(s: &str, pattern: &str) -> Result<Option<Vec<String>>, String> {
     }))
 }
 
+/// A replacement as the regex crate reads one, a group's number ended
+/// where its digits end: `$1x` is the first group and an `x`, which the
+/// crate takes for a group named `1x` — one no pattern can have — and
+/// writes nothing for.
+pub(crate) fn groups_told(replacement: &str) -> std::borrow::Cow<'_, str> {
+    if !replacement.contains('$') {
+        return std::borrow::Cow::Borrowed(replacement);
+    }
+    let mut out = String::with_capacity(replacement.len() + 8);
+    let mut rest = replacement;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            // (a sign written twice is the sign)
+            out.push('$');
+            rest = after;
+            continue;
+        }
+        let (digits, after) = rest.split_at(rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len());
+        if !digits.is_empty() {
+            out.push_str(&format!("{{{}}}", digits));
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// `sub[text, pattern, replacement]`: every match replaced; `$1` in the
 /// replacement is the first group.
 pub fn sub(s: &str, pattern: &str, replacement: &str) -> Result<String, String> {
-    Ok(compile(pattern)?.replace_all(s, replacement).to_string())
+    Ok(compile(pattern)?.replace_all(s, &*groups_told(replacement)).to_string())
 }
 
 /// `len[sub[s, pattern, replacement]]` without the text `sub` would make:
@@ -400,6 +429,7 @@ pub fn sub(s: &str, pattern: &str, replacement: &str) -> Result<String, String> 
 /// once on the cores.
 pub fn sub_len(s: &str, pattern: &str, replacement: &str) -> Result<i64, String> {
     let re = compile(pattern)?;
+    let replacement = &*groups_told(replacement);
     let mut n = len_known(s, &Known::new());
     if !replacement.contains('$') {
         let r = replacement.chars().count() as i64;
@@ -748,5 +778,27 @@ mod tests {
         assert_eq!(decode_as("%FF", "url").unwrap_err(), "'%FF' decodes to bytes that are not text (UTF-8)");
         assert_eq!(encode_as("x", "hex").unwrap_err(), "encode[] knows no scheme 'hex' — base64 or url");
         assert_eq!(decode_as("x", "rot13").unwrap_err(), "decode[] knows no scheme 'rot13' — base64 or url");
+    }
+
+    /// `$1` is the first group whatever follows it: `$1x` had been read as a
+    /// group named `1x`, which no pattern has, and written nothing; a name
+    /// keeps its letters, `${1}` its marks and `$$` the sign
+    #[test]
+    fn a_groups_number_ends_where_its_digits_do() {
+        let of = |r: &str| super::sub("a1b2", "(?P<l>[a-z])([0-9])", r).unwrap();
+        assert_eq!(of("$2x$1"), "1xa2xb");
+        assert_eq!(of("$2_"), "1_2_");
+        assert_eq!(of("${2}x"), "1x2x");
+        assert_eq!(of("$l-$2"), "a-1b-2");
+        assert_eq!(of("$$2x"), "$2x$2x");
+        assert_eq!(of("$$$2x"), "$1x$2x");
+        assert_eq!(of("$2$1"), "1a2b");
+        assert_eq!(of("$x"), "");
+        for r in ["$2x$1", "$2_", "${2}x", "$$2x", "$l"] {
+            assert_eq!(super::sub_len("a1b2", "(?P<l>[a-z])([0-9])", r).unwrap(), of(r).chars().count() as i64, "{}", r);
+        }
+        let c = crate::frame::CrowColumn { data: std::sync::Arc::new(crate::frame::Column::strs(vec!["a1".into(), "b2".into()])), valid: std::sync::Arc::new(crate::frame::Validity::all(2)) };
+        let subbed = crate::verbs::sub_column(&c, "([a-z])([0-9])", "$2x$1").unwrap();
+        assert_eq!(subbed.data.as_ref(), &crate::frame::Column::strs(vec!["1xa".into(), "2xb".into()]));
     }
 }

@@ -1796,7 +1796,7 @@ A scheme neither knows is refused before the program runs when the call writes i
 |----------|-------------|
 | `matches[s, pattern]` | Check if string matches regex pattern (returns bool); an invalid pattern is an error value of kind `'regex'` |
 | `find[s, pattern]` | The first match, as a record whose `groups` holds the whole match followed by each capture group. No match is an error value (`.ok` false, reason `no match`), as `find[arr, pred]` answers; an invalid pattern is one with kind `'regex'` |
-| `sub[s, pattern, replacement]` | Replace all regex matches with replacement string; an invalid pattern is an error value of kind `'regex'`. `len[sub[s, pattern, replacement]]` of text is counted without the text it would make — the characters of `s`, less each match's, plus each replacement's — in both modes (regex-redux counted nine patterns of a 50 MB sequence so, each count a 50 MB copy) |
+| `sub[s, pattern, replacement]` | Replace all regex matches with replacement string, in which `$1` is the match's first group (`$0` the whole of it), `$name` or `${name}` a group by its name, and `$$` a dollar sign; an invalid pattern is an error value of kind `'regex'`. `len[sub[s, pattern, replacement]]` of text is counted without the text it would make — the characters of `s`, less each match's, plus each replacement's — in both modes (regex-redux counted nine patterns of a 50 MB sequence so, each count a 50 MB copy) |
 
 ```
 matches['hello', '[a-z]+']       --- true

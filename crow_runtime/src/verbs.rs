@@ -1236,6 +1236,7 @@ pub fn replace_column(c: &CrowColumn, old: &str, new: &str) -> Result<CrowColumn
 /// no pattern is the reason (a cell cannot carry it).
 pub fn sub_column(c: &CrowColumn, pattern: &str, replacement: &str) -> Result<CrowColumn, String> {
     let re = crate::text::compile(pattern)?;
+    let replacement = &*crate::text::groups_told(replacement);
     mapped("sub", c, |cell| re.replace_all(cell, replacement).to_string())
 }
 
