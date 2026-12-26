@@ -240,7 +240,7 @@ pub fn to_html(md: &str) -> String {
     // through the whole page)
     let mut buf: Vec<Event> = Vec::new();
     let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut events = Parser::new_ext(md, opts).peekable();
+    let mut events = Parser::new_ext(md, opts).map(page_link).peekable();
     while let Some(ev) = events.next() {
         match ev {
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -291,25 +291,24 @@ pub fn to_html(md: &str) -> String {
                         other => inner.push(other),
                     }
                 }
-                let mut id = slug(&text);
-                let base = id.clone();
+                let base = match slug(&text) {
+                    s if s.is_empty() => "section".to_string(),
+                    s => s,
+                };
+                let mut id = base.clone();
                 let mut n = 1;
                 while !ids.insert(id.clone()) {
                     id = format!("{}-{}", base, n);
                     n += 1;
                 }
                 let tag = heading_tag(level);
-                buf.push(Event::Html(format!("<{} id=\"{}\"><a class=\"anchor\" href=\"#{}\">", tag, id, id).into()));
+                // (a link holds no link: a heading with one of its own is
+                // reached by its id alone)
+                let own = inner.iter().any(|e| matches!(e, Event::Start(Tag::Link { .. }) | Event::FootnoteReference(_)));
+                let (open, close) = if own { (String::new(), "") } else { (format!("<a class=\"anchor\" href=\"#{}\">", id), "</a>") };
+                buf.push(Event::Html(format!("<{} id=\"{}\">{}", tag, id, open).into()));
                 buf.append(&mut inner);
-                buf.push(Event::Html(format!("</a></{}>\n", tag).into()));
-            }
-            Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
-                let dest = if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
-                    dest_url.to_string()
-                } else {
-                    html_path(&dest_url)
-                };
-                buf.push(Event::Start(Tag::Link { link_type, dest_url: dest.into(), title, id }));
+                buf.push(Event::Html(format!("{}</{}>\n", close, tag).into()));
             }
             other => buf.push(other),
         }
@@ -319,6 +318,17 @@ pub fn to_html(md: &str) -> String {
     // markup, not text: a view passes a string that starts and ends with
     // a tag straight through, so the page ends on its last tag
     out.trim_end().to_string()
+}
+
+/// A link to a chapter of the site points at its page, in a heading as in
+/// a paragraph.
+fn page_link(ev: Event) -> Event {
+    match ev {
+        Event::Start(Tag::Link { link_type, dest_url, title, id }) if !(dest_url.starts_with("http://") || dest_url.starts_with("https://")) => {
+            Event::Start(Tag::Link { link_type, dest_url: html_path(&dest_url).into(), title, id })
+        }
+        other => other,
+    }
 }
 
 fn heading_tag(level: HeadingLevel) -> &'static str {
@@ -787,6 +797,17 @@ mod tests {
             assert!(h.contains(&format!("<a href=\"#{}\">{}</a></sup>", name, n)), "the note {} is {}: {}", name, n, h);
             assert!(h.contains(&format!("id=\"{}\"><sup class=\"footnote-definition-label\">{}</sup>", name, n)), "and so is its text: {}", h);
         }
+    }
+
+    /// A heading's own link works: it went to the `.md` file, inside the
+    /// heading's anchor, where a browser takes a link out of a link. A
+    /// heading of signs alone has an id all the same.
+    #[test]
+    fn a_heading_keeps_its_link_and_has_an_id() {
+        let h = to_html("## See [the next](next.md#top) page\n\n## `a` *b*\n\n## !!!\n\n## ???\n");
+        assert!(h.contains("<h2 id=\"see-the-next-page\">See <a href=\"next.html#top\">the next</a> page</h2>"), "{}", h);
+        assert!(h.contains("<h2 id=\"a-b\"><a class=\"anchor\" href=\"#a-b\"><code>a</code> <em>b</em></a></h2>"), "{}", h);
+        assert!(h.contains("<h2 id=\"section\"><a class=\"anchor\" href=\"#section\">!!!</a></h2>\n<h2 id=\"section-1\">"), "{}", h);
     }
 
     #[test]
