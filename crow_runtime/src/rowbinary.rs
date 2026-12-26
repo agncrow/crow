@@ -31,6 +31,12 @@ enum Ty {
     Nullable(Box<Ty>), Array(Box<Ty>),
 }
 
+/// A scale its type can have, up to `most` digits: ten to one past it (an
+/// answer damaged on its way) had stopped the program.
+fn scale_of(text: &str, most: u32) -> Option<u32> {
+    text.trim().parse().ok().filter(|scale| *scale <= most)
+}
+
 fn parse_type(s: &str) -> Result<Ty, String> {
     let s = s.trim();
     let inner = |prefix: &str| s.strip_prefix(prefix).and_then(|r| r.strip_suffix(')'));
@@ -40,19 +46,19 @@ fn parse_type(s: &str) -> Result<Ty, String> {
     if let Some(n) = inner("FixedString(") { return Ok(Ty::Fixed(n.trim().parse().map_err(|_| format!("FixedString size: {}", n))?)); }
     if s.starts_with("DateTime64(") {
         let args = inner("DateTime64(").unwrap_or("");
-        let scale = args.split(',').next().unwrap_or("3").trim().parse().map_err(|_| format!("DateTime64 scale: {}", args))?;
+        let scale = scale_of(args.split(',').next().unwrap_or("3"), 9).ok_or_else(|| format!("DateTime64 scale: {}", args))?;
         return Ok(Ty::DateTime64(scale));
     }
     if s == "DateTime" || s.starts_with("DateTime(") { return Ok(Ty::DateTime); }
     if let Some(args) = inner("Decimal(") {
         let mut it = args.split(',');
         let p: u32 = it.next().unwrap_or("").trim().parse().map_err(|_| format!("Decimal precision: {}", args))?;
-        let sc: u32 = it.next().unwrap_or("").trim().parse().map_err(|_| format!("Decimal scale: {}", args))?;
+        let sc = scale_of(it.next().unwrap_or(""), 76).ok_or_else(|| format!("Decimal scale: {}", args))?;
         let width = if p <= 9 { 4 } else if p <= 18 { 8 } else if p <= 38 { 16 } else { 32 };
         return Ok(Ty::Decimal(width, sc));
     }
     for (name, width) in [("Decimal32(", 4), ("Decimal64(", 8), ("Decimal128(", 16), ("Decimal256(", 32)] {
-        if let Some(sc) = inner(name) { return Ok(Ty::Decimal(width, sc.trim().parse().map_err(|_| format!("Decimal scale: {}", sc))?)); }
+        if let Some(sc) = inner(name) { return Ok(Ty::Decimal(width, scale_of(sc, 76).ok_or_else(|| format!("Decimal scale: {}", sc))?)); }
     }
     if s.starts_with("Enum8(") || s.starts_with("Enum16(") {
         let body = s.splitn(2, '(').nth(1).and_then(|r| r.strip_suffix(')')).unwrap_or("");
@@ -174,9 +180,10 @@ fn push_cell(r: &mut Reader, t: &Ty, col: &mut Col, valid: &mut Vec<bool>) -> Re
         (Ty::Date32, Col::DateTime(v)) => v.push(i32::from_le_bytes(r.le()?) as i64 * 86_400_000),
         (Ty::DateTime, Col::DateTime(v)) => v.push(u32::from_le_bytes(r.le()?) as i64 * 1000),
         (Ty::DateTime64(scale), Col::DateTime(v)) => {
+            // (to the millisecond it is in, before 1970 too)
             let ticks = i64::from_le_bytes(r.le()?);
-            let ms = if *scale >= 3 { ticks / 10i64.pow(scale - 3) } else { ticks * 10i64.pow(3 - scale) };
-            v.push(ms)
+            let ms = if *scale >= 3 { Some(ticks.div_euclid(10i64.pow(scale - 3))) } else { ticks.checked_mul(10i64.pow(3 - scale)) };
+            v.push(ms.ok_or_else(|| format!("{} is no time a DateTime64({}) holds", ticks, scale))?)
         }
         (Ty::Bool, Col::Bool(v)) => v.push(r.take(1)?[0] != 0),
         (Ty::Enum8(names), Col::Str(v)) => { let k = r.take(1)?[0] as i8 as i64; v.push(&names.iter().find(|(n, _)| *n == k).map(|(_, s)| s.clone()).unwrap_or_else(|| k.to_string())) }
@@ -242,7 +249,7 @@ fn big_decimal_float(raw: &crate::int::IBig, scale: u32) -> f64 {
     text.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// An array's item, as text: numbers and strings
+/// An array's item, as text: numbers, and strings and moments in quotes
 fn scalar_text(r: &mut Reader, t: &Ty) -> Result<String, String> {
     let mut col = col_of(t, 1);
     let mut valid = Vec::new();
@@ -253,7 +260,7 @@ fn scalar_text(r: &mut Reader, t: &Ty) -> Result<String, String> {
         Col::Float(v) => v[0].to_string(),
         Col::Str(v) => format!("'{}'", v.first().unwrap_or_default()),
         Col::Bool(v) => v[0].to_string(),
-        Col::DateTime(v) => v[0].to_string(),
+        Col::DateTime(v) => format!("'{}'", crate::frame::format_datetime(v[0], 0)),
     })
 }
 
@@ -287,8 +294,13 @@ fn decode(b: &[u8]) -> Result<(Vec<String>, Vec<Col>, Vec<Vec<bool>>), String> {
     let mut cols: Vec<Col> = types.iter().map(|t| col_of(t, guess)).collect();
     let mut valids: Vec<Vec<bool>> = (0..n).map(|_| Vec::with_capacity(guess)).collect();
     while r.i < b.len() {
+        let from = r.i;
         for c in 0..n {
             push_cell(&mut r, &types[c], &mut cols[c], &mut valids[c]).map_err(|e| if e.contains("past an int cell") { format!("column '{}': {}", names[c], e) } else { e })?;
+        }
+        // (rows of no columns had been read without end)
+        if r.i == from {
+            return Err(format!("a row of no bytes at byte {}", from));
         }
     }
     Ok((names, cols, valids))
@@ -402,8 +414,16 @@ fn decimal_raw(text: &str, scale: u32) -> Option<crate::int::IBig> {
         return None;
     }
     let digits: IBig = format!("0{}{}", int, frac).parse().ok()?;
-    // the value is digits * 10^shift at the scale
-    let shift = exp - frac.len() as i64 + scale as i64;
+    // the value is digits * 10^shift at the scale: nothing left of them far
+    // below it, and past any decimal's 76 digits far above (ten to a billion,
+    // written out, had taken all the memory there was)
+    let shift = exp.saturating_sub(frac.len() as i64).saturating_add(i64::from(scale));
+    if digits == IBig::from(0u8) || shift < -((int.len() + frac.len()) as i64) {
+        return Some(IBig::from(0u8));
+    }
+    if shift > 76 {
+        return None;
+    }
     let ten = |k: u64| IBig::from(10u8).pow(k as usize);
     let raw = if shift >= 0 {
         digits * ten(shift as u64)
@@ -557,6 +577,10 @@ fn put_missing(out: &mut Vec<u8>, t: &Ty, column: &str) -> Result<(), String> {
             Ok(())
         }
         Ty::Str | Ty::Fixed(_) | Ty::Uuid | Ty::Ipv4 | Ty::Ipv6 | Ty::Enum8(_) | Ty::Enum16(_) => put_cell(out, t, &Cell::Str(match t { Ty::Uuid => "00000000-0000-0000-0000-000000000000", Ty::Ipv4 => "0.0.0.0", Ty::Ipv6 => "::", Ty::Enum8(n) | Ty::Enum16(n) => n.first().map_or("", |(_, s)| s.as_str()), _ => "" }), column),
+        Ty::Array(_) => {
+            put_leb(out, 0);
+            Ok(())
+        }
         other => put_cell(out, other, &Cell::Int(0), column),
     }
 }
@@ -781,5 +805,67 @@ mod tests {
         assert_eq!(back, f);
         assert!(matches!(back.data[0].as_ref(), Column::Str(t) if t.dictionary().is_some_and(|(_, v)| v.len() == 3)));
         assert!(matches!(back.data[1].as_ref(), Column::Str(t) if t.dictionary().is_none()));
+    }
+
+    /// The bytes a header, a row and a cell hold, for the tests below
+    fn answer(types: &[&str], rows: &[u8]) -> Vec<u8> {
+        let mut b = vec![types.len() as u8];
+        for i in 0..types.len() {
+            b.extend_from_slice(&[2, b'c', b'0' + i as u8]);
+        }
+        for t in types {
+            b.push(t.len() as u8);
+            b.extend_from_slice(t.as_bytes());
+        }
+        b.extend_from_slice(rows);
+        b
+    }
+
+    /// What `f` answers, or a failure where it takes more than ten seconds
+    fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(f()));
+        told.recv_timeout(std::time::Duration::from_secs(10)).expect("an answer in time")
+    }
+
+    /// An answer damaged on its way is refused: rows of no columns, or of a
+    /// text of no bytes, had been read without end, and a scale no type has
+    /// had stopped the program
+    #[test]
+    fn an_answer_whose_rows_take_no_bytes_is_refused() {
+        let told = |bytes: Vec<u8>| in_time(move || frame_of_rowbinary(&bytes).err());
+        assert_eq!(told(vec![0, 1]), Some("a row of no bytes at byte 1".to_string()));
+        assert_eq!(told(answer(&["FixedString(0)"], &[1])), Some("a row of no bytes at byte 19".to_string()));
+        assert_eq!(told(answer(&["DateTime64(200)"], &[0; 8])), Some("DateTime64 scale: 200".to_string()));
+        assert_eq!(told(answer(&["Decimal(9, 4000000000)"], &[1, 0, 0, 0])), Some("Decimal scale: 9, 4000000000".to_string()));
+        assert!(told(answer(&["DateTime64(0)"], &i64::MAX.to_le_bytes())).is_some());
+        assert_eq!(frame_of_rowbinary(&[0]).map(|f| f.nrows()), Ok(0));
+    }
+
+    /// A time before 1970 reads to the millisecond it is in, as text of it
+    /// does (its fraction had been cut toward 1970), and an array's dates
+    /// show as dates (they had shown as milliseconds)
+    #[test]
+    fn a_time_before_1970_is_read_as_its_text_is() {
+        let f = frame_of_rowbinary(&answer(&["DateTime64(6)", "Array(Date)"], &[&(-1i64).to_le_bytes()[..], &[2, 1, 0, 2, 0]].concat())).unwrap();
+        assert_eq!(crate::frame::parse_datetime("1969-12-31T23:59:59.999999").map(|(ms, _)| ms), Some(-1));
+        assert!(matches!(f.data[0].as_ref(), Column::DateTime(v, _) if v == &[-1]), "{:?}", f.data[0]);
+        assert!(matches!(f.data[1].as_ref(), Column::Str(v) if &v[0] == "['1970-01-02', '1970-01-03']"), "{:?}", f.data[1]);
+    }
+
+    /// A missing vector is an empty array, the nothing an `Array` has (the
+    /// whole frame had been refused), and a decimal's text with an exponent
+    /// past any decimal's digits is refused at once (ten to it had been
+    /// written out in full)
+    #[test]
+    fn a_missing_vector_and_a_decimal_far_out_are_written() {
+        let v = CrowFrame::new(vec!["e".into()], vec![Column::Vectors(2, vec![1.0, 2.0, 0.0, 0.0])], vec![vec![true, false]]);
+        assert_eq!(rowbinary_of_frame(&v, &["Array(UInt8)".to_string()]).unwrap(), vec![2, 1, 2, 0]);
+        let raw = |t: &'static str, scale: u32| in_time(move || decimal_raw(t, scale).map(|n| n.to_string()));
+        assert_eq!((raw("1e999999999", 2), raw("-1e9223372036854775807", 2)), (None, None));
+        for zero in ["1e-999999999", "0e999999999", "7e-9223372036854775808", "0.004"] {
+            assert_eq!(raw(zero, 2).as_deref(), Some("0"), "{}", zero);
+        }
+        assert_eq!((raw("0.005", 2), raw("-12.345", 2), raw("1e60", 2)), (Some("1".into()), Some("-1235".into()), Some(format!("1{}", "0".repeat(62)))));
     }
 }
