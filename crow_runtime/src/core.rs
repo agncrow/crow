@@ -833,8 +833,10 @@ pub fn sleep_secs(s: f64) -> Result<(), String> {
     if s.is_nan() || s < 0.0 || s.is_infinite() {
         return Err(format!("sleep[] takes a time that is not negative (got {})", s));
     }
+    // (one longer than there is a clock for had stopped in Rust's words)
+    let long = std::time::Duration::try_from_secs_f64(s).map_err(|_| format!("sleep[] takes fewer seconds than 2 ^ 64 (got {})", s))?;
     crate::display::flush_output();
-    std::thread::sleep(std::time::Duration::from_secs_f64(s));
+    std::thread::sleep(long);
     Ok(())
 }
 
@@ -966,13 +968,33 @@ pub fn read_line(prompt: Option<&str>) -> Result<String, String> {
         // line forever, and a loop reading every line never ended; Rosetta
         // Code, ABC correlation)
         Ok(0) => Err("end of input".to_string()),
-        Ok(_) => Ok(line.trim_end_matches('\n').trim_end_matches('\r').to_string()),
+        Ok(_) => Ok(without_ending(&line).to_string()),
         Err(e) => Err(format!("input error: {}", e)),
     }
 }
 
+/// A line without the ending it was written with, `\n` or `\r\n`, and
+/// nothing else (every `\r` before it had gone too).
+fn without_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_line_loses_its_ending_and_nothing_else() {
+        for (line, text) in [("one\n", "one"), ("one\r\n", "one"), ("one\r\r\n", "one\r"), ("one ", "one "), ("\n", ""), ("one\t\n", "one\t")] {
+            assert_eq!(super::without_ending(line), text, "{:?}", line);
+        }
+    }
+
+    #[test]
+    fn a_sleep_past_the_clock_is_refused_in_crows_words() {
+        assert_eq!(super::sleep_secs(1e300).unwrap_err(), format!("sleep[] takes fewer seconds than 2 ^ 64 (got {})", 1e300));
+        assert!(super::sleep_secs(f64::NAN).is_err() && super::sleep_secs(-1.0).is_err());
+    }
+
     /// The line standing where a program reads an item of a list it never
     /// gives one is never reached; a run that reached it stops, saying the
     /// bug is Crow's (no program can reach it, so no suite runs it).
