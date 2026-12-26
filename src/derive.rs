@@ -91,8 +91,12 @@ pub fn written_facts(fns: &BTreeMap<String, Vec<Stmt>>, facts: &BTreeSet<String>
                     for n in names { if facts.contains(n) { out.insert(n.clone()); } }
                     for v in values { walk_e(v, facts, out); }
                 }
+                // (a field or an item at any depth writes the fact it lies
+                // in: `rows[0].at = 5` writes `rows`; read off a name
+                // alone, a derivation over `rows` was held by the app, and
+                // no session's change moved it)
                 Stmt::FieldAssign { object, value, .. } | Stmt::IndexAssign { object, value, .. } => {
-                    if let Expr::Ident(n) = object { if facts.contains(n) { out.insert(n.clone()); } }
+                    if let Some(n) = written_root(object) && facts.contains(n) { out.insert(n.to_string()); }
                     walk_e(value, facts, out);
                 }
                 Stmt::ExprStmt(e) | Stmt::Return(Some(e)) => walk_e(e, facts, out),
@@ -133,6 +137,16 @@ pub fn written_facts(fns: &BTreeMap<String, Vec<Stmt>>, facts: &BTreeSet<String>
     let mut out = BTreeSet::new();
     for body in fns.values() { walk(body, facts, &mut out); }
     out
+}
+
+/// The name a write's target lies in: `rows` of `rows[0].at`.
+fn written_root(target: &Expr) -> Option<&str> {
+    match target {
+        Expr::Ident(n) => Some(n),
+        Expr::FieldAccess { object, .. } => written_root(object),
+        Expr::Call { callee, .. } => written_root(callee),
+        _ => None,
+    }
 }
 
 /// The names the runtime writes for each session, which no handler
@@ -1769,6 +1783,16 @@ mod tests {
         let fns: BTreeMap<String, Vec<Stmt>> = stmts.iter().filter_map(|s| if let Stmt::FnDecl { name, body, .. } = s { Some((name.clone(), body.clone())) } else { None }).collect();
         let w = written_facts(&fns, &facts);
         assert_eq!(w.iter().cloned().collect::<Vec<_>>(), vec!["note", "qty", "speed", "sym"], "day is only read: a constant");
+    }
+
+    /// A field or an item written at any depth writes the fact it lies in.
+    #[test]
+    fn a_fact_written_inside_is_written() {
+        let src = "struct Size [w]\nstruct Box [size]\nstruct Row [at]\n\ncarton = Box[Size[1]]\nrows = [Row[1]]\ncells = [[1, 2], [3, 4]]\nnames = ['a']\nkept = [Row[1]]\n\nfn alter[]\n    carton.size.w = 7\n    rows[0].at = 5\n    cells[0][1] = 9\n    names[0] = 'z'\n    mine = kept\n    mine[0].at = 2\n";
+        let stmts = crate::build(src).unwrap();
+        let fns: BTreeMap<String, Vec<Stmt>> = stmts.iter().filter_map(|s| if let Stmt::FnDecl { name, body, .. } = s { Some((name.clone(), body.clone())) } else { None }).collect();
+        let w = written_facts(&fns, &fact_names(&stmts));
+        assert_eq!(w.iter().cloned().collect::<Vec<_>>(), vec!["carton", "cells", "names", "rows"], "`kept` is copied, not written");
     }
 
     // ---- phase 3: values followed through locals and parameters ----
