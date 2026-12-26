@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 
 use crate::cell::Cell;
-use crate::frame::{cells_equal, codes, gather_column, merged_keys, order_of, take_rows, take_some_rows, AggFn, Column, CrowColumn, CrowFrame, Roll, Validity};
+use crate::frame::{cells_equal, codes, float_order, gather_column, merged_keys, order_of, take_rows, take_some_rows, AggFn, Column, CrowColumn, CrowFrame, Roll, Validity};
 use crate::frames::Cells;
 use crate::moments::Moment;
 use crate::textcol::{Text, TextBuilder};
@@ -692,14 +692,7 @@ impl CrowFrame {
             Column::Int(v) => keyed(&|i| Some((v[i] as u64) ^ (1 << 63))),
             Column::DateTime(ms, _) => keyed(&|i| Some((ms[i] as u64) ^ (1 << 63))),
             Column::Bool(v) => keyed(&|i| Some(v[i] as u64)),
-            Column::Float(v) => keyed(&|i| {
-                let x = v[i];
-                if x.is_nan() {
-                    return None;
-                }
-                let bits = x.to_bits();
-                Some(if x.is_sign_negative() { !bits } else { bits | (1 << 63) })
-            }),
+            Column::Float(v) => keyed(&|i| float_order(v[i])),
             Column::Str(t) => {
                 let rank = text_ranks(t, valid);
                 keyed(&|i| Some(rank[i]))
@@ -1709,5 +1702,20 @@ mod tests {
         assert!(matches!(column(&mixed, "k").0, Column::Float(v) if v[0] == 1.0 && v[2] == 3.5), "{:?}", column(&mixed, "k").0.dtype_name());
         let mixed = h.join_keys(&f, &["k"], "outer").expect("joined");
         assert!(matches!(column(&mixed, "k").0, Column::Float(v) if v[..2] == [1.0, 3.5]));
+    }
+
+    /// 0 and -0 are one key, as they are equal: in a group, among a
+    /// column's distinct cells, in distinct rows, in a sort of several keys
+    #[test]
+    fn a_negative_zero_is_zero_as_a_key() {
+        let f = frame(&[("k", Column::Float(vec![0.0, -0.0, 1.0]), None), ("v", Column::Int(vec![1, 2, 3]), None), ("one", Column::Int(vec![1; 3]), None)]);
+        let sum = [&["v".to_string(), "sum".to_string()][..]];
+        assert_eq!(column(&crate::frames::group(&f, "k", &sum).expect("a group"), "v_sum").0, Column::Int(vec![3, 3]));
+        assert_eq!(f.unique_col("k").expect("distinct").len(), 2);
+        assert_eq!(f.unique_rows(&["k", "one"]).expect("distinct").nrows(), 2);
+        assert_eq!(column(&f.sort("k", false).expect("sorted"), "v").0, Column::Int(vec![1, 2, 3]));
+        assert_eq!(column(&f.sort("k", true).expect("sorted"), "v").0, Column::Int(vec![3, 1, 2]));
+        assert_eq!(column(&f.sort_keys(&["k", "v"], &[false, false]).expect("sorted"), "v").0, Column::Int(vec![1, 2, 3]));
+        assert_eq!(column(&f.sort_keys(&["k", "v"], &[true, false]).expect("sorted"), "v").0, Column::Int(vec![3, 1, 2]));
     }
 }

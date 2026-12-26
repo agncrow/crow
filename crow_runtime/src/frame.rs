@@ -1307,14 +1307,7 @@ impl CrowFrame {
             Column::Int(v) => keyed(&|i| Some((v[i] as u64) ^ (1 << 63))),
             Column::DateTime(millis, _) => keyed(&|i| Some((millis[i] as u64) ^ (1 << 63))),
             Column::Bool(v) => keyed(&|i| Some(v[i] as u64)),
-            Column::Float(v) => keyed(&|i| {
-                let x = v[i];
-                if x.is_nan() {
-                    return None;
-                }
-                let bits = x.to_bits();
-                Some(if x.is_sign_negative() { !bits } else { bits | (1 << 63) })
-            }),
+            Column::Float(v) => keyed(&|i| float_order(v[i])),
             Column::Str(t) => match t.dictionary() {
                 Some((codes, values)) => {
                     let mut order: Vec<usize> = (0..values.len()).collect();
@@ -1911,7 +1904,8 @@ pub(crate) fn codes(col: &Column, valid: &Validity) -> Vec<u32> {
     }
     match col {
         Column::Int(v) => coded(v.iter().copied(), valid),
-        Column::Float(v) => coded(v.iter().map(|x| x.to_bits()), valid),
+        // (0 and -0 are one key, as they are equal; so is every NaN)
+        Column::Float(v) => coded(v.iter().map(|&x| if x.is_nan() { f64::NAN.to_bits() } else { (x + 0.0).to_bits() }), valid),
         Column::Str(v) => match v.dictionary() {
             // a dictionary column's codes, renumbered in the order the rows
             // first show them, with no hashing
@@ -1941,6 +1935,14 @@ pub(crate) fn codes(col: &Column, valid: &Validity) -> Vec<u32> {
         // (a vector by its numbers' bits: equal vectors share a code)
         Column::Vectors(w, v) => coded((0..col.len()).map(|i| v[i * w..(i + 1) * w].iter().map(|x| (*x + 0.0).to_bits()).collect::<Vec<u64>>()), valid),
     }
+}
+
+/// A float's place in a sort: its bits, packed so that `u64` order is the
+/// numbers' order, 0 and -0 in one place as they are equal; none of a NaN,
+/// which sorts last.
+pub(crate) fn float_order(x: f64) -> Option<u64> {
+    let bits = (x + 0.0).to_bits();
+    (!x.is_nan()).then_some(if bits >> 63 == 1 { !bits } else { bits | (1 << 63) })
 }
 
 /// The named rows of a column, as a column.
