@@ -1,0 +1,23 @@
+--- A statement's parameters are a list, written in the call or held by the
+--- program: a list in a variable, or a function's parameter, binds item by
+--- item in both modes (the compiled program bound it as one value, "row
+--- value misused").
+use db
+
+conn = connect['sqlite://:memory:']
+query[conn, 'CREATE TABLE t (n INTEGER, s TEXT)']
+query[conn, 'INSERT INTO t (n, s) VALUES (?, ?)', [1, 'a']]
+row = ['two', 'words']
+query[conn, 'INSERT INTO t (n, s) VALUES (2, ? || \' \' || ?)', row]
+nums = [1, 2]
+log[query[conn, 'SELECT s FROM t WHERE n = ? OR n = ? ORDER BY n', nums].s]
+
+fn asked[conn, given]
+    return query[conn, 'SELECT n FROM t WHERE s = ? OR s = ? ORDER BY n', given]
+
+log[asked[conn, ['a', 'zz']].n]
+none = []
+log[query[conn, 'SELECT count(*) AS n FROM t', none].n]
+few = ['a']
+short = query[conn, 'SELECT n FROM t WHERE s = ? OR s = ?', few]
+log[short.ok]

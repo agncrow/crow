@@ -138,9 +138,15 @@ impl Emitter {
     fn db_query(&mut self, name: &str, conn: &str, sql: &str, params: &[Expr]) -> String {
         self.needs_serde_json = true;
         let (p, fallible) = self.db_params(params);
+        // (a list the program holds is the parameters, as one written in
+        // the call is: it had been bound as a single one)
+        let given = match params {
+            [list] if !matches!(Emitter::raw(list), Expr::ListLit(..)) => format!("match {} {{ serde_json::Value::Array(_v·) => _v·, _v· => vec![_v·] }}", p),
+            _ => format!("[{}]", p),
+        };
         let body = format!(
-            "{{ match {}.query(&{}, &[{}]) {{ Ok(_f·) => CrowResult {{ ok: true, value: _f·, reason: String::new(), kind: String::new(), trace: vec![], captured: {} }}, Err(_e·) => CrowResult {{ ok: false, value: crow_runtime::frame::CrowFrame::new(vec![], vec![], vec![]), reason: _e·, kind: \"db\".to_string(), trace: vec![], captured: 0.0 }} }} }}",
-            conn, sql, p, STAMP
+            "{{ match {}.query(&{}, &{}) {{ Ok(_f·) => CrowResult {{ ok: true, value: _f·, reason: String::new(), kind: String::new(), trace: vec![], captured: {} }}, Err(_e·) => CrowResult {{ ok: false, value: crow_runtime::frame::CrowFrame::new(vec![], vec![], vec![]), reason: _e·, kind: \"db\".to_string(), trace: vec![], captured: 0.0 }} }} }}",
+            conn, sql, given, STAMP
         );
         self.db_guard(&fallible, "crow_runtime::frame::CrowFrame::new(vec![], vec![], vec![])", body, crate::table::held(name))
     }
@@ -199,9 +205,9 @@ impl Emitter {
         let default = Self::inner(&as_inferred(&ret)).default_rust_value();
         let failed = format!("CrowResult {{ ok: false, value: {}, reason: __e, kind: \"db\".to_string(), trace: vec![], captured: 0.0 }}", default);
         let (judged, kept, refused) = if fallible {
-            ("let __failed = !__v.ok; let __why = __v.reason.clone();", "__v", "if !__v.ok { __v } else { CrowResult { ok: false, value: __v.value, reason: __e, kind: \"db\".to_string(), trace: vec![], captured: 0.0 } }")
+            ("let __failed = !__v.ok; let __why = __v.reason.clone();", "__v", "if !__v.ok { __v } else { CrowResult { ok: false, value: __v.value, reason: format!(\"transaction rolled back: {}\", __e), kind: \"db\".to_string(), trace: vec![], captured: 0.0 } }")
         } else {
-            ("let __failed = false; let __why = String::new();", "CrowResult { ok: true, value: __v, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }", "CrowResult { ok: false, value: __v, reason: __e, kind: \"db\".to_string(), trace: vec![], captured: 0.0 }")
+            ("let __failed = false; let __why = String::new();", "CrowResult { ok: true, value: __v, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }", "CrowResult { ok: false, value: __v, reason: format!(\"transaction rolled back: {}\", __e), kind: \"db\".to_string(), trace: vec![], captured: 0.0 }")
         };
         format!(
             "{{ let __kept = std::cell::RefCell::new(None); let __done = {conn}.transact(&|_tx·| {{ let __v = {f}(_tx·); {judged} *__kept.borrow_mut() = Some(__v); if __failed {{ Err(__why) }} else {{ Ok(()) }} }}); match (__done, __kept.into_inner()) {{ (Ok(()), Some(__v)) => {kept}, (Err(__e), Some(__v)) => {refused}, (Err(__e), None) => {{ let __e = format!(\"transaction rolled back: {{}}\", __e); {failed} }}, (Ok(()), None) => {{ let __e = \"transaction rolled back: the function never ran\".to_string(); {failed} }} }} }}"

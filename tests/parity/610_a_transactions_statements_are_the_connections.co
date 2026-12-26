@@ -1,0 +1,52 @@
+--- What a transaction's function is handed takes every statement the
+--- connection takes, in both modes: a list parameter after IN (the
+--- compiled program sent it as one `?`, a syntax error), a frame's rows,
+--- a description, a transaction inside it, which undone leaves what was
+--- before it. A commit the database refuses undoes all of it, and says so
+--- in the same words (the compiled program had left out that it was undone).
+use db, frame
+
+conn = connect['sqlite://:memory:']
+query[conn, 'CREATE TABLE marks (n INTEGER PRIMARY KEY, s TEXT NOT NULL)']
+
+fn refused[tx]
+    query[tx, 'INSERT INTO marks (n, s) VALUES (?, ?)', [7, 'seven']]
+    return error['not this one', 'marks']
+
+fn kept[tx]
+    query[tx, 'INSERT INTO marks (n, s) VALUES (?, ?)', [8, 'eight']]
+    return 8
+
+fn every[tx]
+    put = insert[tx, 'marks', frame.new[n = [1, 2, 3], s = ['a', 'b', 'c']]]
+    log['put `put`']
+    had = query[tx, 'SELECT n FROM marks WHERE s IN ? ORDER BY n', [['a', 'c', 'zz']]]
+    log[had.n]
+    log[describe[tx, 'SELECT n, s FROM marks']]
+    no = transact[tx, refused]
+    log[no.ok, no.reason]
+    log[transact[tx, kept]]
+    return len[query[tx, 'SELECT n FROM marks']]
+
+log[transact[conn, every]]
+log[query[conn, 'SELECT n FROM marks ORDER BY n'].n]
+
+query[conn, 'PRAGMA foreign_keys = 1']
+query[conn, 'CREATE TABLE notes (mark INTEGER REFERENCES marks(n) DEFERRABLE INITIALLY DEFERRED)']
+
+fn orphan[tx]
+    query[tx, 'INSERT INTO notes VALUES (99)']
+    return 1
+
+fn counted[tx]
+    query[tx, 'INSERT INTO notes VALUES (99)']
+    n = len[query[tx, 'SELECT mark FROM notes']]
+    if n gt 5
+        return error['too many', 'notes']
+    return n
+
+one = transact[conn, orphan]
+log[one.ok, one.kind, one.reason]
+two = transact[conn, counted]
+log[two.ok, two.kind, two.reason]
+log[len[query[conn, 'SELECT mark FROM notes']]]
