@@ -613,7 +613,20 @@ pub fn clip(a: &Traced, lo: &Traced, hi: &Traced) -> Result<Traced, String> {
         _ => return Err("clip: the bounds are numbers".to_string()),
     };
     let av = a.value.clone();
-    Ok(unary(a, a.value.clip(lo, hi), move || local(&av, |x| if x > lo && x < hi { 1.0 } else { 0.0 }, |t| inside(t, lo, hi))))
+    let node = record(vec![a.node], move |g| {
+        let held = local(&av, |x| if x > lo && x < hi { 1.0 } else { 0.0 }, |t| inside(t, lo, hi));
+        vec![taken(&held, g, true)]
+    });
+    Ok(Traced::from(a.value.clip(lo, hi), node))
+}
+
+/// The gradient `g` where a mask of its shape is 1 (where it is 0, for
+/// `side` false), and 0 elsewhere: chosen, never multiplied, since an
+/// infinite slope times the mask's 0 is no number.
+fn taken(mask: &CrowTensor, g: &CrowTensor, side: bool) -> CrowTensor {
+    let none = CrowTensor::scalar(0.0);
+    let none = if g.is_gpu() { none.to_gpu().broadcast_to(g.shape()) } else { none.broadcast_to(g.shape()) };
+    if side { mask.where_cond(g, &none) } else { mask.where_cond(&none, g) }
 }
 
 /// `erf[t]`: d/dx erf(x) = 2/√π · exp(−x²).
@@ -914,11 +927,11 @@ pub fn where_(cond: &CrowTensor, a: &Traced, b: &Traced) -> Result<Traced, Strin
     let mask = value.is_gpu().then(|| CrowTensor::from_vec(held.clone(), value.shape().to_vec()).to_gpu());
     let node = record(vec![a.node, b.node], move |g| {
         if let Some(mask) = mask.as_ref().filter(|_| g.is_gpu()) {
-            return vec![g.mul(mask).reshape(sa.clone()), g.mul(&mask.neg().add_scalar(1.0)).reshape(sb.clone())];
+            return vec![taken(mask, g, true).reshape(sa.clone()), taken(mask, g, false).reshape(sb.clone())];
         }
         let g = g.numbers();
-        let ga: Vec<f64> = g.iter().zip(&held).map(|(x, h)| x * h).collect();
-        let gb: Vec<f64> = g.iter().zip(&held).map(|(x, h)| x * (1.0 - h)).collect();
+        let ga: Vec<f64> = g.iter().zip(&held).map(|(x, h)| if *h != 0.0 { *x } else { 0.0 }).collect();
+        let gb: Vec<f64> = g.iter().zip(&held).map(|(x, h)| if *h == 0.0 { *x } else { 0.0 }).collect();
         vec![CrowTensor::from_vec(ga, sa.clone()), CrowTensor::from_vec(gb, sb.clone())]
     });
     Ok(Traced::from(value, node))
@@ -1066,6 +1079,20 @@ mod tests {
         assert_eq!((g[0].to_vec(), g[1].shape().to_vec(), g[1].to_vec()), (vec![0.0, 0.0], vec![], vec![ln2]));
         let g = gradient(&[CrowTensor::scalar(0.0)], |x| pow(&x[0], &x[0])).expect("a gradient");
         assert_eq!(g[0].to_vec(), vec![0.0]);
+    }
+
+    /// An element a bound holds, or a condition passes over, gets no
+    /// gradient, though the answer's slope there is infinite (it had got 0
+    /// times the infinity, NaN).
+    #[test]
+    fn an_element_not_taken_gets_no_gradient_of_an_infinite_slope() {
+        let x = CrowTensor::from_vec(vec![-1.0, 4.0, 0.0], vec![3]);
+        let g = gradient(std::slice::from_ref(&x), |v| Ok(sum(&sqrt(&clip(&v[0], &Traced::number(0.0), &Traced::number(f64::INFINITY))?)))).expect("a gradient");
+        assert_eq!(g[0].to_vec(), vec![0.0, 0.25, 0.0]);
+        let cond = CrowTensor::from_vec(vec![1.0, 0.0, 1.0], vec![3]);
+        let zero = CrowTensor::zeros(vec![3]);
+        let g = gradient(&[zero.clone(), x.clone()], |v| Ok(sum(&sqrt(&where_(&cond, &v[0], &v[1])?)))).expect("a gradient");
+        assert_eq!((g[0].to_vec(), g[1].to_vec()), (vec![f64::INFINITY, 0.0, f64::INFINITY], vec![0.0, 0.25, 0.0]));
     }
 
     /// The reads a layer makes of one vector of parameters: a gather's

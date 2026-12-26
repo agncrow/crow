@@ -2163,6 +2163,33 @@ mod tests {
         assert!(want[0].to_vec().iter().all(|x| x.is_finite()));
     }
 
+    /// An element `clip` holds at a bound, or `where` passes over, gets no
+    /// gradient on the GPU either where the answer's slope is infinite.
+    #[test]
+    fn an_element_not_taken_gets_no_gradient_on_the_gpu() {
+        use crate::autograd::{self, Traced};
+        let Some(_ctx) = skip_if_no_gpu() else { return };
+        let x = CrowTensor::from_vec((0..300).map(|i| f64::from(i % 6) - 3.0).collect(), vec![300]);
+        let cond = CrowTensor::from_vec((0..300).map(|i| f64::from(i % 2)).collect(), vec![300]);
+        let slopes = |xs: &[CrowTensor], cond: &CrowTensor| {
+            autograd::gradient(xs, |v| {
+                let held = autograd::clip(&v[0], &Traced::number(0.0), &Traced::number(f64::INFINITY))?;
+                let one = autograd::sum(&autograd::sqrt(&held));
+                let picked = autograd::where_(cond, &held, &v[1])?;
+                autograd::add(&one, &autograd::sum(&autograd::sqrt(&picked)))
+            })
+            .expect("a gradient")
+        };
+        let zero = CrowTensor::zeros(vec![300]);
+        let want = slopes(&[x.clone(), zero.clone()], &cond);
+        let got = slopes(&[x.to_gpu(), zero.to_gpu()], &cond.to_gpu());
+        for (g, w) in got.iter().zip(&want) {
+            let (g, w) = (g.to_vec(), w.to_vec());
+            assert!(w.iter().all(|x| !x.is_nan()), "{:?}", w);
+            assert!(g.iter().zip(&w).all(|(g, w)| g == w || (g - w).abs() < 1e-6), "{:?} against {:?}", g, w);
+        }
+    }
+
     /// Gradients that read places — an extreme's along an axis (ties and a
     /// NaN first among them), a gather's with a place read twice, a
     /// number's beside a tensor — are found and laid on the GPU, and are
