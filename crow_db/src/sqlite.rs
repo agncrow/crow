@@ -3,7 +3,7 @@
 //! Uses `rusqlite` with file-based or in-memory databases.
 //! Pool size is always 1 (SQLite uses file-level locking).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use crow_runtime::frame::{CrowFrame, Column};
 use crate::{CrowDb, DbTx, ScopeTx};
 
@@ -18,6 +18,36 @@ pub struct CrowSqliteDb {
     /// the file, which a handler's transaction opens a connection of its
     /// own to; none for `:memory:`, whose one connection is the database
     path: Option<String>,
+    /// whether a transaction holds the one connection of `:memory:`
+    held: Held,
+}
+
+/// Whether a transaction is open on a database in memory, and the word
+/// that it ended.
+type Held = Arc<(Mutex<bool>, Condvar)>;
+
+/// A transaction's turn on the one connection of a database in memory: one
+/// at a time, as a file's write lock has them, and given up as the
+/// transaction is let go.
+struct Turn(Held);
+
+impl Turn {
+    fn take(held: &Held) -> Result<Turn, String> {
+        let busy = held.0.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut busy, waited) = held.1.wait_timeout_while(busy, BUSY, |b| *b).unwrap_or_else(|p| p.into_inner());
+        if waited.timed_out() {
+            return Err("database is locked".to_string());
+        }
+        *busy = true;
+        Ok(Turn(held.clone()))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.0.1.notify_one();
+    }
 }
 
 impl CrowSqliteDb {
@@ -26,33 +56,40 @@ impl CrowSqliteDb {
         let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
         conn.busy_timeout(BUSY).map_err(|e| e.to_string())?;
         let path = if path == ":memory:" || path.is_empty() { None } else { Some(path.to_string()) };
-        Ok(Self { conn: Arc::new(Mutex::new(conn)), path })
+        Ok(Self { conn: Arc::new(Mutex::new(conn)), path, held: Held::default() })
     }
 
     /// Open an in-memory SQLite database.
     pub fn memory() -> Result<Self, String> {
         rusqlite::Connection::open_in_memory()
-            .map(|conn| Self { conn: Arc::new(Mutex::new(conn)), path: None })
+            .map(|conn| Self { conn: Arc::new(Mutex::new(conn)), path: None, held: Held::default() })
             .map_err(|e| e.to_string())
     }
 }
 
 /// A handler's transaction on SQLite: a connection of its own to the file,
-/// begun with the write lock taken; or, for `:memory:`, the one connection.
-enum SqliteScope {
+/// begun with the write lock taken; or, for `:memory:`, the one connection,
+/// its turn. Let go before it is finished, it is rolled back.
+struct SqliteScope {
+    on: On,
+    open: bool,
+}
+
+enum On {
     Own(rusqlite::Connection),
-    Shared(Arc<Mutex<rusqlite::Connection>>),
+    Shared(Arc<Mutex<rusqlite::Connection>>, #[allow(dead_code)] Turn),
 }
 
 impl SqliteScope {
-    fn with<T>(&mut self, f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>) -> Result<T, String> {
-        match self {
-            SqliteScope::Own(c) => f(c),
-            SqliteScope::Shared(c) => {
-                let guard = c.lock().map_err(|e| e.to_string())?;
-                f(&guard)
-            }
+    fn with<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>) -> Result<T, String> {
+        match &self.on {
+            On::Own(c) => f(c),
+            On::Shared(c, _) => f(&*c.lock().map_err(|e| e.to_string())?),
         }
+    }
+
+    fn end(&self, how: &str) -> Result<(), String> {
+        self.with(|c| c.execute_batch(how).map_err(|e| e.to_string()))
     }
 }
 
@@ -65,9 +102,22 @@ impl ScopeTx for SqliteScope {
         self.with(|c| exec_on(c, sql, params))
     }
 
+    fn insert(&mut self, table: &str, frame: &CrowFrame) -> Result<i64, String> {
+        self.with(|c| insert_on(c, table, frame))
+    }
+
     fn finish(mut self: Box<Self>, commit: bool) -> Result<(), String> {
-        let end = if commit { "COMMIT" } else { "ROLLBACK" };
-        self.with(|c| c.execute_batch(end).map_err(|e| e.to_string()))
+        self.end(if commit { "COMMIT" } else { "ROLLBACK" })?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl Drop for SqliteScope {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.end("ROLLBACK");
+        }
     }
 }
 
@@ -103,6 +153,51 @@ fn exec_on(conn: &rusqlite::Connection, sql: &str, params: &[serde_json::Value])
     conn.execute(sql, param_refs.as_slice()).map(|n| n as i64).map_err(|e| e.to_string())
 }
 
+/// A frame's rows into a table on one connection, all of them or none: a
+/// savepoint, which is a transaction of its own where none is open.
+fn insert_on(conn: &rusqlite::Connection, table: &str, frame: &CrowFrame) -> Result<i64, String> {
+    if frame.nrows() == 0 {
+        return Ok(0);
+    }
+    // (a column's name comes from the frame, and a frame's from a file's
+    // header: a name in its quotes, whatever it holds)
+    let names: Vec<String> = frame.columns.iter().map(|c| format!("\"{}\"", c.replace('"', "\"\""))).collect();
+    let sql = format!("INSERT INTO {} ({}) VALUES ({})", table, names.join(", "), vec!["?"; frame.ncols()].join(", "));
+    let run = |sql: &str| conn.execute_batch(sql).map_err(|e| e.to_string());
+    let write = || -> Result<(), String> {
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        for row in 0..frame.nrows() {
+            let cells: Vec<rusqlite::types::Value> = (0..frame.ncols()).map(|col| cell_on(frame, col, row)).collect();
+            stmt.execute(rusqlite::params_from_iter(cells)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    run("SAVEPOINT crow_insert")?;
+    let done = write().and_then(|()| run("RELEASE SAVEPOINT crow_insert"));
+    if let Err(e) = done {
+        let _ = run("ROLLBACK TO SAVEPOINT crow_insert").and_then(|()| run("RELEASE SAVEPOINT crow_insert"));
+        return Err(e);
+    }
+    Ok(frame.nrows() as i64)
+}
+
+/// One cell of a frame as SQLite holds it: NULL where it is missing.
+fn cell_on(frame: &CrowFrame, col: usize, row: usize) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    if !frame.validity[col][row] {
+        return Value::Null;
+    }
+    match frame.data[col].as_ref() {
+        Column::Int(v) => Value::Integer(v[row]),
+        Column::Float(v) => Value::Real(v[row]),
+        Column::Str(v) => Value::Text(v[row].to_string()),
+        Column::Bool(v) => Value::Integer(i64::from(v[row])),
+        Column::DateTime(v, _) => Value::Integer(v[row]),
+        // (a vector as its JSON text: SQLite holds no arrays)
+        Column::Vectors(..) => Value::Text(frame.data[col].fmt_cell(row, true)),
+    }
+}
+
 /// Convert serde_json::Value params to rusqlite ToSql boxes.
 fn json_to_sql_params(params: &[serde_json::Value]) -> Vec<Box<dyn rusqlite::types::ToSql>> {
     params
@@ -131,14 +226,13 @@ impl CrowSqliteDb {
     fn in_transaction(&self, begin: &str, f: &dyn Fn(&dyn DbTx) -> Result<(), String>) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute_batch(begin).map_err(|e| e.to_string())?;
-        let wrapper = SqliteTransactWrapper { conn: &conn };
-        match f(&wrapper) {
-            Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+        // (a commit another connection keeps from landing is still open, and
+        // had taken in every statement after it)
+        let done = f(&SqliteTransactWrapper { conn: &conn }).and_then(|()| conn.execute_batch("COMMIT").map_err(|e| e.to_string()));
+        if done.is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
         }
+        done
     }
 }
 
@@ -213,6 +307,10 @@ impl CrowDb for CrowSqliteDb {
         exec_on(&conn, sql, params)
     }
 
+    fn script(&self, sql: &str) -> Result<(), String> {
+        self.conn.lock().map_err(|e| e.to_string())?.execute_batch(sql).map_err(|e| e.to_string())
+    }
+
     fn begin_scope(&self) -> Option<Result<Box<dyn ScopeTx>, String>> {
         Some(match &self.path {
             Some(path) => (|| {
@@ -220,62 +318,18 @@ impl CrowDb for CrowSqliteDb {
                 conn.busy_timeout(BUSY).map_err(|e| e.to_string())?;
                 // the write lock now, so two handlers never deadlock mid-way
                 conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
-                Ok(Box::new(SqliteScope::Own(conn)) as Box<dyn ScopeTx>)
+                Ok(Box::new(SqliteScope { on: On::Own(conn), open: true }) as Box<dyn ScopeTx>)
             })(),
             None => (|| {
+                let turn = Turn::take(&self.held)?;
                 self.conn.lock().map_err(|e| e.to_string())?.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-                Ok(Box::new(SqliteScope::Shared(self.conn.clone())) as Box<dyn ScopeTx>)
+                Ok(Box::new(SqliteScope { on: On::Shared(self.conn.clone(), turn), open: true }) as Box<dyn ScopeTx>)
             })(),
         })
     }
 
     fn insert(&self, table: &str, frame: &CrowFrame) -> Result<i64, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let nrows = frame.nrows();
-        if nrows == 0 {
-            return Ok(0);
-        }
-        let ncols = frame.ncols();
-        let col_names = frame.columns.join(", ");
-        let placeholders: Vec<&str> = (0..ncols).map(|_| "?").collect();
-        let placeholders_str = placeholders.join(", ");
-        let sql = format!("INSERT INTO {} ({}) VALUES ({})", table, col_names, placeholders_str);
-
-        // Use a transaction for bulk insert
-        conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(&sql).map_err(|e| {
-            let _ = conn.execute_batch("ROLLBACK");
-            e.to_string()
-        })?;
-
-        for row_idx in 0..nrows {
-            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::with_capacity(ncols);
-            for col_idx in 0..ncols {
-                let valid = frame.validity[col_idx][row_idx];
-                if !valid {
-                    params.push(Box::new(rusqlite::types::Null));
-                    continue;
-                }
-                match frame.data[col_idx].as_ref() {
-                    Column::Int(v) => params.push(Box::new(v[row_idx])),
-                    Column::Float(v) => params.push(Box::new(v[row_idx])),
-                    Column::Str(v) => params.push(Box::new(v[row_idx].to_string())),
-                    Column::Bool(v) => params.push(Box::new(v[row_idx])),
-                    Column::DateTime(v, _) => params.push(Box::new(v[row_idx])),
-                    // (a vector as its JSON text: SQLite holds no arrays)
-                    Column::Vectors(..) => params.push(Box::new(frame.data[col_idx].fmt_cell(row_idx, true))),
-                }
-            }
-            let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-                params.iter().map(|b| b.as_ref()).collect();
-            stmt.execute(param_refs.as_slice()).map_err(|e| {
-                let _ = conn.execute_batch("ROLLBACK");
-                e.to_string()
-            })?;
-        }
-
-        conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-        Ok(nrows as i64)
+        insert_on(&*self.conn.lock().map_err(|e| e.to_string())?, table, frame)
     }
 
     fn transact(&self, f: &dyn Fn(&dyn DbTx) -> Result<(), String>) -> Result<(), String> {
@@ -305,43 +359,15 @@ struct SqliteTransactWrapper<'a> {
 
 impl DbTx for SqliteTransactWrapper<'_> {
     fn query(&self, sql: &str, params: &[serde_json::Value]) -> Result<CrowFrame, String> {
-        let params_ = json_to_sql_params(params);
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params_.iter().map(|b| b.as_ref()).collect();
-
-        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
-        let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-        let ncols = col_names.len();
-
-        let mut raw_rows: Vec<Vec<rusqlite::types::Value>> = Vec::new();
-        let mut rows = stmt.query(param_refs.as_slice()).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let mut raw_row = Vec::with_capacity(ncols);
-            for i in 0..ncols {
-                let val: rusqlite::types::Value = row.get(i).map_err(|e| e.to_string())?;
-                raw_row.push(val);
-            }
-            raw_rows.push(raw_row);
-        }
-
-        let nrows = raw_rows.len();
-        if nrows == 0 {
-            let data: Vec<Column> = (0..ncols).map(|_| Column::strs(Vec::new())).collect();
-            let validity: Vec<Vec<bool>> = (0..ncols).map(|_| Vec::new()).collect();
-            return Ok(CrowFrame::new(col_names, data, validity));
-        }
-
-        build_frame_from_rows(&col_names, &raw_rows)
+        query_on(self.conn, sql, params)
     }
 
     fn exec(&self, sql: &str, params: &[serde_json::Value]) -> Result<i64, String> {
-        let params_ = json_to_sql_params(params);
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params_.iter().map(|b| b.as_ref()).collect();
-        self.conn
-            .execute(sql, param_refs.as_slice())
-            .map(|n| n as i64)
-            .map_err(|e| e.to_string())
+        exec_on(self.conn, sql, params)
+    }
+
+    fn script(&self, sql: &str) -> Result<(), String> {
+        self.conn.execute_batch(sql).map_err(|e| e.to_string())
     }
 }
 
@@ -356,15 +382,18 @@ fn build_frame_from_rows(
     let mut validities: Vec<Vec<bool>> = Vec::with_capacity(ncols);
 
     for col_idx in 0..ncols {
-        let mut col_type = None;
+        // the kind every value of the column fits: SQLite types each value,
+        // and a DECIMAL column holds 10 as an integer and 10.5 as a real
+        // (the first row's kind had been the column's, and 10.5 below 10
+        // was read as 0)
+        let mut col_type: Option<&str> = None;
         for row in raw_rows {
-            match &row[col_idx] {
-                rusqlite::types::Value::Null => continue,
-                rusqlite::types::Value::Integer(_) => { col_type = Some("int"); break; }
-                rusqlite::types::Value::Real(_) => { col_type = Some("float"); break; }
-                rusqlite::types::Value::Text(_) => { col_type = Some("str"); break; }
-                rusqlite::types::Value::Blob(_) => { col_type = Some("str"); break; }
-            }
+            col_type = match (&row[col_idx], col_type) {
+                (rusqlite::types::Value::Null, k) => k,
+                (rusqlite::types::Value::Text(_) | rusqlite::types::Value::Blob(_), _) | (_, Some("str")) => Some("str"),
+                (rusqlite::types::Value::Real(_), _) | (_, Some("float")) => Some("float"),
+                (rusqlite::types::Value::Integer(_), _) => Some("int"),
+            };
         }
 
         let mut valid = vec![true; nrows];

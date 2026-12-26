@@ -1523,6 +1523,35 @@ fn wait_of(seconds: f64) -> Option<std::time::Duration> {
     if seconds > 0.0 { std::time::Duration::try_from_secs_f64(seconds).ok() } else { None }
 }
 
+/// Ask the system to look, on a connection that has said nothing for a
+/// minute, whether the other side is still there: a database at work on a
+/// statement sends nothing until it has its answer, however long that takes,
+/// and neither does one whose machine is gone.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn keep_alive(tcp: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn setsockopt(socket: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
+    }
+    // (SO_KEEPALIVE; then the seconds before the first look and between
+    // looks, and how many go unanswered: the headers of each system)
+    #[cfg(target_os = "macos")]
+    const OPTIONS: [(i32, i32, i32); 4] = [(0xffff, 0x8, 1), (6, 0x10, 60), (6, 0x101, 10), (6, 0x102, 6)];
+    #[cfg(target_os = "linux")]
+    const OPTIONS: [(i32, i32, i32); 4] = [(1, 9, 1), (6, 4, 60), (6, 5, 10), (6, 6, 6)];
+    for (level, name, value) in OPTIONS {
+        // SAFETY: the socket is open for as long as `tcp` is borrowed, and
+        // the value is an int, read before the call returns. An option the
+        // system refuses is one it does without.
+        unsafe {
+            setsockopt(tcp.as_raw_fd(), level, name, (&value as *const i32).cast(), std::mem::size_of::<i32>() as u32);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn keep_alive(_: &std::net::TcpStream) {}
+
 /// `sys.open[host, port, tls, seconds]`: a connection to the host's port,
 /// behind TLS when asked, each read and write giving up after the seconds
 /// (none when they are 0), or the reason none could be made.
@@ -1556,6 +1585,7 @@ pub fn open(host: &str, port: i64, tls: bool, seconds: f64) -> Result<CrowStream
     let Some(tcp) = tcp else { return Err(format!("cannot connect to {}:{}: {}", host, port, refused)) };
     tcp.set_read_timeout(timeout).map_err(|e| e.to_string())?;
     tcp.set_write_timeout(timeout).map_err(|e| e.to_string())?;
+    keep_alive(&tcp);
     let conn = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| format!("{} is no name a certificate can carry", host))?;
         let client = rustls::ClientConnection::new(tls_config(), name).map_err(|e| format!("TLS to {}: {}", host, e))?;
@@ -1706,6 +1736,23 @@ pub fn recv(s: &CrowStream, most: i64, seconds: f64) -> Result<Bytes, String> {
             }
         }
     })
+}
+
+/// Whether an idle connection is as it was left: open, with nothing on it to
+/// read. One whose other side has closed it, or has said on it what nobody
+/// asked for, is not: what is sent next is lost, or is answered with what
+/// was there before it.
+pub fn quiet(s: &CrowStream) -> bool {
+    let Ok(guard) = s.0.conn.lock() else { return false };
+    // (behind TLS there may be a session's ticket to read, which is no
+    // answer; a stream closed here says so when it is next used)
+    let Some(Conn::Net(Net::Plain(t))) = guard.as_ref() else { return true };
+    let tcp = t.get_ref();
+    if !t.buffer().is_empty() || tcp.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let waiting = tcp.peek(&mut [0u8]);
+    tcp.set_nonblocking(false).is_ok() && waiting.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// `sys.note[stream, key, text]`: a note kept on the connection under a
@@ -2107,6 +2154,30 @@ mod tests {
         let rows = csv_rows("name,age\nalice,30\nbob,25\n").unwrap();
         assert_eq!((rows.len(), rows[1]["age"].as_str()), (2, "25"));
         assert!(csv_rows("").is_err());
+    }
+
+    /// An idle connection is quiet until the other side says something on it
+    /// or closes it; a connection is opened with the system's look for a
+    /// machine that is gone
+    #[test]
+    fn an_idle_connection_is_quiet_until_the_other_side_speaks_or_closes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as i64;
+        let settled = |s: &CrowStream, quiet_is: bool| (0..200).any(|_| super::quiet(s) == quiet_is || { std::thread::sleep(std::time::Duration::from_millis(5)); false });
+        let s = open("127.0.0.1", port, false, 5.0).unwrap();
+        let (mut other, _) = listener.accept().unwrap();
+        assert!(quiet(&s) && quiet(&s));
+        // (still a connection that waits for what it reads)
+        other.write_all(b"ab").unwrap();
+        assert!(settled(&s, false));
+        assert_eq!(recv(&s, 1, 1.0).unwrap().0, b"a");
+        assert!(!quiet(&s), "a byte read ahead is still there to read");
+        assert_eq!(recv(&s, 1, 1.0).unwrap().0, b"b");
+        assert!(quiet(&s));
+        drop(other);
+        assert!(settled(&s, false));
+        // a listener's port of its own, and a stream closed here
+        assert!(quiet(&CrowStream::closed()));
     }
 
     /// A read given no seconds waits as the connection was opened to,

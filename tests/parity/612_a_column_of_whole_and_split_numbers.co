@@ -1,0 +1,11 @@
+--- A SQLite column with no kind of its own (DECIMAL) keeps each value as
+--- its own kind: 10, 10.5, 11 is a column of numbers with a fraction, and
+--- reads as it was written (it took the first row's kind, and 10.5 read 0).
+use db
+
+conn = connect['sqlite://:memory:']
+query[conn, 'CREATE TABLE px (at INTEGER, v DECIMAL(10, 2))']
+query[conn, 'INSERT INTO px VALUES (1, 10), (2, 10.5), (3, 11), (4, NULL)']
+got = query[conn, 'SELECT v FROM px WHERE at < 4 ORDER BY at']
+log[got.v]
+log[query[conn, 'SELECT v FROM px ORDER BY at'].v]

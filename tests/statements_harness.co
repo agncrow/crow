@@ -1,0 +1,106 @@
+--- A handler's statements, in both modes. The page reads again what a
+--- statement wrote, however it names its table; and a handler that stops
+--- leaves nothing behind, whichever way it wrote: after a `WITH`, a frame
+--- the database refused half way, a transaction inside another. CI runs it
+--- against the interpreter and against the compiled program (crow test
+--- --compiled).
+use web, ui, db, frame
+book = connect['sqlite://:memory:']
+seen = ''
+
+derive marks[fresh = 300]
+    return query[book, 'SELECT id FROM marks']
+
+derive both[fresh = 300]
+    return query[book, 'SELECT m.id FROM marks m, notes n WHERE n.id = m.id']
+
+fn setup[]
+    query[book, 'CREATE TABLE IF NOT EXISTS marks (id INTEGER PRIMARY KEY)']
+    query[book, 'CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, name TEXT)']
+
+fn or_ignore[]
+    query[book, 'INSERT OR IGNORE INTO marks (id) VALUES (1)']
+
+fn replace_into[]
+    query[book, 'REPLACE INTO marks (id) VALUES (2)']
+
+fn capitals[]
+    query[book, 'INSERT INTO MARKS (id) VALUES (3)']
+
+fn schema_named[]
+    query[book, 'INSERT INTO main.marks (id) VALUES (4)']
+
+fn after_with[]
+    query[book, 'WITH s AS (SELECT 5 AS id) INSERT INTO marks SELECT id FROM s']
+
+fn note[]
+    query[book, 'INSERT INTO notes (id) VALUES (1)']
+
+fn stops_after_with[]
+    query[book, 'WITH s AS (SELECT 6 AS id) INSERT INTO marks SELECT id FROM s']
+    query[book, 'INSERT INTO marks VALUES (?)', [int[seen]]]
+
+fn half[]
+    r = insert[book, 'marks', frame.new[id = [10, 11, 10]]]
+    seen = 'half `r.ok`'
+
+fn undone[tx]
+    query[tx, 'INSERT INTO marks VALUES (21)']
+    return error['no', 'db']
+
+fn outer[tx]
+    query[tx, 'INSERT INTO marks VALUES (20)']
+    inner = transact[tx, undone]
+    query[tx, 'INSERT INTO marks VALUES (22)']
+    return error['neither (`inner.reason`)', 'db']
+
+fn nested[]
+    r = transact[book, outer]
+    seen = 'nested `r.reason`'
+
+view panel[]
+    return stack[
+        p['`len[marks]` marks, `len[both]` both'],
+        p['`seen` `notice.text`'],
+        button['a', click = setup],
+        button['b', click = or_ignore],
+        button['c', click = replace_into],
+        button['d', click = capitals],
+        button['e', click = schema_named],
+        button['f', click = after_with],
+        button['g', click = note],
+        button['h', click = stops_after_with],
+        button['i', click = half],
+        button['j', click = nested]
+    ]
+page['/', panel]
+
+test a_page_reads_what_a_statement_wrote[]
+    a = app[panel]
+    click[a, setup]
+    click[a, or_ignore]
+    assert['1 marks, 0 both' in html[a], 'INSERT OR IGNORE: `html[a]`']
+    click[a, replace_into]
+    assert['2 marks, 0 both' in html[a], 'REPLACE INTO: `html[a]`']
+    click[a, capitals]
+    assert['3 marks, 0 both' in html[a], 'a table in capitals: `html[a]`']
+    click[a, schema_named]
+    assert['4 marks, 0 both' in html[a], 'a table behind its schema: `html[a]`']
+    click[a, after_with]
+    assert['5 marks, 0 both' in html[a], 'an insert after a WITH: `html[a]`']
+    click[a, note]
+    assert['5 marks, 1 both' in html[a], 'the second table of a FROM: `html[a]`']
+
+test a_handler_that_stops_leaves_nothing[]
+    a = app[panel]
+    click[a, setup]
+    r = click[a, stops_after_with]
+    assert[not r.ok, 'the handler stopped']
+    assert['0 marks' in html[a], 'what it had inserted is gone: `html[a]`']
+    r = click[a, half]
+    assert[r.ok, 'a refused insert is a value: `r.reason`']
+    assert[a.seen eq 'half false', a.seen]
+    assert['0 marks' in html[a], 'and none of its rows are kept: `html[a]`']
+    click[a, nested]
+    assert[a.seen eq 'nested neither (no)', a.seen]
+    assert['0 marks' in html[a], 'a transaction undone takes those inside it: `html[a]`']
