@@ -587,12 +587,8 @@ pub fn csv_frame(content: &str) -> Result<CrowFrame, String> {
     for line in lines_of(body).take(SAMPLE_ROWS) {
         sample.push(fields_of(line, quoted, ncols));
     }
-    let kinds: Vec<Kind> = (0..ncols)
-        .map(|ci| {
-            let present: Vec<&str> = sample.iter().map(|f| f[ci].as_str()).filter(|s| !s.is_empty()).collect();
-            kind_of(&present)
-        })
-        .collect();
+    let present = |ci: usize| sample.iter().map(|f| f[ci].as_str()).filter(|s| !s.is_empty()).collect::<Vec<&str>>();
+    let kinds: Vec<Kind> = (0..ncols).map(|ci| kind_of(&present(ci))).collect();
 
     // the body cut into pieces at line ends, one per core and more, each
     // parsed on its own into parts of the columns
@@ -615,8 +611,14 @@ pub fn csv_frame(content: &str) -> Result<CrowFrame, String> {
         for p in &parts {
             valid.extend_from_slice(&p.valid[ci]);
         }
+        let column = join_parts(parts.iter().map(|p| &p.cols[ci]).collect(), nrows);
+        // a column the sample held no cell of was read as text: its kind
+        // is that of the cells it has, however far down the first is
+        columns.push(match &column {
+            Column::Str(t) if present(ci).is_empty() => infer_and_convert_refs(&t.iter().collect::<Vec<&str>>(), &valid),
+            _ => column,
+        });
         validity.push(valid);
-        columns.push(join_parts(parts.iter().map(|p| &p.cols[ci]).collect(), nrows));
     }
     Ok(CrowFrame::new(col_names, columns, validity))
 }
@@ -3190,6 +3192,24 @@ mod inference_tests {
         for nothing in ["", "\n", "\u{feff}", "  \r\n"] {
             assert_eq!(csv_frame(nothing).unwrap_err(), "load: empty file", "{:?}", nothing);
         }
+    }
+
+    /// A CSV column whose first rows are empty is read by the cells it has,
+    /// however far down they begin (the first hundred rows had decided it,
+    /// and a column empty in them was text)
+    #[test]
+    fn a_csv_column_empty_at_first_is_read_by_its_cells() {
+        let mut csv = "a,b,c,d\n".to_string();
+        for i in 0..150 {
+            csv.push_str(&format!("{},,,\n", i));
+        }
+        csv.push_str("150,7,2.5,\n151,,x,\n");
+        let f = csv_frame(&csv).unwrap_or_else(|e| panic!("{}", e));
+        assert!(matches!(f.data[1].as_ref(), Column::Int(v) if v.len() == 152 && v[150] == 7), "{:?}", f.data[1].dtype_name());
+        assert_eq!(f.validity[1].iter().filter(|v| **v).count(), 1);
+        assert!(matches!(f.data[2].as_ref(), Column::Str(v) if &v[150] == "2.5" && &v[151] == "x"));
+        // a column with no cell at all is text, as it was
+        assert!(matches!(f.data[3].as_ref(), Column::Str(_)) && f.validity[3].iter().all(|v| !*v));
     }
 }
 
