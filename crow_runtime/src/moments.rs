@@ -272,7 +272,8 @@ impl Moment {
     pub fn parse_in(text: &str, tz: &str) -> Result<Moment, String> {
         let m = Moment::parse(text)?;
         let s = text.trim();
-        let explicit = s.ends_with('Z') || s.ends_with('z') || (s.len() > 10 && s[10..].contains(['+', '-']));
+        // (a sign in its time: the dashes of a year past 99999 had been one)
+        let explicit = s.ends_with(['Z', 'z']) || s.split_once(['T', ' ']).is_some_and(|(_, time)| time.contains(['+', '-']));
         if explicit {
             return Ok(m);
         }
@@ -611,6 +612,15 @@ mod tests {
             assert_eq!(read(s), Ok(says.to_string()), "{}", s);
         }
         assert!(read("2024-01-15T10x30y00").is_err());
+    }
+
+    /// Text without an offset is its zone's, however long its year
+    #[test]
+    fn a_long_year_is_read_in_its_zone() {
+        let read = |s: &str| Moment::parse_in(s, "+09:00").map(|t| t.to_string());
+        assert_eq!(read("+100001-01-01T10:00"), Ok("+100001-01-01T10:00:00+09:00".to_string()));
+        assert_eq!(read("+100001-01-01T10:00-05:00"), Ok("+100001-01-01T10:00:00-05:00".to_string()));
+        assert_eq!(read("2026-07-14"), Ok("2026-07-14T00:00:00+09:00".to_string()));
     }
 
     /// Text of a day that does not exist is no moment, with a time or
