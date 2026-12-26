@@ -5,18 +5,64 @@
 //! statistics themselves — the median, the moments, the tests — are
 //! formulas in Crow (design rule 20).
 
+/// Past this a sum or a fraction needs too many terms (tens of thousands,
+/// as the square root of the parameter), and the normal curve with one
+/// correction is right to its last digits.
+const LARGE: f64 = 1e7;
+
+/// The most terms a fraction is given: more than any below [`LARGE`] needs.
+const TERMS: usize = 100_000;
+
+const HALF_LN_TAU: f64 = 0.918_938_533_204_672_8;
+
 /// `sys.betainc[x, a, b]`: the regularized incomplete beta function
-/// I_x(a, b), by Lentz's continued fraction; 0 at or below 0, 1 at or
-/// above 1.
+/// I_x(a, b); 0 at or below 0, 1 at or above 1, NaN of a parameter that is
+/// not above 0.
 pub fn betainc(x: f64, a: f64, b: f64) -> f64 {
-    regularized_incomplete_beta(x, a, b)
+    let r = a + b;
+    if x.is_nan() || !(a > 0.0 && b > 0.0 && r.is_finite()) {
+        return f64::NAN;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let y = 1.0 - x;
+    // how far x lies below the mean a/r, times r
+    let below = if a <= b { a - r * x } else { r * y - b };
+    if a.min(b) > LARGE {
+        return beta_near_normal(a, b, below);
+    }
+    // the fraction settles soonest below the mean; above it the other tail's
+    if below >= x - y { beta_fraction(x, y, a, b, below) } else { 1.0 - beta_fraction(y, x, b, a, -below) }
 }
 
 /// `sys.gammainc[a, x]`: the lower regularized incomplete gamma function
 /// P(a, x) = γ(a, x) / Γ(a), by a series for small x and a continued
-/// fraction for large; 0 at or below 0.
+/// fraction for large; 0 at or below 0, NaN of a parameter below 0.
 pub fn gammainc(a: f64, x: f64) -> f64 {
-    lower_regularized_gamma(a, x)
+    if a.is_nan() || x.is_nan() || a < 0.0 {
+        return f64::NAN;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if a == 0.0 || x == f64::INFINITY {
+        return 1.0;
+    }
+    if a == f64::INFINITY {
+        return 0.0;
+    }
+    let off = (x - a) / a;
+    if a > LARGE {
+        return gamma_near_normal(a, off);
+    }
+    // x^a e^-x / Γ(a + 1), from how far x is from a: the logarithms of its
+    // parts are large and cancel
+    let front = (-stirling(a) - a * log_gap(off, x / a)).exp() / (std::f64::consts::TAU * a).sqrt();
+    if x < a + 1.0 { front * gamma_series(a, x) } else { 1.0 - front * a * gamma_fraction(a, x) }
 }
 
 /// `sys.lgamma[x]`: the natural log of the gamma function, by Lanczos.
@@ -24,64 +70,127 @@ pub fn lgamma(x: f64) -> f64 {
     ln_gamma(x)
 }
 
-/// How many terms a series or a fraction is given to settle in: one whose
-/// parameter is `n` takes some multiple of its square root (a fixed 200 cut
-/// P(50000, 50000) short at 0.31); a NaN, or an endless one, no more.
-fn terms(n: f64) -> usize {
-    let more = 10.0 * n.sqrt();
-    200 + if more.is_finite() { more.min(1e7) as usize } else { 0 }
+/// ln Γ(z + 1) less Stirling's ½ ln 2π + (z + ½) ln z - z: a small number
+/// where z is large, whose parts would lose its digits.
+fn stirling(z: f64) -> f64 {
+    if z < 16.0 {
+        return libm::lgamma(z + 1.0) - (z + 0.5) * z.ln() + z - HALF_LN_TAU;
+    }
+    let q = 1.0 / (z * z);
+    (1.0 / 12.0 - q * (1.0 / 360.0 - q * (1.0 / 1260.0 - q * (1.0 / 1680.0 - q / 1188.0)))) / z
 }
 
-/// Regularized incomplete beta function I_x(a, b), by the continued
-/// fraction from the side it settles on (the symmetry relation past
-/// (a+1)/(a+b+2)). That side is chosen once: asked again of `1 - x`, a
-/// point where rounding put both past the threshold had gone from one to
-/// the other without end.
-fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
+/// (t - ln(1 + t) - t²/2) / t³, near 0 its series -1/3 + t/4 - t²/5 + ….
+fn log_tail(t: f64) -> f64 {
+    if t.abs() < 0.1 {
+        return (3..23).rev().fold(0.0, |sum, k| if k % 2 == 0 { 1.0 / f64::from(k) } else { -1.0 / f64::from(k) } + t * sum);
     }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    if x > (a + 1.0) / (a + b + 2.0) { 1.0 - beta_fraction(1.0 - x, b, a) } else { beta_fraction(x, a, b) }
+    (t - t.ln_1p() - t * t / 2.0) / (t * t * t)
 }
 
-/// I_x(a, b) by its continued fraction (Lentz's method).
-fn beta_fraction(x: f64, a: f64, b: f64) -> f64 {
-    let ln_beta = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
-    let front = (x.ln() * a + (1.0 - x).ln() * b - ln_beta).exp() / a;
-    let mut c = 1.0;
-    let mut d = 1.0 - (a + b) * x / (a + 1.0);
-    if d.abs() < 1e-30 {
-        d = 1e-30;
+/// t - ln(1 + t), given 1 + t as well: near -1 the sum has lost it.
+fn log_gap(t: f64, one_and_t: f64) -> f64 {
+    if t.abs() < 0.1 { t * t * (0.5 + t * log_tail(t)) } else { t - one_and_t.ln() }
+}
+
+/// I_x(a, b) by DiDonato and Morris's continued fraction (TOMS 708), for x
+/// at or below the mean: `below` is how far, times a + b, and y is 1 - x.
+fn beta_fraction(x: f64, y: f64, a: f64, b: f64, below: f64) -> f64 {
+    let r = a + b;
+    let front = (stirling(r) - stirling(a) - stirling(b) - a * log_gap(-below / a, r * x / a) - b * log_gap(below / b, r * y / b)).exp()
+        * (a / r * b / std::f64::consts::TAU).sqrt();
+    let (c, c0, c1) = (1.0 + below, b / a, 1.0 + 1.0 / a);
+    let (mut p, mut s) = (1.0, a + 1.0);
+    // the convergents' last two numerators and denominators
+    let (mut n0, mut d0, mut n1, mut d1) = (0.0, 1.0, 1.0, c / c1);
+    let mut f = c1 / c;
+    for n in 1..=TERMS {
+        let n = n as f64;
+        let (t, w, e) = (n / a, n * (b - n) * x, a / s);
+        let alpha = p * (p + c0) * e * e * (w * x);
+        let e = (1.0 + t) / (c1 + t + t);
+        let beta = n + w / s + e * (c + n * (1.0 + y));
+        p = 1.0 + t;
+        s += 2.0;
+        (n0, n1) = (n1, alpha * n0 + beta * n1);
+        (d0, d1) = (d1, alpha * d0 + beta * d1);
+        let last = f;
+        f = n1 / d1;
+        if (f - last).abs() <= 1e-15 * f {
+            break;
+        }
+        // (scaled as they grow)
+        n0 /= d1;
+        d0 /= d1;
+        n1 = f;
+        d1 = 1.0;
     }
-    d = 1.0 / d;
-    let mut f = d;
-    for m in 1..=terms(a.max(b)) {
-        let m = m as f64;
-        // Even step
-        let num = m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m));
-        d = 1.0 + num * d;
-        if d.abs() < 1e-30 { d = 1e-30; }
-        c = 1.0 + num / c;
-        if c.abs() < 1e-30 { c = 1e-30; }
-        d = 1.0 / d;
-        f *= c * d;
-        // Odd step
-        let num = -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0));
-        d = 1.0 + num * d;
-        if d.abs() < 1e-30 { d = 1e-30; }
-        c = 1.0 + num / c;
-        if c.abs() < 1e-30 { c = 1e-30; }
-        d = 1.0 / d;
-        let delta = c * d;
-        f *= delta;
-        if (delta - 1.0).abs() < 1e-15 {
+    front * f
+}
+
+/// I_x(a, b) of two large parameters: the normal curve at a distance from
+/// the mean that makes its exponent the beta's, and its first correction.
+fn beta_near_normal(a: f64, b: f64, below: f64) -> f64 {
+    let r = a + b;
+    let (off, u, v) = (-below / r, -below / a, below / b);
+    if u.abs() > 0.1 || v.abs() > 0.1 {
+        // (hundreds of deviations away)
+        return if off < 0.0 { 0.0 } else { 1.0 };
+    }
+    let (p, q) = (a / r, b / r);
+    let g = 2.0 * (log_tail(u) * q / p - log_tail(v) * p / q);
+    let w = (1.0 + off * g).sqrt();
+    let at = off / (p * q).sqrt() * w;
+    let correction = (p * q).sqrt() * g / (w * (1.0 + w));
+    0.5 * libm::erfc(-at * (r / 2.0).sqrt()) - (-r * at * at / 2.0).exp() / (std::f64::consts::TAU * r).sqrt() * correction
+}
+
+/// P(a, x) of a large a, `off` how far x is from it as a part of it: the
+/// normal curve as the beta's, and its first correction.
+fn gamma_near_normal(a: f64, off: f64) -> f64 {
+    if off.abs() > 0.1 {
+        return if off < 0.0 { 0.0 } else { 1.0 };
+    }
+    let g = 2.0 * log_tail(off);
+    let w = (1.0 + off * g).sqrt();
+    let at = off * w;
+    let correction = g / (w * (1.0 + w));
+    0.5 * libm::erfc(-at * (a / 2.0).sqrt()) - (-a * at * at / 2.0).exp() / (std::f64::consts::TAU * a).sqrt() * correction
+}
+
+/// The lower incomplete gamma's series, 1 + x/(a+1) + x²/((a+1)(a+2)) + …,
+/// for x below a + 1: its terms fall.
+fn gamma_series(a: f64, x: f64) -> f64 {
+    let (mut sum, mut term, mut n) = (1.0, 1.0, 0.0);
+    while term > sum * 1e-17 {
+        n += 1.0;
+        term *= x / (a + n);
+        sum += term;
+    }
+    sum
+}
+
+/// The upper incomplete gamma's continued fraction (Lentz's method), for x
+/// at or past a + 1.
+fn gamma_fraction(a: f64, x: f64) -> f64 {
+    let held = |d: f64| if d.abs() < 1e-300 { 1e-300 } else { d };
+    let mut b = x + 1.0 - a;
+    let mut c = 1e300;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for n in 1..=TERMS {
+        let n = n as f64;
+        let an = -n * (n - a);
+        b += 2.0;
+        d = 1.0 / held(an * d + b);
+        c = held(b + an / c);
+        let step = d * c;
+        h *= step;
+        if (step - 1.0).abs() < 1e-15 {
             break;
         }
     }
-    front * f
+    h
 }
 
 /// Log-gamma function using Stirling's approximation (Lanczos).
@@ -111,59 +220,62 @@ fn ln_gamma(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (t.ln() * (x + 0.5)) - t + a.ln()
 }
 
-/// Lower regularized incomplete gamma function P(a, x) = γ(a, x) / Γ(a).
-/// Uses series expansion for small x, continued fraction for large x.
-fn lower_regularized_gamma(a: f64, x: f64) -> f64 {
-    if x <= 0.0 { return 0.0; }
-    // (all of it at an endless `x`, none under an endless `a`)
-    if x == f64::INFINITY || a == f64::INFINITY { return if a == f64::INFINITY { 0.0 } else { 1.0 }; }
-    if x < a + 1.0 {
-        // Series expansion
-        gamma_series(a, x)
-    } else {
-        // Continued fraction
-        1.0 - gamma_cf(a, x)
-    }
-}
-
-/// Series expansion for lower regularized incomplete gamma.
-fn gamma_series(a: f64, x: f64) -> f64 {
-    let ln_gamma_a = ln_gamma(a);
-    let mut sum = 1.0 / a;
-    let mut term = 1.0 / a;
-    for n in 1..terms(a) {
-        term *= x / (a + n as f64);
-        sum += term;
-        if term.abs() < sum.abs() * 1e-14 { break; }
-    }
-    sum * (-x + a * x.ln() - ln_gamma_a).exp()
-}
-
-/// Continued fraction for upper regularized incomplete gamma.
-fn gamma_cf(a: f64, x: f64) -> f64 {
-    let ln_gamma_a = ln_gamma(a);
-    let mut b = x + 1.0 - a;
-    let mut c = 1.0 / 1e-30;
-    let mut d = 1.0 / b;
-    let mut h = d;
-    for i in 1..terms(a) {
-        let an = -(i as f64) * (i as f64 - a);
-        b += 2.0;
-        d = an * d + b;
-        if d.abs() < 1e-30 { d = 1e-30; }
-        c = b + an / c;
-        if c.abs() < 1e-30 { c = 1e-30; }
-        d = 1.0 / d;
-        let del = d * c;
-        h *= del;
-        if (del - 1.0).abs() < 1e-14 { break; }
-    }
-    (-x + a * x.ln() - ln_gamma_a).exp() * h
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held to mpmath at large parameters, where two hundred terms had not
+    /// been enough, and at tiny arguments.
+    #[test]
+    fn the_incomplete_functions_hold_at_every_size() {
+        for (a, x, want) in [
+            (5e3, 5e3, 0.5018806340338173),
+            (5e3, 5010.0, 0.5580552789463424),
+            (5e4, 50100.0, 0.6730699893761954),
+            (5e5, 5e5, 0.5001880631966055),
+            (5e5, 498000.0, 0.0023148054846039395),
+            (2e7, 20009000.0, 0.9779023579187044),
+            (1e9, 999950000.0, 0.05692134171916056),
+            (1e12, 1000001000000.0, 0.8413447460685832),
+            (30.0, 12.0, 8.870138799144693e-6),
+            (0.001, 1e-30, 0.933792377658673),
+        ] {
+            let got = gammainc(a, x);
+            assert!((got / want - 1.0).abs() < 1e-12, "P({a}, {x}) is {got}, not {want}");
+        }
+        for (x, a, b, want) in [
+            (0.5, 5e7, 5e7, 0.5),
+            (0.5, 5e5, 5e5, 0.5),
+            (0.499, 5e4, 5e4, 0.26354493829704145),
+            (0.4999, 5e6, 5e6, 0.26354463153144103),
+            (0.49995, 5e7, 5e7, 0.1586552539314837),
+            (0.001, 1e3, 1e6, 0.5168114550311734),
+            (0.9999999996, 5e9, 0.5, 0.04550025494569685),
+            (0.9999999999999921, 5e14, 0.5, 0.004991312677371609),
+            (0.96, 50.0, 0.5, 0.0438608842601703),
+            (1e-20, 0.001, 1.0, 0.9549925860214359),
+        ] {
+            let got = betainc(x, a, b);
+            assert!((got / want - 1.0).abs() < 1e-12, "I_{x}({a}, {b}) is {got}, not {want}");
+        }
+    }
+
+    /// Where rounding puts both tails past the threshold the beta had
+    /// swapped them for ever, and the process ended (its stack overflowed).
+    #[test]
+    fn the_beta_swaps_its_tails_once() {
+        assert!((betainc(0.46571585254108694, 7939.819317446534, 9108.962342913566) - 0.5005599995905716).abs() < 1e-12);
+        assert!((betainc(0.6509896571229287, 10075020333236024.0, 5401447261906615.0) - 0.499999992283255).abs() < 1e-8);
+    }
+
+    #[test]
+    fn the_incomplete_functions_at_their_edges() {
+        assert_eq!((gammainc(0.0, 0.5), gammainc(2.0, f64::INFINITY), gammainc(f64::INFINITY, 2.0), gammainc(0.0, 0.0)), (1.0, 1.0, 0.0, 0.0));
+        assert_eq!((gammainc(1e9, 1.0), gammainc(1e9, 1e12), betainc(0.4, 1e9, 1e9), betainc(0.6, 1e9, 1e9)), (0.0, 1.0, 0.0, 1.0));
+        for none in [gammainc(-1.0, 2.0), gammainc(f64::NAN, 2.0), gammainc(2.0, f64::NAN), betainc(0.5, 0.0, 1.0), betainc(0.5, 1.0, -1.0), betainc(f64::NAN, 1.0, 1.0), betainc(0.5, f64::INFINITY, 1.0)] {
+            assert!(none.is_nan(), "{none}");
+        }
+    }
 
     /// The kernels at known values: I_x(1, 1) = x, P(1, x) = 1 - e^-x,
     /// ln Γ(5) = ln 24, and the symmetry I_x(a, b) = 1 - I_{1-x}(b, a)
@@ -180,10 +292,6 @@ mod tests {
         assert!((lgamma(0.5) - std::f64::consts::PI.sqrt().ln()).abs() < 1e-10);
     }
 
-    /// The functions far out, against mpmath: a point where rounding put
-    /// both `x` and `1 - x` past the fraction's threshold (it had called
-    /// itself without end), and parameters whose series needs more terms
-    /// than the 200 it took (`P(50000, 50000)` had been 0.31); a NaN is a NaN
     #[test]
     fn the_special_functions_far_out() {
         let near = |got: f64, want: f64| assert!((got - want).abs() <= 1e-9 * want.abs().max(1e-3), "{} for {}", got, want);
