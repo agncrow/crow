@@ -1,6 +1,6 @@
 [
   {"get": "/version"},
-  {"expect": "200 OK | content-type: text/plain | 3.18.0"},
+  {"expect": "200 OK | content-type: text/plain; charset=utf-8 | 3.18.0"},
   {"post": "/decoded", "body": "crow"},
-  {"expect": "200 OK | content-type: text/plain | crow"}
+  {"expect": "200 OK | content-type: text/plain; charset=utf-8 | crow"}
 ]

@@ -89,8 +89,7 @@ pub fn response_to_axum(crow_resp: CrowResponse) -> Response {
     // what a request sent, holding a line break that would split the
     // response — answers 500 with the reason, and the server's log says so
     // (it had answered `internal error`, and said nothing)
-    // (answered as every failure is, CrowResponse::stopped: axum's own
-    // text had carried a charset no other failure's answer does)
+    // (answered as every failure is, CrowResponse::stopped)
     if let Some(why) = unsendable(&crow_resp) {
         let id = crate::core::response::failure_id();
         eprintln!("crow: a response could not be sent [{}]: {}", id, why);
@@ -109,7 +108,7 @@ pub fn response_to_axum(crow_resp: CrowResponse) -> Response {
 
     // If no content-type was set, default to text/plain
     if !crow_resp.headers.contains_key("content-type") {
-        builder = builder.header(header::CONTENT_TYPE, "text/plain");
+        builder = builder.header(header::CONTENT_TYPE, crate::core::headers::TEXT_PLAIN);
     }
 
     let body = if let Some(feed) = crow_resp.feed {
@@ -260,7 +259,7 @@ mod tests {
         let axum_resp = response_to_axum(crow_resp);
         assert_eq!(
             axum_resp.headers().get("content-type").unwrap(),
-            "text/plain"
+            "text/plain; charset=utf-8"
         );
     }
 
@@ -321,7 +320,7 @@ mod tests {
             Ok(())
         });
         let axum_resp = response_to_axum(crow_resp);
-        assert_eq!(axum_resp.headers().get("content-type").unwrap(), "text/plain");
+        assert_eq!(axum_resp.headers().get("content-type").unwrap(), "text/plain; charset=utf-8");
         let body = axum::body::to_bytes(axum_resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"chunk 0\nchunk 1\nchunk 2\n");
     }

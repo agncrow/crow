@@ -1655,7 +1655,7 @@ ROUTE_VALUES = {
     "frame": Frame([{"a": 1, "b": "x", "on": True, "f": 1.5}, {"a": 2, "b": "y", "on": False, "f": 2.5}, {"a": 3, "b": "z", "on": True, "f": 3.5}]),
 }
 
-STOPPED = "HTTP/1.1 500 Internal Server Error | content-type: text/plain | the request could not be answered — the server's log has why, as <id>"
+STOPPED = "HTTP/1.1 500 Internal Server Error | content-type: text/plain; charset=utf-8 | the request could not be answered — the server's log has why, as <id>"
 
 
 def route_value(name):
@@ -1801,15 +1801,15 @@ def route_answer(form, names):
         if failing or body is None:
             return STOPPED
         if form == "text":
-            return answered(200, ["content-type: text/plain"], body)
+            return answered(200, ["content-type: text/plain; charset=utf-8"], body)
         if form == "html":
-            return answered(200, ["content-type: text/html"], body)
+            return answered(200, ["content-type: text/html; charset=utf-8"], body)
         if form == "bytes":
             return answered(200, ["content-type: application/octet-stream"], body.encode("utf-8"))
         if form == "respond":
-            return answered(201, ["content-type: text/plain"], body)
+            return answered(201, ["content-type: text/plain; charset=utf-8"], body)
         # (a response that names no type of its own is served as text)
-        return answered(302, ["content-type: text/plain", "location: " + body.strip()], "")
+        return answered(302, ["content-type: text/plain; charset=utf-8", "location: " + body.strip()], "")
     if form == "json":
         # a map, a record, a list or a frame; text is parsed, and anything
         # else refused
@@ -1842,7 +1842,7 @@ def route_answer(form, names):
         if not isinstance(shown, str):
             # (`str` of a column is a column of text, which put does not take)
             raise Err()
-        return STOPPED if failing else answered(200, ["content-type: text/plain"], shown + "|")
+        return STOPPED if failing else answered(200, ["content-type: text/plain; charset=utf-8"], shown + "|")
     raise Skip()
 
 
@@ -1883,16 +1883,16 @@ def read_answer(name):
         "params": asked(jsoned({"name": "ada", "n": "3"}), jsoned({"name": "héllo w", "n": "0"})),
         "query": asked(jsoned({"q": "hello world", "n": "3", "e": ""}), jsoned({"q": "a+b"}), jsoned({})),
         "method-path": asked(jsoned({"m": "GET", "p": "/cN"}), jsoned({"m": "GET", "p": "/cN"})),
-        "body-text": asked(ok("text/plain", "a nest"), ok("text/plain", "héllo"), ok("text/plain", "")),
-        "body-json": asked(ok("text/plain", json_text({"a": [1, 2], "b": "x"})), STOPPED),
-        "body-field": asked(ok("text/plain", "x"), ok("text/plain", "3"), STOPPED),
-        "status-read": asked(answered(404, ["content-type: text/plain"], "x"), STOPPED, STOPPED),
-        "header": asked(ok("text/plain", "hello"), STOPPED),
+        "body-text": asked(ok("text/plain; charset=utf-8", "a nest"), ok("text/plain; charset=utf-8", "héllo"), ok("text/plain; charset=utf-8", "")),
+        "body-json": asked(ok("text/plain; charset=utf-8", json_text({"a": [1, 2], "b": "x"})), STOPPED),
+        "body-field": asked(ok("text/plain; charset=utf-8", "x"), ok("text/plain; charset=utf-8", "3"), STOPPED),
+        "status-read": asked(answered(404, ["content-type: text/plain; charset=utf-8"], "x"), STOPPED, STOPPED),
+        "header": asked(ok("text/plain; charset=utf-8", "hello"), STOPPED),
         "form": asked(jsoned({"a": "1", "b": "two words", "c": "é"})),
         "files": asked(jsoned({"n": "1", "f": "field value", "name": "a.txt", "size": "10"})),
-        "method-named": asked(ok("text/plain", "made"), answered(405, [], "")),
+        "method-named": asked(ok("text/plain; charset=utf-8", "made"), answered(405, [], "")),
         # (limit = 2: a request a minute's share, 30 s, after the second)
-        "limit": asked(ok("text/plain", "ok"), ok("text/plain", "ok"), answered(429, ["content-type: text/plain; charset=utf-8"], "too many requests: try again in 30 s")),
+        "limit": asked(ok("text/plain; charset=utf-8", "ok"), ok("text/plain; charset=utf-8", "ok"), answered(429, ["content-type: text/plain; charset=utf-8"], "too many requests: try again in 30 s")),
         "nowhere": asked(answered(404, ["content-type: text/html; charset=utf-8"], "<!DOCTYPE html><title>Not found</title><p>no page at /cN/nowhere/else</p>")),
         "stopped": asked(STOPPED),
     }

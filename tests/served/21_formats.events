@@ -4,15 +4,15 @@
   {"get": "/table"},
   {"expect": "200 OK | content-type: application/vnd.apache.arrow.stream | <456 bytes: ffffffff"},
   {"get": "/flow?n=3"},
-  {"expect": "200 OK | content-type: text/plain | line 0\nline 1\nline 2\n"},
+  {"expect": "200 OK | content-type: text/plain; charset=utf-8 | line 0\nline 1\nline 2\n"},
   {"get": "/flow?n=x"},
-  {"expect": "500 Internal Server Error | content-type: text/plain | the request could not be answered — the server's log has why, as <id>"},
+  {"expect": "500 Internal Server Error | content-type: text/plain; charset=utf-8 | the request could not be answered — the server's log has why, as <id>"},
   {"get": "/broken"},
-  {"expect": "500 Internal Server Error | content-type: text/plain | the request could not be answered — the server's log has why, as <id>"},
+  {"expect": "500 Internal Server Error | content-type: text/plain; charset=utf-8 | the request could not be answered — the server's log has why, as <id>"},
   {"get": "/fail?word=2"},
-  {"expect": "200 OK | content-type: text/plain | one\n2\n"},
+  {"expect": "200 OK | content-type: text/plain; charset=utf-8 | one\n2\n"},
   {"get": "/fail?word=x"},
-  {"expect": "200 OK | content-type: text/plain | one\n"},
+  {"expect": "200 OK | content-type: text/plain; charset=utf-8 | one\n"},
   {"get": "/halt"},
-  {"expect": "200 OK | content-type: text/plain | one\n"}
+  {"expect": "200 OK | content-type: text/plain; charset=utf-8 | one\n"}
 ]

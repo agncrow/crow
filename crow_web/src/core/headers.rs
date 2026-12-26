@@ -19,8 +19,11 @@ pub const CACHE_CONTROL: &str = "cache-control";
 // ---- Common content type values ----
 
 pub const APPLICATION_JSON: &str = "application/json";
-pub const TEXT_HTML: &str = "text/html";
-pub const TEXT_PLAIN: &str = "text/plain";
+/// (text Crow writes is UTF-8, and says so: a browser takes a bare
+/// `text/plain` or `text/html` for its reader's old encoding, and `café` had
+/// shown as `cafÃ©`)
+pub const TEXT_HTML: &str = "text/html; charset=utf-8";
+pub const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
 pub const APPLICATION_FORM: &str = "application/x-www-form-urlencoded";
 pub const MULTIPART_FORM: &str = "multipart/form-data";
 

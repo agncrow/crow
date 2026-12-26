@@ -3069,8 +3069,8 @@ mod tests {
             Value::Response(r) => (r.status, r.headers.get("content-type").cloned().unwrap_or_default(), r.body.clone()),
             other => panic!("{} is {:?}", n, other),
         };
-        assert_eq!(answer("t"), (200, "text/plain".to_string(), "hi".to_string()));
-        assert_eq!(answer("h"), (200, "text/html".to_string(), "<p>x</p>".to_string()));
+        assert_eq!(answer("t"), (200, "text/plain; charset=utf-8".to_string(), "hi".to_string()));
+        assert_eq!(answer("h"), (200, "text/html; charset=utf-8".to_string(), "<p>x</p>".to_string()));
         assert_eq!(answer("j"), (200, "application/json".to_string(), "{\"a\":\"b\"}".to_string()));
         assert_eq!(answer("r").0, 201);
         match &it.var("w").unwrap().value {

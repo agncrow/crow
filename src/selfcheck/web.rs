@@ -591,7 +591,7 @@ mod tests {
     fn a_page_is_read_as_its_root() {
         let answer = "HTTP/1.1 200 OK | content-type: text/html; charset=utf-8 | <!DOCTYPE html><html><head><style>x</style></head><body>\n<div id=\"crow-root\"><div><p>a &lt; b</p></div></div>\n<script>var t = '1f';</script></body></html>";
         assert_eq!(page_root(answer), "HTTP/1.1 200 OK | <div><p>a &lt; b</p></div>");
-        let failed = "HTTP/1.1 500 Internal Server Error | content-type: text/plain | the request could not be answered";
+        let failed = "HTTP/1.1 500 Internal Server Error | content-type: text/plain; charset=utf-8 | the request could not be answered";
         assert_eq!(page_root(failed), failed);
     }
 

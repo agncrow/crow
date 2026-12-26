@@ -283,25 +283,25 @@ impl CrowResponse {
     /// the log names if it fails (answering the reason) or stops.
     pub fn stream(name: &str, feed: impl FnOnce(Put) -> Result<(), String> + Send + 'static) -> Self {
         let mut resp = Self::new(200, "");
-        resp.headers.insert("content-type".to_string(), "text/plain".to_string());
+        resp.headers.insert("content-type".to_string(), super::headers::TEXT_PLAIN.to_string());
         let feed: FeedFn = Box::new(feed);
         resp.feed = Some(Feed(Arc::new(Mutex::new(Some((name.to_string(), feed))))));
         resp
     }
 
-    /// HTML response (status 200, content-type: text/html).
+    /// HTML response (status 200, content-type: text/html, in UTF-8).
     pub fn html(body: impl Into<String>) -> Self {
         let mut resp = Self::new(200, body);
         resp.headers
-            .insert("content-type".to_string(), "text/html".to_string());
+            .insert("content-type".to_string(), super::headers::TEXT_HTML.to_string());
         resp
     }
 
-    /// Plain text response (status 200, content-type: text/plain).
+    /// Plain text response (status 200, content-type: text/plain, in UTF-8).
     pub fn text(body: impl Into<String>) -> Self {
         let mut resp = Self::new(200, body);
         resp.headers
-            .insert("content-type".to_string(), "text/plain".to_string());
+            .insert("content-type".to_string(), super::headers::TEXT_PLAIN.to_string());
         resp
     }
 
@@ -391,7 +391,7 @@ mod tests {
     fn test_response_html() {
         let resp = CrowResponse::html("<h1>Hello</h1>");
         assert_eq!(resp.status, 200);
-        assert_eq!(resp.headers.get("content-type").unwrap(), "text/html");
+        assert_eq!(resp.headers.get("content-type").unwrap(), "text/html; charset=utf-8");
         assert_eq!(resp.body, "<h1>Hello</h1>");
     }
 
@@ -399,7 +399,7 @@ mod tests {
     fn test_response_text() {
         let resp = CrowResponse::text("hello");
         assert_eq!(resp.status, 200);
-        assert_eq!(resp.headers.get("content-type").unwrap(), "text/plain");
+        assert_eq!(resp.headers.get("content-type").unwrap(), "text/plain; charset=utf-8");
         assert_eq!(resp.body, "hello");
     }
 
@@ -447,7 +447,7 @@ mod tests {
             }
             Ok(())
         });
-        assert_eq!(resp.headers.get("content-type").unwrap(), "text/plain");
+        assert_eq!(resp.headers.get("content-type").unwrap(), "text/plain; charset=utf-8");
         let got = Arc::new(Mutex::new(Vec::new()));
         let into = got.clone();
         resp.feed.clone().unwrap().run(move |chunk| {
