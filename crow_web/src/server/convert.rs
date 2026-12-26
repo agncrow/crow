@@ -24,12 +24,20 @@ pub async fn request_from_axum(req: Request) -> Result<CrowRequest, Response> {
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
 
-    // Headers → a map (lowercase keys), in Crow's own map order
-    let headers: std::collections::BTreeMap<String, String> = req
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
+    // Headers → a map (lowercase keys), in Crow's own map order: text beyond
+    // ASCII as it came, and a header sent more than once as one, its values
+    // joined as HTTP joins them (a cookie's by `; `, any other's by `, `)
+    let mut headers: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (k, v) in req.headers() {
+        let v = String::from_utf8_lossy(v.as_bytes());
+        headers
+            .entry(k.as_str().to_string())
+            .and_modify(|had| {
+                had.push_str(if k == header::COOKIE { "; " } else { ", " });
+                had.push_str(&v);
+            })
+            .or_insert_with(|| v.to_string());
+    }
 
     // Query string → a map
     let query = req
@@ -168,6 +176,26 @@ mod tests {
         assert_eq!(crow_req.headers.get("x-custom").unwrap(), "hello");
         assert_eq!(crow_req.body, r#"{"name":"alice"}"#);
         assert!(crow_req.params.is_empty());
+    }
+
+    /// A header's text beyond ASCII reaches the program, and a header sent
+    /// more than once whole: the first had come empty, and of the second
+    /// only the last value.
+    #[tokio::test]
+    async fn a_requests_headers_reach_the_program_whole() {
+        let req = HttpRequest::builder()
+            .uri("/")
+            .header("x-city", header::HeaderValue::from_bytes("Zürich".as_bytes()).unwrap())
+            .header("x-forwarded-for", "10.0.0.1")
+            .header("x-forwarded-for", "10.0.0.2")
+            .header("cookie", "a=1")
+            .header("cookie", "b=2")
+            .body(Body::empty())
+            .unwrap();
+        let got = request_from_axum(req).await.unwrap_or_else(|_| panic!("a request")).headers;
+        assert_eq!(got["x-city"], "Zürich");
+        assert_eq!(got["x-forwarded-for"], "10.0.0.1, 10.0.0.2");
+        assert_eq!(got["cookie"], "a=1; b=2");
     }
 
     #[tokio::test]
