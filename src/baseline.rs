@@ -921,11 +921,12 @@ fn walk_view(m: &Model, view: &str, stmts: &[Stmt], mut env: Env, conds: Vec<Str
 
 // ---------------------------------------------------------------- derivation
 
-fn read_names(m: &Model, body: &[Stmt]) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, bool) {
+fn read_names(m: &Model, body: &[Stmt], derivation: bool) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, bool) {
     let bodies: BTreeMap<String, Vec<Stmt>> = m.fns.iter().filter(|(n, _)| !m.derives.contains(*n)).map(|(n, (_, b))| (n.clone(), b.clone())).collect();
     let params: BTreeMap<String, Vec<String>> = m.fns.iter().map(|(n, (ps, _))| (n.clone(), ps.clone())).collect();
     let owned = crate::derive::owned_tables(m.stmts, &bodies);
-    let rs = crate::derive::read_set(body, &m.facts, &m.derives, &bodies, &params, &owned);
+    let of = if derivation { crate::derive::read_set } else { crate::derive::own_read_set };
+    let rs = of(body, &m.facts, &m.derives, &bodies, &params, &owned);
     (rs.facts, rs.derives, rs.tables, rs.now)
 }
 
@@ -964,7 +965,7 @@ pub fn derive_artifacts(stmts: &[Stmt], ctx: &TypeContext, parts: &BTreeMap<Stri
     for v in &views {
         if let Some((params, body)) = fns.get(v) {
             view_trees.insert(v.clone(), view_tree(&m, v, params, body, &mut wiring));
-            let (f, d, _, _) = read_names(&m, body);
+            let (f, d, _, _) = read_names(&m, body, false);
             view_reads.insert(v.clone(), f.into_iter().chain(d).collect());
         }
     }
@@ -1027,7 +1028,7 @@ pub fn derive_artifacts(stmts: &[Stmt], ctx: &TypeContext, parts: &BTreeMap<Stri
     let mut derive_lines: BTreeMap<String, String> = BTreeMap::new();
     for s in stmts {
         if let Stmt::Derive { name, fresh, body } = s {
-            let (f, d, tables, now) = read_names(&m, body);
+            let (f, d, tables, now) = read_names(&m, body, true);
             for r in f.iter().chain(d.iter()) { readers.entry(r.clone()).or_default().insert(name.clone()); }
             let mut reads: Vec<String> = f.iter().chain(d.iter()).cloned().collect();
             if now { reads.push("now[]".into()); }
@@ -1039,7 +1040,7 @@ pub fn derive_artifacts(stmts: &[Stmt], ctx: &TypeContext, parts: &BTreeMap<Stri
     }
     for (h, paths) in &sigs {
         for p in paths {
-            let (f, d, _, _) = read_names(&m, &fns[h].1);
+            let (f, d, _, _) = read_names(&m, &fns[h].1, false);
             for r in f.iter().chain(d.iter()) { readers.entry(r.clone()).or_default().insert(h.clone()); }
             let _ = p;
         }

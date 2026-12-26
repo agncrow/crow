@@ -44,6 +44,11 @@ pub struct ReadSet {
     /// names it assigns, which are its own and not the program's facts or
     /// derivations (a part's `fills` beside the entry's `derive fills`)
     own: BTreeSet<String>,
+    /// whether a function handed as a value (`any[rows, big]`) is read as
+    /// one called is: a derivation's is, what it is handed to calls it; a
+    /// view's or a handler's may be a control's (`click = add`), whose
+    /// reads are its own
+    handed: bool,
 }
 
 /// The program's facts: top-level assignments that hold state. A database
@@ -315,7 +320,33 @@ pub fn read_set(
     params: &BTreeMap<String, Vec<String>>,
     owned_tables: &BTreeSet<String>,
 ) -> ReadSet {
-    let mut rs = ReadSet { params: params.clone(), ..ReadSet::default() };
+    read_set_of(body, facts, derives, fns, params, owned_tables, true)
+}
+
+/// What a view or a handler reads itself, as `read_set` reads a
+/// derivation's body, but for the functions it hands on: a control's
+/// handler reads what it reads when it runs.
+pub fn own_read_set(
+    body: &[Stmt],
+    facts: &BTreeSet<String>,
+    derives: &BTreeSet<String>,
+    fns: &BTreeMap<String, Vec<Stmt>>,
+    params: &BTreeMap<String, Vec<String>>,
+    owned_tables: &BTreeSet<String>,
+) -> ReadSet {
+    read_set_of(body, facts, derives, fns, params, owned_tables, false)
+}
+
+fn read_set_of(
+    body: &[Stmt],
+    facts: &BTreeSet<String>,
+    derives: &BTreeSet<String>,
+    fns: &BTreeMap<String, Vec<Stmt>>,
+    params: &BTreeMap<String, Vec<String>>,
+    owned_tables: &BTreeSet<String>,
+    handed: bool,
+) -> ReadSet {
+    let mut rs = ReadSet { params: params.clone(), handed, ..ReadSet::default() };
     let mut visited: BTreeSet<String> = BTreeSet::new();
     walk_stmts(body, facts, derives, fns, &mut visited, &mut rs);
     // (the files are the program's own: what it reads of them moves when
@@ -324,6 +355,7 @@ pub fn read_set(
     rs.aliases.clear();
     rs.params.clear();
     rs.own.clear();
+    rs.handed = false;
     rs
 }
 
@@ -387,6 +419,9 @@ fn walk_stmts(stmts: &[Stmt], facts: &BTreeSet<String>, derives: &BTreeSet<Strin
             }
             Stmt::MultiAssign { values, .. } => for v in values { walk_expr(v, facts, derives, fns, visited, rs) },
             Stmt::FieldAssign { object, value, .. } => { walk_expr(object, facts, derives, fns, visited, rs); walk_expr(value, facts, derives, fns, visited, rs); }
+            Stmt::IndexAssign { object, index, value } => {
+                for e in [object, index, value] { walk_expr(e, facts, derives, fns, visited, rs); }
+            }
             Stmt::ExprStmt(e) | Stmt::Return(Some(e)) => walk_expr(e, facts, derives, fns, visited, rs),
             Stmt::If { condition, then_body, else_body } => {
                 walk_expr(condition, facts, derives, fns, visited, rs);
@@ -430,16 +465,40 @@ pub fn interpolation_exprs(s: &str) -> Vec<Expr> {
     out
 }
 
+/// A name read: the body's own, a derivation, a fact, or a function —
+/// called here, or handed to what calls it (`handed`) — whose reads are
+/// this body's too.
+fn read_name(n: &str, called: bool, facts: &BTreeSet<String>, derives: &BTreeSet<String>, fns: &BTreeMap<String, Vec<Stmt>>, visited: &mut BTreeSet<String>, rs: &mut ReadSet) {
+    if rs.own.contains(n) {
+        return;
+    }
+    if derives.contains(n) {
+        rs.derives.insert(n.to_string());
+    } else if facts.contains(n) {
+        rs.facts.insert(n.to_string());
+    } else if (called || rs.handed)
+        && let Some(body) = fns.get(n)
+        && visited.insert(n.to_string())
+    {
+        // a function's locals are its own: its parameters and what it binds
+        // are not the program's names — but a fact it assigns is written,
+        // not bound
+        let mut own: BTreeSet<String> = rs.params.get(n).map(|ps| ps.iter().cloned().collect()).unwrap_or_default();
+        let mut bound = BTreeSet::new();
+        bound_names(body, &mut bound);
+        own.extend(bound.into_iter().filter(|b| !facts.contains(b)));
+        let outer = (std::mem::take(&mut rs.aliases), std::mem::replace(&mut rs.own, own));
+        walk_stmts(body, facts, derives, fns, visited, rs);
+        (rs.aliases, rs.own) = outer;
+    }
+}
+
 fn walk_expr(e: &Expr, facts: &BTreeSet<String>, derives: &BTreeSet<String>, fns: &BTreeMap<String, Vec<Stmt>>, visited: &mut BTreeSet<String>, rs: &mut ReadSet) {
     match e {
         Expr::Str(s) if s.contains('`') => {
             for inner in interpolation_exprs(s) { walk_expr(&inner, facts, derives, fns, visited, rs); }
         }
-        Expr::Ident(n) => {
-            if rs.own.contains(n) {}
-            else if derives.contains(n) { rs.derives.insert(n.clone()); }
-            else if facts.contains(n) { rs.facts.insert(n.clone()); }
-        }
+        Expr::Ident(n) => read_name(n, false, facts, derives, fns, visited, rs),
         Expr::Call { callee, args } => {
             if let Expr::Ident(n) = callee.as_ref() {
                 if n == "now" { rs.now = true; }
@@ -483,22 +542,9 @@ fn walk_expr(e: &Expr, facts: &BTreeSet<String>, derives: &BTreeSet<String>, fns
                         }
                     }
                 }
-                if let Some(body) = fns.get(n) {
-                    if visited.insert(n.clone()) {
-                        // a function's locals are its own: its parameters and
-                        // what it binds are not the program's names — but a
-                        // fact it assigns is written, not bound
-                        let aliases = std::mem::take(&mut rs.aliases);
-                        let mut own: BTreeSet<String> = rs.params.get(n).map(|ps| ps.iter().cloned().collect()).unwrap_or_default();
-                        let mut bound = BTreeSet::new();
-                        bound_names(body, &mut bound);
-                        own.extend(bound.into_iter().filter(|b| !facts.contains(b)));
-                        let outer = std::mem::replace(&mut rs.own, own);
-                        walk_stmts(body, facts, derives, fns, visited, rs);
-                        rs.own = outer;
-                        rs.aliases = aliases;
-                    }
-                }
+                // (the function called, or the value an item is read of:
+                // `prices['a']` is written as a call is, and reads `prices`)
+                read_name(n, true, facts, derives, fns, visited, rs);
             } else {
                 // (a module's reader through its name: `frame.load[path]`)
                 if let Expr::FieldAccess { field, .. } = callee.as_ref()
@@ -534,6 +580,7 @@ pub fn called_fns(body: &[Stmt], fns: &BTreeMap<String, Vec<Stmt>>) -> BTreeSet<
                 Stmt::Assign { value, .. } | Stmt::ExprStmt(value) | Stmt::Return(Some(value)) => walk_e(value, fns, out),
                 Stmt::MultiAssign { values, .. } => for v in values { walk_e(v, fns, out) },
                 Stmt::FieldAssign { object, value, .. } => { walk_e(object, fns, out); walk_e(value, fns, out); }
+                Stmt::IndexAssign { object, index, value } => for e in [object, index, value] { walk_e(e, fns, out) },
                 Stmt::If { condition, then_body, else_body } => { walk_e(condition, fns, out); walk(then_body, fns, out); if let Some(eb) = else_body { walk(eb, fns, out); } }
                 Stmt::For { iter, body, .. } => { walk_e(iter, fns, out); walk(body, fns, out); }
                 Stmt::While { condition, body } => { walk_e(condition, fns, out); walk(body, fns, out); }
@@ -578,6 +625,8 @@ pub fn owned_tables(stmts: &[Stmt], fns: &BTreeMap<String, Vec<Stmt>>) -> BTreeS
             match st {
                 Stmt::Assign { value, .. } | Stmt::ExprStmt(value) | Stmt::Return(Some(value)) => walk_e(value, out),
                 Stmt::MultiAssign { values, .. } => for v in values { walk_e(v, out) },
+                Stmt::FieldAssign { object, value, .. } => { walk_e(object, out); walk_e(value, out); }
+                Stmt::IndexAssign { object, index, value } => for e in [object, index, value] { walk_e(e, out) },
                 Stmt::If { condition, then_body, else_body } => { walk_e(condition, out); walk(then_body, out); if let Some(eb) = else_body { walk(eb, out); } }
                 Stmt::For { iter, body, .. } => { walk_e(iter, out); walk(body, out); }
                 Stmt::While { condition, body } => { walk_e(condition, out); walk(body, out); }
@@ -1711,6 +1760,50 @@ mod tests {
         let body = parse("rows = query[book, 'SELECT id FROM cards WHERE board = ?', [3]]\nreturn rows\n");
         let rs = read_set(&body, &facts, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
         assert!(rs.keys.is_empty());
+    }
+
+    /// `prices['a']` is written as a call is, and reads `prices`; so does an
+    /// item written into a list or a map of the derivation's own, at its key
+    /// and its value. Neither was a read: the derivation was held by the app
+    /// and kept its first value, whatever any session changed.
+    #[test]
+    fn an_item_read_or_written_is_a_read() {
+        let facts: BTreeSet<String> = ["prices".to_string(), "picked".to_string(), "factor".to_string()].into_iter().collect();
+        let derives: BTreeSet<String> = ["rows".to_string(), "me".to_string()].into_iter().collect();
+        let reads = |body: &str| {
+            let rs = read_set(&body_of(body), &facts, &derives, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
+            rs.facts.into_iter().chain(rs.derives).collect::<Vec<String>>()
+        };
+        assert_eq!(reads("return prices['a']\n"), ["prices"]);
+        assert_eq!(reads("return '`prices[picked]` today'\n"), ["picked", "prices"]);
+        assert_eq!(reads("return rows[0].at\n"), ["rows"]);
+        assert_eq!(reads("m = map[a = 1]\nm[picked] = factor\nreturn m\n"), ["factor", "picked"]);
+        assert_eq!(reads("m = [1, 2]\nm[0] = rows[1]\nreturn m[0]\n"), ["rows"]);
+    }
+
+    /// A derivation reads what a function it hands on reads (`any[rows,
+    /// big]` calls it); a view that hands a control its handler reads
+    /// nothing of the handler's.
+    #[test]
+    fn a_function_handed_to_what_calls_it_is_read() {
+        let facts: BTreeSet<String> = ["rows".to_string(), "limit".to_string(), "n".to_string()].into_iter().collect();
+        let fns: BTreeMap<String, Vec<Stmt>> = crate::build("fn big[r]\n    return r gt limit\nfn add[]\n    n = n + 1\n").unwrap().iter().filter_map(|s| if let Stmt::FnDecl { name, body, .. } = s { Some((name.clone(), body.clone())) } else { None }).collect();
+        let none = BTreeSet::new();
+        let rs = read_set(&body_of("return any[rows, big]\n"), &facts, &none, &fns, &BTreeMap::new(), &none);
+        assert_eq!(rs.facts.iter().cloned().collect::<Vec<_>>(), ["limit", "rows"]);
+        let rs = own_read_set(&body_of("return button['+', click = add]\n"), &facts, &none, &fns, &BTreeMap::new(), &none);
+        assert!(rs.facts.is_empty(), "{:?}", rs.facts);
+    }
+
+    /// The same as a page sees it, in a session's own words: what a handler
+    /// changed is what the derivations over its items read next.
+    #[test]
+    fn a_derivation_follows_the_items_it_reads() {
+        let src = "use web, ui\n\nstruct Row [at]\n\nprices = map[a = 1, b = 2]\nrows = [Row[1], Row[2]]\npicked = 'a'\nfactor = 2\n\nderive pair\n    return [factor, 2]\n\nderive of_pair\n    return pair[0]\n\nderive taken\n    return prices['a']\n\nderive written\n    m = map[a = 1]\n    m[picked] = factor\n    return len[keys[m]] * 10 + m[picked]\n\nderive nested\n    r = rows\n    return r[0].at\n\nfn alter[]\n    factor = 3\n    picked = 'b'\n    prices['a'] = 9\n    rows[0].at = 5\n\nview home[]\n    return p['of `of_pair`, read `taken`, written `written`, nested `nested`']\n\npage['/', home]\n\ntest items[]\n    a = app[home]\n    b = app[home]\n    assert['of 2, read 1, written 12, nested 1' in html[a]]\n    click[a, alter]\n    assert['of 3, read 9, written 23, nested 5' in html[a]]\n    assert['of 2, read 1, written 12, nested 1' in html[b]]\n";
+        let stmts = crate::build(src).unwrap();
+        let (issues, counts) = crate::checker::run_test_blocks(&stmts);
+        assert_eq!(counts.blocks, 1);
+        assert!(issues.is_empty(), "{:?}", issues.iter().map(|i| i.summary()).collect::<Vec<_>>());
     }
 
     #[test]
