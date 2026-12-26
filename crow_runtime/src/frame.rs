@@ -2866,9 +2866,10 @@ pub fn records(frame: &CrowFrame) -> serde_json::Value {
 }
 
 /// A frame from a Parquet file's bytes: integers are ints, floating and
-/// decimal numbers floats, text (and dictionary-encoded text) text, bools
-/// bools, timestamps and dates moments, and a null a missing cell. A
-/// column of another kind (a list, a struct, bytes) is refused, named.
+/// decimal numbers floats, text text, bools bools, timestamps and dates
+/// moments, a category its values' kind, and a null a missing cell (a
+/// column of nothing else, missing text). A column of another kind (a
+/// list, a struct, bytes) is refused, named.
 #[cfg(feature = "parquet")]
 pub fn from_parquet(bytes: Vec<u8>) -> Result<CrowFrame, String> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -2905,12 +2906,17 @@ where
     // each column's kind, and the Arrow type it is read as
     let mut kinds: Vec<(&'static str, DataType)> = Vec::new();
     for field in schema.fields() {
-        let kind = match field.data_type() {
+        // (a category is its values' kind, however it is laid out)
+        let holds = match field.data_type() {
+            DataType::Dictionary(_, values) => values.as_ref(),
+            t => t,
+        };
+        let kind = match holds {
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => ("int", DataType::Int64),
             DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => ("float", DataType::Float64),
             DataType::Boolean => ("bool", DataType::Boolean),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => ("text", DataType::Utf8),
-            DataType::Dictionary(_, v) if matches!(v.as_ref(), DataType::Utf8 | DataType::LargeUtf8) => ("text", DataType::Utf8),
+            // (a column of no cells but missing ones is text, as a CSV's is)
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => ("text", DataType::Utf8),
             // an instant stays the instant it is: a zoned timestamp keeps
             // its zone and only its unit changes (a cast to no zone reads
             // the zone's wall clock), and a date is its midnight in UTC
@@ -2956,12 +2962,17 @@ where
         let batch = batch.map_err(|e| format!("{}: {}", what, e))?;
         for (i, array) in batch.columns().iter().enumerate() {
             let name = schema.field(i).name();
-            let cast = if array.data_type() == &kinds[i].1 {
-                array.clone()
-            } else if let Some(ms) = whole_millis(array) {
+            let read_as = |array: &arrow::array::ArrayRef, kind: &DataType| arrow::compute::cast_with_options(array, kind, &options).map_err(|e| format!("{}: column '{}': {}", what, name, e));
+            let laid = match array.data_type() {
+                DataType::Dictionary(_, values) if kinds[i].0 == "moment" => read_as(array, values)?,
+                _ => array.clone(),
+            };
+            let cast = if laid.data_type() == &kinds[i].1 {
+                laid
+            } else if let Some(ms) = whole_millis(&laid) {
                 ms
             } else {
-                arrow::compute::cast_with_options(array, &kinds[i].1, &options).map_err(|e| format!("{}: column '{}': {}", what, name, e))?
+                read_as(&laid, &kinds[i].1)?
             };
             match cast.nulls() {
                 None => validity[i].extend(std::iter::repeat(true).take(cast.len())),
@@ -3169,6 +3180,33 @@ mod arrow_tests {
             assert_eq!(f.validity[c].to_vec(), vec![true, true, false, true]);
         }
         assert_eq!(parse_datetime("1969-12-31T23:59:59.9985").map(|(ms, _)| ms), Some(-2));
+    }
+
+    /// A column of nothing but missing cells (what pandas writes for notes
+    /// no row has) is missing text, and a category is its values' kind,
+    /// numbers and moments as text: either had refused the whole file
+    #[test]
+    fn a_parquet_column_of_nothing_and_a_category_of_numbers_load() {
+        use arrow::array::*;
+        use arrow::datatypes::Int8Type;
+        let none: ArrayRef = Arc::new(NullArray::new(3));
+        let of = |values: ArrayRef| -> ArrayRef { Arc::new(DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![Some(1), None, Some(0)]), values).unwrap()) };
+        let batch = arrow::record_batch::RecordBatch::try_from_iter([
+            ("none", none),
+            ("n", of(Arc::new(Int64Array::from(vec![10, 20])))),
+            ("at", of(Arc::new(TimestampNanosecondArray::from(vec![-1, 86_400_000_000_000])))),
+            ("s", of(Arc::new(StringArray::from(vec!["x", "y"])))),
+        ])
+        .unwrap();
+        let f = frame_of_batches(&batch.schema(), [Ok(batch)].into_iter(), "load").unwrap();
+        assert_eq!(f.data.iter().map(|c| c.dtype_name()).collect::<Vec<_>>(), ["str", "int", "datetime", "str"]);
+        assert_eq!(f.validity[0].to_vec(), vec![false; 3]);
+        assert!(matches!(f.data[1].as_ref(), Column::Int(v) if (v[0], v[2]) == (20, 10)));
+        assert!(matches!(f.data[2].as_ref(), Column::DateTime(v, _) if (v[0], v[2]) == (86_400_000, -1)));
+        assert!(matches!(f.data[3].as_ref(), Column::Str(v) if (&v[0], &v[2]) == ("y", "x")));
+        for c in 1..4 {
+            assert_eq!(f.validity[c].to_vec(), vec![true, false, true]);
+        }
     }
 }
 #[cfg(test)]
