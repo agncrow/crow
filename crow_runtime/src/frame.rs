@@ -551,18 +551,31 @@ pub fn load_csv(path: &str) -> Result<CrowFrame, String> {
     csv_frame(&content)
 }
 
+/// A CSV file's text as its lines are read: without the mark of its
+/// encoding (Excel writes one, and it had been part of the first column's
+/// name), and with `\n` for the bare `\r` an old Mac ended a line with,
+/// where the file has no other line break.
+pub(crate) fn csv_text(content: &str) -> std::borrow::Cow<'_, str> {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if text.contains('\r') && !text.contains('\n') {
+        std::borrow::Cow::Owned(text.replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// CSV text as a frame, each column's type read from its cells: a file's,
 /// or what a URL answered.
 pub fn csv_frame(content: &str) -> Result<CrowFrame, String> {
-    // the header: the column names
-    let newline_pos = content.find('\n').ok_or_else(|| "load: empty file".to_string())?;
-    let header = content[..newline_pos].trim();
+    let content = csv_text(content);
+    // the header: the column names, on the first line that is not blank
+    // (which the file may end with: a frame of no rows)
+    let header = lines_of(&content).next().ok_or_else(|| "load: empty file".to_string())?;
+    let body = content[header.as_ptr() as usize - content.as_ptr() as usize + header.len()..].trim_start_matches('\r');
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    let header = header.trim();
     let col_names: Vec<String> = if header.contains('"') { split_quoted(header) } else { header.split(',').map(|s| s.trim().to_string()).collect() };
     let ncols = col_names.len();
-    if ncols == 0 {
-        return Err("load: no columns found".to_string());
-    }
-    let body = &content[newline_pos + 1..];
     // a file with a quoted cell is split by the quoting rules, line by
     // line; one without takes the byte search
     let quoted = memchr::memchr(b'"', body.as_bytes()).is_some();
@@ -3155,6 +3168,28 @@ mod inference_tests {
         );
         assert!(frame.group("sym", &[("px", AggFn::Sum)]).is_ok());
         assert_eq!(frame.group("sym", &[("pxx", AggFn::Sum)]).err(), Some("group: column 'pxx' not found".to_string()));
+    }
+
+    /// A CSV file's mark of its encoding is no part of its first column's
+    /// name (Excel writes one), a header alone is a frame of no rows with
+    /// or without a line break after it, and a file whose lines end in a
+    /// bare `\r` is read by them; a file of nothing is refused
+    #[test]
+    fn a_csv_header_is_read_as_it_is_written() {
+        let read = |csv: &str| csv_frame(csv).unwrap_or_else(|e| panic!("{:?}: {}", csv, e));
+        let marked = read("\u{feff}id,x\n1,2\n");
+        assert_eq!(marked.columns, vec!["id", "x"]);
+        assert_eq!(read("\u{feff}\"id\",x\n1,2\n").columns, vec!["id", "x"]);
+        for csv in ["a,b", "a,b\n", "a,b\r\n", "\u{feff}a,b"] {
+            let f = read(csv);
+            assert_eq!((f.columns.clone(), f.nrows()), (vec!["a".to_string(), "b".to_string()], 0), "{:?}", csv);
+        }
+        let old_mac = read("a,b\r1,2\r3,4\r");
+        assert_eq!(old_mac.columns, vec!["a", "b"]);
+        assert!(matches!(old_mac.data[1].as_ref(), Column::Int(v) if v == &vec![2, 4]));
+        for nothing in ["", "\n", "\u{feff}", "  \r\n"] {
+            assert_eq!(csv_frame(nothing).unwrap_err(), "load: empty file", "{:?}", nothing);
+        }
     }
 }
 
