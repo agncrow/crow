@@ -2,11 +2,16 @@
 --- equal to nothing: interpreted, a record holding either had equalled
 --- itself (`p eq p`), where compiled it did not. A record holding a moment
 --- compares by instant and encodes as its text: compiled neither was built
---- (E0369, E0599).
+--- (E0369, E0599), and nor was the text of a record holding a frame or a
+--- frame's column. A map of whole numbers is equal to a map of the floats
+--- of the same value, as the lists are (E0308).
+use frame
 struct P[x]
 struct Pair[a, b]
 struct Read[n, text]
 struct Visit[at, name]
+struct Table[f, n]
+struct Column[c]
 p = P[float['nan']]
 q = P[1.5]
 log[p eq p, p ne p, q eq q, q ne q]
@@ -22,3 +27,15 @@ log[v eq w, v eq z, v ne z, encode[v]]
 log[encode[[v, z]], encode[map[last = z]]]
 visits = [v, z]
 log[z in visits, Visit[moment[1], 'first'] in visits]
+
+bars = frame.new[a = [1, 2]]
+table = Table[bars, 1]
+column = Column[bars.a]
+log[encode[table], table eq table]
+log[encode[column], column eq column]
+
+whole = map[a = 1]
+floats = map[a = 1.0]
+past = map[a = 2 ^ 70]
+log[whole eq floats, floats eq whole, whole ne floats, past eq whole]
+log[push[[], whole] eq push[[], floats]]

@@ -1284,7 +1284,10 @@ impl Emitter {
     /// Whether a value of this type encodes by the one JSON rule.
     fn ty_encodes(&self, t: &Ty, seen: &mut BTreeSet<String>) -> bool {
         match t {
-            Ty::Int | Ty::Big | Ty::Decimal | Ty::Fraction | Ty::Float | Ty::Bool | Ty::Str | Ty::Markup | Ty::Json | Ty::Tensor(..) | Ty::Moment => true,
+            // (a frame and its column too, as the records and the cells they
+            // are alone: a record holding one had not built where it was
+            // encoded, E0277; parity 639)
+            Ty::Int | Ty::Big | Ty::Decimal | Ty::Fraction | Ty::Float | Ty::Bool | Ty::Str | Ty::Markup | Ty::Json | Ty::Tensor(..) | Ty::Moment | Ty::Frame(_) | Ty::Column(_) => true,
             Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => self.ty_encodes(i, seen),
             Ty::Record(n) | Ty::OptRecord(n) => self.record_is(n, &|e, t, seen| e.ty_encodes(t, seen), seen),
             _ => false,

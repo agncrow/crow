@@ -1162,8 +1162,9 @@ impl Emitter {
     /// Two lists or maps compared whole, one of which holds parsed values:
     /// each as its JSON, compared as the interpreter compares them — numbers
     /// by value (Rust's `==` had told `2` from `2.0`, and had not built for a
-    /// list written down: `ids eq [1, 2]` of a response's ids). None for any
-    /// other two.
+    /// list written down: `ids eq [1, 2]` of a response's ids). Two that hold
+    /// maps of two kinds of number are compared so too (`map[a = 1] eq map[a
+    /// = 1.0]` had not built). None for any other two.
     fn parsed_lists(&self, op: &str, l: &str, lt: &Ty, r: &str, rt: &Ty) -> Option<String> {
         fn parsed(t: &Ty) -> bool {
             match t {
@@ -1180,8 +1181,16 @@ impl Emitter {
                 _ => false,
             }
         }
+        fn maps(t: &Ty) -> bool {
+            match t {
+                Ty::Map(..) => true,
+                Ty::List(i) | Ty::Result(i) => maps(i),
+                _ => false,
+            }
+        }
         let many = |t: &Ty| matches!(t, Ty::List(_) | Ty::Map(..) | Ty::Tensor(..));
-        if !matches!(op, "eq" | "ne") || !many(lt) || !many(rt) || !(parsed(lt) || parsed(rt)) || !plain(lt) || !plain(rt) {
+        let two_kinds = maps(lt) && maps(rt) && lt.to_rust_type() != rt.to_rust_type();
+        if !matches!(op, "eq" | "ne") || !many(lt) || !many(rt) || !(parsed(lt) || parsed(rt) || two_kinds) || !plain(lt) || !plain(rt) {
             return None;
         }
         let not = if op == "ne" { "!" } else { "" };
