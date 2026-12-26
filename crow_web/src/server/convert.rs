@@ -81,7 +81,7 @@ pub async fn request_from_axum(req: Request) -> Result<CrowRequest, Response> {
 
 /// Convert a `CrowResponse` into an axum `Response`.
 ///
-/// A feed (`stream[]`) takes priority: it runs on a blocking thread and
+/// A feed (`stream[]`) takes priority: it runs on a thread of its own and
 /// each chunk it puts is sent as it comes. Then a `binary_body` (used by
 /// `msgpack[]`, `arrow[]` and `bytes[]`), then the text `body`.
 pub fn response_to_axum(crow_resp: CrowResponse) -> Response {
@@ -116,7 +116,19 @@ pub fn response_to_axum(crow_resp: CrowResponse) -> Response {
         // a few chunks wait while the reader catches up; a reader who has
         // gone closes the channel, and put answers false
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
-        tokio::task::spawn_blocking(move || feed.run(move |chunk| tx.blocking_send(Ok(chunk)).is_ok()));
+        // a thread of its own: a feed lasts as long as its reader listens,
+        // and the server's threads for handlers are few (64 open streams
+        // had held them all, and no other handler that waits was answered)
+        let server = tokio::runtime::Handle::try_current().ok();
+        let run = move || {
+            let _server = server.as_ref().map(|s| s.enter());
+            feed.run(move |chunk| tx.blocking_send(Ok(chunk)).is_ok())
+        };
+        if let Err(e) = std::thread::Builder::new().name("crow-feed".to_string()).stack_size(crow_runtime::stops::STACK).spawn(run) {
+            let id = crate::core::response::failure_id();
+            eprintln!("crow: a stream could not start [{}]: {}", id, e);
+            return response_to_axum(CrowResponse::stopped(&id));
+        }
         Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
     } else if let Some(bytes) = crow_resp.binary_body {
         Body::from(bytes)
@@ -276,6 +288,28 @@ mod tests {
         let resp = response_to_axum(accented);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get("x-city").unwrap().as_bytes(), "Zürich".as_bytes());
+    }
+
+    /// An open stream holds none of the threads handlers run on: the spec
+    /// gives its feed a thread of its own, and as many open streams as the
+    /// server has threads had stopped every other handler that waits.
+    #[test]
+    fn an_open_stream_holds_no_handlers_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(1).enable_all().build().unwrap();
+        rt.block_on(async {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let resp = response_to_axum(CrowResponse::stream("open", move |put| {
+                put("began".to_string());
+                let _ = wait.recv();
+                Ok(())
+            }));
+            let mut body = resp.into_body().into_data_stream();
+            let first = futures_util::StreamExt::next(&mut body).await.unwrap().unwrap();
+            assert_eq!(&first[..], b"began");
+            let answered = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::task::spawn_blocking(|| 7)).await;
+            let _ = go.send(());
+            assert_eq!(answered.expect("another handler waited for the stream to end").unwrap(), 7);
+        });
     }
 
     #[tokio::test(flavor = "multi_thread")]
