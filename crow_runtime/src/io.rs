@@ -181,19 +181,19 @@ fn one_file(a: &str, b: &str) -> bool {
 }
 
 /// Parse CSV text into a Vec of BTreeMap<String, String>: the first row
-/// is the headers, each row after it a map — its lines and its fields read
+/// is the headers, each row after it a map — its rows and its fields read
 /// as `frame.load` reads them (a comma in quotes had parted a field, the
 /// quotes had stayed in the text, and a file's mark of its encoding in the
 /// first header).
 pub fn parse_csv_string(content: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
     let text = crate::frame::csv_text(content);
-    let mut lines = crate::frame::lines_of(&text);
-    let headers = lines.next().map(crate::frame::fields_in).ok_or_else(|| "csv: empty file".to_string())?;
-    let row = |line: &str| {
-        let mut fields = crate::frame::fields_in(line).into_iter();
+    let mut rows = crate::frame::rows_of(&text, crate::frame::breaks_in_quotes(&text));
+    let headers = rows.next().map(crate::frame::fields_in).ok_or_else(|| "csv: empty file".to_string())?;
+    let named = |row: &str| {
+        let mut fields = crate::frame::fields_in(row).into_iter();
         headers.iter().map(|h| (h.clone(), fields.next().unwrap_or_default())).collect()
     };
-    Ok(lines.map(row).collect())
+    Ok(rows.map(named).collect())
 }
 
 /// Fast numeric CSV loader — parses CSV directly into a flat Vec<f64>.

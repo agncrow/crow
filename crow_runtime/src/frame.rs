@@ -568,31 +568,33 @@ pub(crate) fn csv_text(content: &str) -> std::borrow::Cow<'_, str> {
 /// or what a URL answered.
 pub fn csv_frame(content: &str) -> Result<CrowFrame, String> {
     let content = csv_text(content);
+    let quoted = memchr::memchr(b'"', content.as_bytes()).is_some();
+    let broken = quoted && breaks_in_quotes(&content);
     // the header: the column names, on the first line that is not blank
     // (which the file may end with: a frame of no rows)
-    let header = lines_of(&content).next().ok_or_else(|| "load: empty file".to_string())?;
+    let header = rows_of(&content, broken).next().ok_or_else(|| "load: empty file".to_string())?;
     let body = content[header.as_ptr() as usize - content.as_ptr() as usize + header.len()..].trim_start_matches('\r');
     let body = body.strip_prefix('\n').unwrap_or(body);
     let col_names = fields_in(header.trim());
     let ncols = col_names.len();
-    // a file with a quoted cell is split by the quoting rules, line by
-    // line; one without takes the byte search
-    let quoted = memchr::memchr(b'"', body.as_bytes()).is_some();
+    // a file with a quoted cell is split by the quoting rules, row by
+    // row; one without takes the byte search
+    let quoted = quoted && memchr::memchr(b'"', body.as_bytes()).is_some();
 
     // the kinds, from a sample of the first rows: ints, floats, bools,
     // moments, or text — held by a dictionary where the sample shows few
     // distinct values (a symbol, a side)
     let mut sample: Vec<Vec<String>> = Vec::new();
-    for line in lines_of(body).take(SAMPLE_ROWS) {
-        sample.push(fields_of(line, ncols));
+    for row in rows_of(body, broken).take(SAMPLE_ROWS) {
+        sample.push(fields_of(row, ncols));
     }
     let present = |ci: usize| sample.iter().map(|f| f[ci].as_str()).filter(|s| !s.is_empty()).collect::<Vec<&str>>();
     let kinds: Vec<Kind> = (0..ncols).map(|ci| kind_of(&present(ci))).collect();
 
-    // the body cut into pieces at line ends, one per core and more, each
+    // the body cut into pieces where rows end, one per core and more, each
     // parsed on its own into parts of the columns
-    let pieces = pieces_of(body);
-    let parts: Vec<Part> = crate::cores::map_items(&pieces, body.len() / 16, |piece| parse_piece(piece, quoted, &kinds));
+    let pieces = pieces_of(body, broken);
+    let parts: Vec<Part> = crate::cores::map_items(&pieces, body.len() / 16, |piece| parse_piece(piece, quoted, broken, &kinds));
     let nrows: usize = parts.iter().map(|p| p.rows).sum();
 
     // the parts joined into columns; a column a part could not read in
@@ -601,7 +603,7 @@ pub fn csv_frame(content: &str) -> Result<CrowFrame, String> {
     let mut validity: Vec<Vec<bool>> = Vec::with_capacity(ncols);
     for ci in 0..ncols {
         if parts.iter().any(|p| p.failed[ci]) {
-            let (col, valid) = column_read_whole(body, quoted, ci, nrows);
+            let (col, valid) = column_read_whole(body, broken, ci, nrows);
             columns.push(col);
             validity.push(valid);
             continue;
@@ -661,52 +663,110 @@ fn kind_of(present: &[&str]) -> Kind {
     }
 }
 
-/// The body's lines, each without its line break (a `\r` before it too)
-/// and with empty lines left out.
-pub(crate) fn lines_of(body: &str) -> impl Iterator<Item = &str> {
+/// The body's rows, each without its line break (a `\r` before it too) and
+/// with empty lines left out: a line each, or, where a body is `broken`
+/// (`breaks_in_quotes`), the lines a cell in quotes runs over.
+pub(crate) fn rows_of(body: &str, broken: bool) -> impl Iterator<Item = &str> {
     let bytes = body.as_bytes();
     let mut start = 0;
-    memchr::memchr_iter(b'\n', bytes)
-        .map(Some)
-        .chain(std::iter::once(None))
-        .filter_map(move |nl| {
-            let end = nl.unwrap_or(bytes.len());
-            let line = &body[start..end];
-            start = end + 1;
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.trim().is_empty() {
-                None
-            } else {
-                Some(line)
+    let mut breaks = memchr::memchr_iter(b'\n', bytes);
+    std::iter::from_fn(move || {
+        while start <= bytes.len() {
+            let mut end = breaks.next().unwrap_or(bytes.len());
+            if broken {
+                let last = row_end(body, start, end).unwrap_or_else(|line| line);
+                while end < last {
+                    end = breaks.next().unwrap_or(bytes.len());
+                }
             }
-        })
+            let row = &body[start..end];
+            start = end + 1;
+            let row = row.strip_suffix('\r').unwrap_or(row);
+            if !row.trim().is_empty() {
+                return Some(row);
+            }
+        }
+        None
+    })
 }
 
-/// A line's fields: by the quoting rules where it has a quote, each trimmed
+/// Where the row that starts at `start` ends, its first line ending at
+/// `end`: there, or at the end of the line its cells' quotes close on.
+/// Where one never closes, the end of the line it opens on, as an error.
+/// (A quote opens a cell with nothing but blanks before it, as
+/// `split_quoted` reads one.)
+fn row_end(body: &str, start: usize, end: usize) -> Result<usize, usize> {
+    let bytes = body.as_bytes();
+    let (mut at, mut end) = (start, end);
+    if memchr::memchr(b'"', &bytes[at..end]).is_none() {
+        return Ok(end);
+    }
+    let mut blank = true;
+    while at < end {
+        let c = body[at..].chars().next().unwrap_or('\n');
+        if c == '"' && blank {
+            let mut from = at + 1;
+            let close = loop {
+                match memchr::memchr(b'"', &bytes[from..]).map(|k| from + k) {
+                    None => return Err(end),
+                    // (written twice, it is a quote of the cell's text)
+                    Some(q) if bytes.get(q + 1) == Some(&b'"') => from = q + 2,
+                    Some(q) => break q,
+                }
+            };
+            blank = body[at + 1..close].trim().is_empty();
+            at = close + 1;
+            if close > end {
+                end = memchr::memchr(b'\n', &bytes[close..]).map_or(bytes.len(), |k| close + k);
+            }
+            continue;
+        }
+        blank = c == ',' || (blank && c.is_whitespace());
+        at += c.len_utf8();
+    }
+    Ok(end)
+}
+
+/// Whether a cell in quotes of the body holds a line break: whether some
+/// line of it ends inside one.
+pub(crate) fn breaks_in_quotes(body: &str) -> bool {
+    memchr::memchr(b'"', body.as_bytes()).is_some()
+        && crate::cores::map_items(&pieces_of(body, false), body.len() / 16, |piece| rows_of(piece, false).any(|line| row_end(line, 0, line.len()).is_err())).contains(&true)
+}
+
+/// A row's fields: by the quoting rules where it has a quote, each trimmed
 /// where it has none.
-pub(crate) fn fields_in(line: &str) -> Vec<String> {
-    if line.contains('"') { split_quoted(line) } else { line.split(',').map(|f| f.trim().to_string()).collect() }
+pub(crate) fn fields_in(row: &str) -> Vec<String> {
+    if row.contains('"') { split_quoted(row) } else { row.split(',').map(|f| f.trim().to_string()).collect() }
 }
 
-/// A line's fields, `ncols` of them (a short line's rest empty, a long
-/// line's extra fields dropped).
-fn fields_of(line: &str, ncols: usize) -> Vec<String> {
-    let mut fields = fields_in(line);
+/// A row's fields, `ncols` of them (a short row's rest empty, a long
+/// row's extra fields dropped).
+fn fields_of(row: &str, ncols: usize) -> Vec<String> {
+    let mut fields = fields_in(row);
     fields.resize(ncols, String::new());
     fields
 }
 
-/// The body in pieces, each ending at a line end, one per core and more
-/// for a large file.
-fn pieces_of(body: &str) -> Vec<&str> {
+/// The body in pieces, each ending where a row ends, one per core and more
+/// for a large file. (Which line ends a row is known only from the rows
+/// before it where cells hold line breaks: those are walked in one pass.)
+fn pieces_of(body: &str, broken: bool) -> Vec<&str> {
     let bytes = body.as_bytes();
     let want = (rayon::current_num_threads() * 4).max(1);
     let size = (bytes.len() / want).max(1 << 20);
+    let line_from = |at: usize| memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |p| at + p);
     let mut pieces = Vec::new();
     let mut start = 0;
     while start < bytes.len() {
         let nominal = (start + size).min(bytes.len());
-        let end = if nominal >= bytes.len() { bytes.len() } else { memchr::memchr(b'\n', &bytes[nominal..]).map_or(bytes.len(), |p| nominal + p + 1) };
+        let mut end = if broken { start } else { nominal };
+        while broken && end < nominal {
+            end = (row_end(body, end, line_from(end)).unwrap_or_else(|line| line) + 1).min(bytes.len());
+        }
+        if !broken && end < bytes.len() {
+            end = (line_from(end) + 1).min(bytes.len());
+        }
         pieces.push(&body[start..end]);
         start = end;
     }
@@ -793,9 +853,9 @@ impl ColPart {
     }
 }
 
-/// A piece parsed: each line split once, each field pushed into its
+/// A piece parsed: each row split once, each field pushed into its
 /// column's part.
-fn parse_piece(piece: &str, quoted: bool, kinds: &[Kind]) -> Part {
+fn parse_piece(piece: &str, quoted: bool, broken: bool, kinds: &[Kind]) -> Part {
     let ncols = kinds.len();
     // the rows there are, counted first, so each part is allocated once
     let guess = memchr::memchr_iter(b'\n', piece.as_bytes()).count() + 1;
@@ -812,7 +872,7 @@ fn parse_piece(piece: &str, quoted: bool, kinds: &[Kind]) -> Part {
             part.failed[ci] = true;
         }
     };
-    for line in lines_of(piece) {
+    for line in rows_of(piece, broken) {
         part.rows += 1;
         if quoted && line.contains('"') {
             let fields = split_quoted(line);
@@ -899,13 +959,13 @@ fn join_parts(parts: Vec<&ColPart>, nrows: usize) -> Column {
 /// One column read whole, every cell's text kept until its kind is known
 /// (the slow way, for a column whose sample misled: an int column with
 /// `n/a` far down is text).
-fn column_read_whole(body: &str, quoted: bool, ci: usize, nrows: usize) -> (Column, Vec<bool>) {
+fn column_read_whole(body: &str, broken: bool, ci: usize, nrows: usize) -> (Column, Vec<bool>) {
     let mut cells: Vec<String> = Vec::with_capacity(nrows);
-    for line in lines_of(body) {
-        let field = if quoted && line.contains('"') {
-            split_quoted(line).into_iter().nth(ci).unwrap_or_default()
+    for row in rows_of(body, broken) {
+        let field = if row.contains('"') {
+            split_quoted(row).into_iter().nth(ci).unwrap_or_default()
         } else {
-            line.split(',').nth(ci).map_or(String::new(), |f| f.trim().to_string())
+            row.split(',').nth(ci).map_or(String::new(), |f| f.trim().to_string())
         };
         cells.push(field);
     }
@@ -914,10 +974,9 @@ fn column_read_whole(body: &str, quoted: bool, ci: usize, nrows: usize) -> (Colu
     (infer_and_convert_refs(&raw, &valid), valid)
 }
 
-/// A line's fields by the quoting rules (RFC 4180): a field in quotes may
-/// hold commas and quotes, a quote inside it written twice; a field not in
-/// quotes is trimmed, as the fast path trims one. A line break inside
-/// quotes is not read: the file is split into lines first.
+/// A row's fields by the quoting rules (RFC 4180): a field in quotes may
+/// hold commas, line breaks and quotes, a quote inside it written twice; a
+/// field not in quotes is trimmed, as the fast path trims one.
 fn split_quoted(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut field = String::new();
@@ -3303,6 +3362,38 @@ mod inference_tests {
         let one = CrowFrame::new(vec!["x".into()], vec![Column::Int(vec![1, 0, 3])], vec![vec![true, false, true]]);
         assert_eq!(trip(&one), one);
         assert_eq!(one.to_csv().unwrap(), "x\n1\n\"\"\n3\n");
+    }
+
+    /// A cell in quotes may hold a line break (RFC 4180), as `save` writes
+    /// one: the file is cut into rows outside its quotes, wherever the
+    /// pieces the cores read begin. A quote that never closes ends with its
+    /// line, and one inside a cell not in quotes is a character
+    #[test]
+    fn a_quoted_cell_holds_a_line_break() {
+        let read = |csv: &str| csv_frame(csv).unwrap_or_else(|e| panic!("{}", e));
+        let text = |f: &CrowFrame, c: usize| match f.data[c].as_ref() { Column::Str(t) => t.to_vec(), other => panic!("{}", other.dtype_name()) };
+        let f = read("t,n\n\"a\nb\",1\r\n\"x \"\"y\"\"\r\n\r\nz\",2\n5\" pipe,3\nplain,4\n");
+        assert_eq!(text(&f, 0), vec!["a\nb", "x \"y\"\r\n\r\nz", "5\" pipe", "plain"]);
+        assert!(matches!(f.data[1].as_ref(), Column::Int(v) if v == &vec![1, 2, 3, 4]));
+        assert_eq!(read("\"a\nb\",c\n1,2\n").columns, vec!["a\nb", "c"]);
+        let open = read("t,n\n\"never closed,1\nb,2\n");
+        assert_eq!(open.nrows(), 2);
+        assert!(matches!(open.data[1].as_ref(), Column::Int(v) if v[1] == 2));
+        let saved = CrowFrame::new(vec!["t".into(), "n".into()], vec![Column::strs(vec!["one\ntwo".into(), "\r".into(), "three".into()]), Column::Int(vec![1, 2, 3])], vec![vec![true; 3], vec![true; 3]]);
+        assert_eq!(read(&saved.to_csv().unwrap()), saved);
+        // `csv`'s rows are the same rows
+        let rows = crate::io::parse_csv_string("t,n\n\"a\nb\",1\nc,2\n").unwrap();
+        assert_eq!((rows.len(), rows[0]["t"].as_str(), rows[1]["n"].as_str()), (2, "a\nb", "2"));
+        // past a megabyte the file is read in pieces
+        let mut csv = "t,n,u\n".to_string();
+        let rows = 60_000;
+        for i in 0..rows {
+            csv.push_str(&format!("\"row {}\nis \"\"two\"\" lines, and a comma\",{},end\n", i, i));
+        }
+        let f = read(&csv);
+        assert_eq!(f.nrows(), rows);
+        assert!(matches!(f.data[1].as_ref(), Column::Int(v) if v.iter().enumerate().all(|(i, x)| *x == i as i64)));
+        assert!(text(&f, 0).iter().enumerate().all(|(i, t)| *t == format!("row {}\nis \"two\" lines, and a comma", i)));
     }
 }
 
