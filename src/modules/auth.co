@@ -57,9 +57,14 @@ fn _part_of[piece]
     return value
 
 --- `verify[token, secret]`: the claims a token carries, when it was signed
---- with this secret and has not expired; otherwise why not — not a token,
---- not signed with HS256, a signature that does not match, expired
+--- with this secret, has not expired and, where it says when it begins
+--- (`nbf`), has begun; otherwise why not — not a token, not signed with
+--- HS256, a signature that does not match, expired, not valid yet. An empty
+--- secret (one the program failed to read) verifies nothing: anyone signs
+--- with it
 fn verify[token, secret]
+    if len[secret] eq 0
+        return error['the secret is empty', 'auth']
     parts = split[token, '.']
     if len[parts] ne 3
         return error['not a token', 'auth']
@@ -82,6 +87,9 @@ fn verify[token, secret]
     if 'exp' in claims
         if float[claims.exp] lt float[now[]]
             return error['the token has expired', 'auth']
+    if 'nbf' in claims
+        if float[claims.nbf] gt float[now[]]
+            return error['the token is not valid yet', 'auth']
     return claims
 
 --- a token carries its claims and is refused with its reason; a token
@@ -98,6 +106,11 @@ test a_token_is_signed_and_read[]
     assert[verify['nothing', secret].reason eq 'not a token']
     old = sign[json['{"user":"bob","exp":1000}'], secret]
     assert[verify[old, secret].reason eq 'the token has expired']
+    early = sign[json['{"user":"bob","nbf":99999999999}'], secret]
+    assert[verify[early, secret].reason eq 'the token is not valid yet']
+    begun = sign[json['{"user":"bob","nbf":1000}'], secret]
+    assert[verify[begun, secret].ok]
+    assert[verify[token, ''].reason eq 'the secret is empty']
     assert[sign[map[x = 1], 'short'].reason eq 'a token\'s secret is 32 characters or more (got 5)']
     assert[sign[[1, 2], secret].reason eq 'a token\'s claims are a map or a record of them']
     bare = sign[map[], secret]
