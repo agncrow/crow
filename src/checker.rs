@@ -1122,14 +1122,70 @@ pub fn reactive_readers(ctx: &TypeContext) -> BTreeSet<String> {
     out
 }
 
+/// The names a body reaches: every function and builtin it calls, where a
+/// string writes the call too (`'gone: `rm[path]`'`); a module's called by
+/// the module's name (`db.connect[…]`), by its own; and a function of the
+/// program handed as a value to what calls it (`any[xs, noisy]`). The
+/// probes run what reaches nothing outside the program, on inputs of their
+/// own making: a call missed here is one they make. (`crow check` had
+/// opened a database at `connect['a']`, written files named after the
+/// inputs, and ended without a word where a string held `exit[code]`.)
+fn reached(body: &[Stmt], ctx: &TypeContext, out: &mut BTreeSet<String>) {
+    let module = |m: &str| ctx.bare_modules.contains(m) || ctx.module_aliases.contains_key(m) || ctx.registry.is_loaded(m);
+    each_expr_and_piece(body, &mut |e| match e {
+        Expr::Ident(n) if ctx.functions.contains_key(n) => {
+            out.insert(n.clone());
+        }
+        Expr::Call { callee, args } => match callee.as_ref() {
+            Expr::Ident(n) => {
+                out.insert(n.clone());
+                // a password hash is salted with fresh random bytes, so
+                // `hash[x, 'password']` — or an algorithm only named at run
+                // time — draws as rand does
+                if n == "hash" && !matches!(args.get(1), Some(Expr::Str(a)) if a != "password") {
+                    out.insert("rand".to_string());
+                }
+            }
+            Expr::FieldAccess { object, field } if matches!(object.as_ref(), Expr::Ident(m) if module(m)) => {
+                out.insert(field.clone());
+            }
+            _ => {}
+        },
+        _ => {}
+    });
+}
+
+/// Every expression of the statements (`type_infer::each_expr`), and those
+/// in the pieces of their texts: what `'gone: `rm[path]`'` writes is called
+/// as any call is.
+fn each_expr_and_piece(body: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+    let mut pieces: Vec<Stmt> = Vec::new();
+    crate::type_infer::each_expr(body, None, &mut |e, _| {
+        if let Expr::Str(s) = e {
+            pieces.extend(crate::derive::interpolation_exprs(s).into_iter().map(Stmt::ExprStmt));
+        }
+        f(e);
+    });
+    if !pieces.is_empty() {
+        each_expr_and_piece(&pieces, f);
+    }
+}
+
+/// Each function's `reached`, by its name.
+fn reach_graph(ctx: &TypeContext) -> BTreeMap<String, BTreeSet<String>> {
+    ctx.functions
+        .iter()
+        .map(|(name, sig)| {
+            let mut names = BTreeSet::new();
+            reached(&sig.body, ctx, &mut names);
+            (name.clone(), names)
+        })
+        .collect()
+}
+
 pub fn find_pure_functions(ctx: &TypeContext) -> BTreeSet<String> {
     let mut impure: BTreeSet<String> = BTreeSet::new();
-    let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (name, sig) in &ctx.functions {
-        let mut callees = BTreeSet::new();
-        collect_callees_from_stmts(&sig.body, &mut callees);
-        call_graph.insert(name.clone(), callees);
-    }
+    let call_graph = reach_graph(ctx);
     for (name, callees) in &call_graph {
         for c in callees {
             if impure_builtin(c.as_str()) {
@@ -1158,12 +1214,7 @@ pub fn find_pure_functions(ctx: &TypeContext) -> BTreeSet<String> {
 
 /// Detect functions that are recursive (directly or indirectly via the call graph).
 pub fn find_recursive_functions(ctx: &TypeContext) -> BTreeSet<String> {
-    let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (name, sig) in &ctx.functions {
-        let mut callees = BTreeSet::new();
-        collect_callees_from_stmts(&sig.body, &mut callees);
-        call_graph.insert(name.clone(), callees);
-    }
+    let call_graph = reach_graph(ctx);
     let mut recursive = BTreeSet::new();
     for name in ctx.functions.keys() {
         if is_reachable(name, name, &call_graph, &mut BTreeSet::new()) {
@@ -1235,16 +1286,15 @@ fn collect_callees_from_expr(expr: &Expr, callees: &mut BTreeSet<String>) {
         Expr::Call { callee, args } => {
             if let Expr::Ident(name) = callee.as_ref() {
                 callees.insert(name.clone());
-                // a password hash is salted with fresh random bytes, so
-                // `hash[x, 'password']` — or an algorithm only named at run
-                // time — draws as rand does
-                if name == "hash" && !matches!(args.get(1), Some(Expr::Str(a)) if a != "password") {
-                    callees.insert("rand".to_string());
-                }
             }
             collect_callees_from_expr(callee, callees);
             for a in args { collect_callees_from_expr(a, callees); }
         }
+        // (a call a string writes, and one a named argument is given)
+        Expr::Str(s) if s.contains('`') => {
+            for e in crate::derive::interpolation_exprs(s) { collect_callees_from_expr(&e, callees); }
+        }
+        Expr::Named { value, .. } => collect_callees_from_expr(value, callees),
         Expr::BinOp { left, right, .. } => {
             collect_callees_from_expr(left, callees);
             collect_callees_from_expr(right, callees);
@@ -2844,6 +2894,18 @@ mod tests {
         );
     }
 
+    /// A handler waits where a string or a named argument writes the call
+    /// too.
+    #[test]
+    fn a_wait_written_in_a_string_is_a_wait() {
+        let src = "use web, ui\n\ntold = ''\n\nfn slow[]\n    told = 'waited `sleep[2]`'\n\nview render[]\n    return div[p[told], button['go', click = slow]]\n\nserve[3000]\n";
+        let stmts = crate::build(src).unwrap();
+        let mut ctx = TypeContext::new();
+        ctx.infer_program(&stmts);
+        let issues = find_blocking_in_handlers(&ctx, &find_fn_lines(&stmts));
+        assert!(issues.iter().any(|i| matches!(i, Issue::BlockingInHandler { handler, builtin, .. } if handler == "slow" && builtin == "sleep")), "{:?}", issues);
+    }
+
     /// A view that waits, queries or reads a file never reaches the checker:
     /// the compiler refuses it first, so the checker's own rules for one
     /// (a view-rooted blocking finding, a remote query in a view and its
@@ -2899,6 +2961,29 @@ mod tests {
         let pure = find_pure_functions(&ctx);
         assert!(!pure.contains("digest"), "a salted hash is random");
         assert!(pure.contains("sum"), "a digest is pure");
+    }
+
+    /// A function that acts where a string or a named argument writes the
+    /// call, through a module's name, or by handing a function that does is
+    /// no pure function: `crow check` calls the pure ones itself, on inputs
+    /// it makes up.
+    #[test]
+    fn a_function_that_acts_through_a_string_or_a_module_is_not_pure() {
+        let src = "use db\nuse db as store\n\nfn in_text[path]\n    return 'gone: `rm[path]`'\nfn quits[code]\n    return 'bye `exit[code]`'\nfn by_module[path]\n    c = db.connect['sqlite://`path`']\n    return 1\nfn by_alias[path]\n    c = store.connect['sqlite://`path`']\n    return 1\nfn noisy[x]\n    log[x]\n    return x gt 1\nfn by_value[xs]\n    return any[xs, noisy]\nfn by_option[x]\n    return fmt[x, decimals = len['`rm[x]`']]\nstruct Bar [log]\nfn plain[b, i]\n    return b.log[i] + len['`i`']\nif false\n    log[in_text['z'], quits[1], by_module['z'], by_alias['z'], by_value[[1, 2]], by_option['1.5'], plain[Bar[[1, 2]], 0]]\n";
+        let (_, ctx) = parse_and_infer(src);
+        let pure = find_pure_functions(&ctx);
+        let kept: Vec<&str> = ["in_text", "quits", "by_module", "by_alias", "noisy", "by_value", "by_option", "plain"].into_iter().filter(|n| pure.contains(*n)).collect();
+        assert_eq!(kept, ["plain"], "a field named as a builtin is no call of it");
+    }
+
+    /// A function that calls itself where a string writes the call, or
+    /// hands itself on, is recursive: probed at the ints' edges it had run
+    /// off the stack.
+    #[test]
+    fn a_function_that_calls_itself_in_a_string_is_recursive() {
+        let src = "fn down[n]\n    if n eq 0\n        return ''\n    return 'x`down[n - 1]`'\nfn flat[n]\n    return 'x`n`'\nlog[down[2], flat[2]]\n";
+        let (_, ctx) = parse_and_infer(src);
+        assert_eq!(find_recursive_functions(&ctx).into_iter().collect::<Vec<_>>(), ["down"]);
     }
 
     #[test]
