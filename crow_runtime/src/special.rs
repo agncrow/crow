@@ -1,5 +1,6 @@
 //! Special mathematical functions and complex number operations for CrowTensor.
 
+use crate::int::{IBig, Int};
 use crate::tensor::CrowTensor;
 
 // ── Scalar special functions ───────────────────────────────────────────
@@ -32,20 +33,46 @@ pub fn erf_scalar(x: f64) -> f64 {
     libm::erf(x)
 }
 
-/// Bessel function of the first kind J_n(x), using series expansion.
+/// Bessel function of the first kind J_n(x), libm's: fifty terms of its
+/// series had been summed, which grow to e^x before they shrink, so past
+/// x = 30 no digit was right.
 fn bessel_scalar(x: f64, n: i64) -> f64 {
-    let n_abs = n.unsigned_abs() as usize;
-    let mut sum = 0.0;
-    for m in 0..50 {
-        let sign = if m % 2 == 0 { 1.0 } else { -1.0 };
-        let denom = gamma_scalar((m + 1) as f64) * gamma_scalar((m + n_abs + 1) as f64);
-        sum += sign / denom * (x / 2.0).powi((2 * m + n_abs) as i32);
+    let order = n.unsigned_abs() as f64;
+    // |J_n(x)| is at most |x/2|^n / n!: where that is below the smallest
+    // float the answer is 0, and no recurrence walks down from the order
+    if order > 0.0 && order * (x.abs() / 2.0).ln() - lgamma_scalar(order + 1.0) < -746.0 {
+        return 0.0;
     }
-    if n < 0 && n_abs % 2 == 1 {
-        -sum
-    } else {
-        sum
+    let j = i32::try_from(n.unsigned_abs()).map_or(f64::NAN, |k| libm::jn(k, x));
+    if n < 0 && n % 2 != 0 { -j } else { j }
+}
+
+/// n choose k: of whole numbers, their quotient of products worked out
+/// exactly and rounded once; between them the gamma function's; 0 where k
+/// lies outside 0 to n.
+fn choose_scalar(n: f64, k: f64) -> f64 {
+    if n.is_nan() || k.is_nan() {
+        return f64::NAN;
     }
+    if k < 0.0 || k > n {
+        return 0.0;
+    }
+    let whole = |x: f64| if x.fract() == 0.0 { Int::of_float(x).ok().map(|n| n.big()) } else { None };
+    let (Some(top), Some(k)) = (whole(n), whole(k)) else {
+        return (lgamma_scalar(n + 1.0) - lgamma_scalar(k + 1.0) - lgamma_scalar(n - k + 1.0)).exp();
+    };
+    let rest = &top - &k;
+    let k = k.min(rest.clone());
+    // (the smallest of k's answers, 2k choose k, passes every float at 515)
+    let Ok(k) = u32::try_from(&k).map_err(|_| ()).and_then(|k| if k < 515 { Ok(k) } else { Err(()) }) else {
+        return f64::INFINITY;
+    };
+    let base = top - IBig::from(k);
+    let mut answer = IBig::from(1u8);
+    for i in 1..=k {
+        answer = answer * (&base + IBig::from(i)) / IBig::from(i);
+    }
+    Int::of_big(answer).to_f64()
 }
 
 // ── CrowTensor methods ─────────────────────────────────────────────────
@@ -73,17 +100,8 @@ impl CrowTensor {
     }
 
     /// Element-wise binomial coefficient C(n, k) = n! / (k! * (n-k)!).
-    /// Uses log-gamma for numerical stability.
     pub fn choose(&self, k: &CrowTensor) -> CrowTensor {
-        self.zip_with(k, |n, k| {
-            if k < 0.0 || k > n || n < 0.0 {
-                0.0
-            } else {
-                (lgamma_scalar(n + 1.0) - lgamma_scalar(k + 1.0) - lgamma_scalar(n - k + 1.0))
-                    .exp()
-                    .round()
-            }
-        })
+        self.zip_with(k, choose_scalar)
     }
 
     // ── Complex number operations ──────────────────────────────────────
@@ -190,6 +208,57 @@ mod tests {
         assert!((v[3] - 6.0).abs() < 1e-10, "3! = 6");
         assert!((v[4] - 24.0).abs() < 1e-10, "4! = 24");
         assert!((v[5] - 120.0).abs() < 1e-10, "5! = 120");
+    }
+
+    /// J_n(x) held to mpmath at every size of x: fifty terms of its series
+    /// had been summed, which past x = 30 lost every digit (J₀(50) was
+    /// −54161711422.7).
+    #[test]
+    fn bessel_holds_at_large_arguments() {
+        for (n, x, want) in [
+            (0i64, 40.0, 0.00736689058423729),
+            (0, 50.0, 0.055812327669251816),
+            (0, 100.0, 0.019985850304223122),
+            (0, 1e6, 0.00033104301373987376),
+            (1, 30.0, -0.11875106261662294),
+            (3, 1000.0, -0.0048274208252039475),
+            (100, 100.0, 0.09636667329586156),
+            (5, 0.1, 2.6030817909644417e-9),
+            (-1, 2.0, -0.5767248077568734),
+            (-2, 2.0, 0.35283402861563773),
+            (2, -3.5, 0.4586291841943075),
+            (3, -3.5, -0.38677011171688136),
+        ] {
+            let got = CrowTensor::from_vec(vec![x], vec![1]).bessel(n).to_vec()[0];
+            assert!((got - want).abs() <= 1e-13 + 1e-12 * want.abs(), "J_{n}({x}) is {got}, not {want}");
+        }
+        // an order far past its argument is below the smallest float, at once
+        let far = CrowTensor::from_vec(vec![1.0, 1e6, 0.0], vec![3]);
+        assert_eq!(far.bessel(3_000_000_000).to_vec(), vec![0.0; 3]);
+        assert_eq!(far.bessel(2_000_000_000).to_vec(), vec![0.0; 3]);
+        assert_eq!(CrowTensor::from_vec(vec![0.0], vec![1]).bessel(0).to_vec(), vec![1.0]);
+        assert!(CrowTensor::from_vec(vec![f64::NAN], vec![1]).bessel(2).to_vec()[0].is_nan());
+    }
+
+    /// n choose k of whole numbers is exact, rounded once (it had come of
+    /// logarithms: 50 choose 25 was 126410606437749), and between them is
+    /// the gamma function's, never rounded to a whole number (5.5 choose 2,
+    /// 12.375, was 12).
+    #[test]
+    fn choose_is_exact_for_whole_numbers_and_smooth_between() {
+        let c = |n: f64, k: f64| CrowTensor::from_vec(vec![n], vec![1]).choose(&CrowTensor::from_vec(vec![k], vec![1])).to_vec()[0];
+        assert_eq!(c(50.0, 25.0), 126410606437752.0);
+        assert_eq!(c(56.0, 28.0), 7648690600760440.0);
+        assert_eq!(c(60.0, 30.0), 118264581564861424.0);
+        assert_eq!(c(100.0, 50.0), 1.008913445455642e29);
+        assert_eq!(c(1029.0, 514.0), 1.429820686498904e308);
+        assert_eq!(c(1e9, 2.0), 499999999500000000.0);
+        assert_eq!((c(1030.0, 515.0), c(1e9, 5e8), c(1e300, 2.0)), (f64::INFINITY, f64::INFINITY, f64::INFINITY));
+        assert_eq!((c(0.0, 0.0), c(3.0, 0.0), c(3.0, 3.0), c(3.0, 4.0), c(3.0, -1.0), c(1e300, 1.0)), (1.0, 1.0, 1.0, 0.0, 0.0, 1e300));
+        for (n, k, want) in [(5.5, 2.0, 12.375), (5.5, 1.5, 9.0234375), (1000.5, 2.0, 499999.875), (300.25, 100.0, 4.600665959222923e81)] {
+            assert!((c(n, k) / want - 1.0).abs() < 1e-11, "{n} choose {k} is {}, not {want}", c(n, k));
+        }
+        assert!(c(f64::NAN, 1.0).is_nan());
     }
 
     #[test]
