@@ -1,0 +1,20 @@
+--- A mask compares whole numbers exactly, as two values are compared: an
+--- id past 2^53 is not its neighbour. (Each cell and the value were read
+--- as floats, so `eq` kept the neighbour's row and `gt` left it out, in
+--- both modes, where the two numbers alone compared apart.)
+use frame
+f = frame.new[id = [1234567890123456789, 1234567890123456790, 5], n = [1, 2, 3]]
+want = 1234567890123456789
+log[want eq 1234567890123456790]
+log[f.id eq want, f.id ne want, f.id gt want, f.id lte want]
+log[f[f.id eq want]]
+--- (a mask of two conditions is computed in one pass)
+log[f[f.id gte want and f.n lt 3]]
+log[f[f.id lt want or f.id gt want]]
+--- a list, and a column compared whole
+xs = [1234567890123456789, 1234567890123456790]
+log[xs eq want, xs lt 1234567890123456790]
+log[f.id eq [1234567890123456789, 1234567890123456789, 5]]
+log[f.id eq [1234567890123456789, 1234567890123456790, 5]]
+--- an int beside a float is a float, as two values are
+log[f.n eq 2.0, f.n lt 2.5, [0.5, 2.0] eq 2, 9007199254740993 eq 9007199254740992.0]

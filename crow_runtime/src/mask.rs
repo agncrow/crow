@@ -83,6 +83,9 @@ impl Cmp {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cell<'a> {
     Number(f64),
+    /// A whole number: with another it compares exactly, with a float as
+    /// one.
+    Int(i64),
     Text(&'a str),
     Bool(bool),
     /// A moment, by its instant in milliseconds.
@@ -95,7 +98,7 @@ impl Cell<'_> {
     /// What it is, as a reason names it.
     pub fn kind(&self) -> &'static str {
         match self {
-            Cell::Number(_) => "a number",
+            Cell::Number(_) | Cell::Int(_) => "a number",
             Cell::Text(_) => "text",
             Cell::Bool(_) => "a bool",
             Cell::Moment(_) => "a moment",
@@ -107,7 +110,7 @@ impl Cell<'_> {
     /// numbers, text, bools — and an order only of numbers or of text.
     fn compares_with(&self, other: &Cell, cmp: Cmp) -> bool {
         match (self, other) {
-            (Cell::Number(_), Cell::Number(_)) | (Cell::Text(_), Cell::Text(_)) | (Cell::Moment(_), Cell::Moment(_)) => true,
+            (Cell::Number(_) | Cell::Int(_), Cell::Number(_) | Cell::Int(_)) | (Cell::Text(_), Cell::Text(_)) | (Cell::Moment(_), Cell::Moment(_)) => true,
             (Cell::Bool(_), Cell::Bool(_)) => !cmp.orders(),
             _ => false,
         }
@@ -122,7 +125,7 @@ impl<'a> From<&'a crate::moments::Moment> for Cell<'a> {
 
 impl<'a> From<&'a i64> for Cell<'a> {
     fn from(n: &'a i64) -> Self {
-        Cell::Number(*n as f64)
+        Cell::Int(*n)
     }
 }
 
@@ -163,7 +166,7 @@ impl AsCell for crate::moments::Moment {
 
 impl AsCell for i64 {
     fn as_cell(&self) -> Cell<'_> {
-        Cell::Number(*self as f64)
+        Cell::Int(*self)
     }
 }
 
@@ -186,8 +189,10 @@ impl AsCell for String {
 }
 
 /// Whether `cell cmp value` holds, `present` saying whether the cell is
-/// there. Numbers compare by value, exactly — an int as its float, NaN
-/// equal to nothing and unordered, so only `ne` holds for it; text by its
+/// there. Numbers compare by value, exactly — an int beside a float as its
+/// float (two ints had been two floats, so an id past 2^53 matched its
+/// neighbours), NaN equal to nothing and unordered, so only `ne` holds for
+/// it; text by its
 /// characters, ordered by character code as `sort` orders it; bools are
 /// equal or not. A missing cell holds nothing, `ne` included. Values of
 /// two kinds are not compared — a number is not text — and only numbers
@@ -206,6 +211,9 @@ fn decide(cmp: Cmp, cell: Cell, present: bool, value: Cell) -> bool {
     present
         && cmp.of(match (cell, value) {
             (Cell::Number(a), Cell::Number(b)) => a.partial_cmp(&b),
+            (Cell::Int(a), Cell::Int(b)) => Some(a.cmp(&b)),
+            (Cell::Int(a), Cell::Number(b)) => (a as f64).partial_cmp(&b),
+            (Cell::Number(a), Cell::Int(b)) => a.partial_cmp(&(b as f64)),
             (Cell::Text(a), Cell::Text(b)) => Some(a.cmp(b)),
             (Cell::Bool(a), Cell::Bool(b)) => Some(a.cmp(&b)),
             (Cell::Moment(a), Cell::Moment(b)) => Some(a.cmp(&b)),
@@ -229,7 +237,7 @@ pub fn incomparable(cmp: Cmp, a: &str, b: &str) -> String {
 pub fn json_cell(j: &serde_json::Value) -> Option<Cell<'_>> {
     use serde_json::Value as J;
     match j {
-        J::Number(n) => n.as_f64().map(Cell::Number),
+        J::Number(n) => n.as_i64().map(Cell::Int).or_else(|| n.as_f64().map(Cell::Number)),
         J::String(s) => Some(Cell::Text(s)),
         J::Bool(b) => Some(Cell::Bool(*b)),
         J::Array(_) => Some(Cell::Other("a list")),
@@ -288,7 +296,7 @@ impl CrowColumn {
     fn cell(&self, i: usize) -> Cell<'_> {
         match self.data.as_ref() {
             Column::Float(v) => Cell::Number(v[i]),
-            Column::Int(v) => Cell::Number(v[i] as f64),
+            Column::Int(v) => Cell::Int(v[i]),
             Column::Str(v) => Cell::Text(&v[i]),
             Column::Bool(v) => Cell::Bool(v[i]),
             Column::DateTime(ms, _) => Cell::Moment(ms[i]),
@@ -367,6 +375,8 @@ fn leaf(col: &Column, valid: &crate::frame::Validity, cmp: Cmp, value: Cell, sta
     let valid = &valid.slice(rows.start, rows.end)[..];
     match (col, value) {
         (Column::Float(v), Cell::Number(y)) => numbers(&v[rows], valid, cmp, y, out),
+        (Column::Float(v), Cell::Int(y)) => numbers(&v[rows], valid, cmp, y as f64, out),
+        (Column::Int(v), Cell::Int(y)) => numbers(&v[rows], valid, cmp, y, out),
         (Column::Int(v), Cell::Number(y)) => {
             let xs: Vec<f64> = v[rows].iter().map(|&x| x as f64).collect();
             numbers(&xs, valid, cmp, y, out)
@@ -401,9 +411,9 @@ fn leaf(col: &Column, valid: &crate::frame::Validity, cmp: Cmp, value: Cell, sta
     }
 }
 
-/// Numbers compared with one, a loop per operator: `partial_cmp`'s
-/// answers, so a NaN holds only `ne`, and -0 equals 0.
-fn numbers(xs: &[f64], valid: &[bool], cmp: Cmp, y: f64, out: &mut [bool]) {
+/// Numbers of one kind compared with one, a loop per operator:
+/// `partial_cmp`'s answers, so a NaN holds only `ne`, and -0 equals 0.
+fn numbers<T: PartialOrd + Copy>(xs: &[T], valid: &[bool], cmp: Cmp, y: T, out: &mut [bool]) {
     macro_rules! each {
         ($op:tt) => {
             for ((o, &x), &ok) in out.iter_mut().zip(xs).zip(valid) {
@@ -950,5 +960,27 @@ mod tests {
         assert_eq!(utc.whole_list(Cmp::Eq, &[at(1000), at(2000)]), Ok(true));
         assert_eq!(utc.whole_list(Cmp::Eq, &[at(1000), at(2001)]), Ok(false));
         assert!(utc.whole_list(Cmp::Eq, &["1970-01-01T00:00:01Z".to_string(), String::new()]).is_err());
+    }
+
+    /// Whole numbers compare exactly in a mask, as two values do: an id
+    /// past 2^53 matched its neighbours, read as a float
+    #[test]
+    fn a_mask_tells_large_whole_numbers_apart() {
+        let (a, b) = (1234567890123456789i64, 1234567890123456790i64);
+        let c = CrowColumn { data: std::sync::Arc::new(Column::Int(vec![a, b, 5])), valid: std::sync::Arc::new(crate::frame::Validity::all(3)) };
+        assert_eq!(c.mask(Cmp::Eq, Cell::from(&a)), Ok(vec![true, false, false]));
+        assert_eq!(c.mask(Cmp::Gt, Cell::from(&a)), Ok(vec![false, true, false]));
+        assert_eq!(list(&[a, b], Cmp::Ne, Cell::from(&b)), Ok(vec![true, false]));
+        // an int beside a float is a float, as two values are
+        assert_eq!(c.mask(Cmp::Eq, Cell::from(&(a as f64))), Ok(vec![true, true, false]));
+        assert_eq!(holds(Cmp::Lt, Cell::from(&5), true, Cell::from(&5.5)), Ok(true));
+        assert_eq!(holds(Cmp::Eq, Cell::from(&5.0), true, Cell::from(&5)), Ok(true));
+        assert_eq!((c.whole_list(Cmp::Eq, &[a, a, 5]), c.whole_list(Cmp::Eq, &[a, b, 5])), (Ok(false), Ok(true)));
+        let f = CrowFrame::new(vec!["id".to_string()], vec![Column::Int(vec![a, b, 5])], vec![vec![true; 3]]);
+        assert_eq!(pick_where(&f, "c0 v0 eq", &["id".to_string()], &[Cell::from(&a)]).map(|f| f.nrows()), Ok(1));
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).expect("json");
+        assert_eq!(json_holds(Cmp::Eq, &j("1234567890123456789"), Cell::from(&b)), Ok(false));
+        assert_eq!(json_holds(Cmp::Eq, &j("2.0"), Cell::from(&2)), Ok(true));
+        assert_eq!(holds(Cmp::Eq, Cell::from(&a), true, Cell::Text("x")), Err("eq compares values of one kind, not a number with text".to_string()));
     }
 }

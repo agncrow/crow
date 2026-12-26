@@ -1896,7 +1896,7 @@ pub fn read_scalars(group: &[CrowValue]) -> Result<Vec<crow_runtime::mask::Cell<
     group
         .iter()
         .map(|v| match &v.value {
-            Value::Int(n) => Ok(Cell::Number(*n as f64)),
+            Value::Int(n) => Ok(Cell::Int(*n)),
             Value::Float(x) => Ok(Cell::Number(*x)),
             Value::Str(s) => Ok(Cell::Text(s)),
             Value::Bool(b) => Ok(Cell::Bool(*b)),

@@ -381,7 +381,7 @@ fn whole_kinds(a: &Value, b: &Value, cmp: Cmp) -> Result<(), String> {
             _ => None,
         }
     }
-    let cell = |c: &Cell| matches!(c, Cell::Number(_) | Cell::Text(_) | Cell::Bool(_));
+    let cell = |c: &Cell| matches!(c, Cell::Number(_) | Cell::Int(_) | Cell::Text(_) | Cell::Bool(_));
     if let (Some((n, x)), Some((m, y))) = (first(a), first(b))
         && n == m
         && cell(&x)
@@ -402,7 +402,7 @@ fn is_scalar(v: &Value) -> bool {
 fn mask_cell(v: &Value) -> crow_runtime::mask::Cell<'_> {
     use crow_runtime::mask::Cell;
     match v {
-        Value::Int(n) => Cell::Number(*n as f64),
+        Value::Int(n) => Cell::Int(*n),
         Value::Big(n) => Cell::Number(n.to_f64().value()),
         Value::Decimal(_) => Cell::Other("a decimal"),
         Value::Fraction(_) => Cell::Other("a fraction"),
@@ -454,6 +454,20 @@ fn mask(items: &[CrowValue], cmp: Cmp, value: &Value) -> Result<CrowValue, Strin
                     _ => return mask_slow(items, cmp, value),
                 };
                 out.push(truth(item.is_ok() && cmp.of(x.partial_cmp(&y))));
+            }
+            Some(out)
+        }
+        // (an int with an int exactly: an id past 2^53 had matched its
+        // neighbours)
+        crow_runtime::mask::Cell::Int(y) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let order = match item.value {
+                    Value::Int(n) => Some(n.cmp(&y)),
+                    Value::Float(x) => x.partial_cmp(&(y as f64)),
+                    _ => return mask_slow(items, cmp, value),
+                };
+                out.push(truth(item.is_ok() && cmp.of(order)));
             }
             Some(out)
         }
