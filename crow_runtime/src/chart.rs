@@ -9,7 +9,7 @@
 //! naive charts betray timezones, and machine-local time does not exist
 //! in this language.
 
-use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 
 /// Hard ceiling per series. Over budget is a teaching error naming the
@@ -122,16 +122,23 @@ pub fn pad_domain(min: f64, max: f64) -> (f64, f64) {
     ((min - pad).max(f64::MIN), (max + pad).min(f64::MAX))
 }
 
-/// Step ladder for time axes, in seconds.
+/// Step ladder for time axes within a day, in seconds.
 const TIME_STEPS: &[i64] = &[
     1, 5, 15, 30,                 // seconds
     60, 300, 900, 1800,           // minutes
     3600, 10800, 21600, 43200,    // hours
-    86400,                        // day
 ];
 
-/// Time-axis ticks between two moments, aligned to boundaries **in the
-/// named timezone**, labeled for humans. Returns (moment, label) pairs.
+/// …past one, in days; past a fortnight, in months; past half a year, in
+/// years from the 1/2/5 ladder.
+const DAY_STEPS: &[i64] = &[1, 2, 7, 14];
+const MONTH_STEPS: &[i64] = &[1, 3, 6];
+const DAY: i64 = 86400;
+const MONTH: i64 = 2_629_746;
+
+/// Time-axis ticks between two moments, about `target` of them, aligned to
+/// boundaries **in the named timezone**, labeled for humans. Returns
+/// (moment, label) pairs.
 pub fn time_ticks(t0: f64, t1: f64, tz: &str, target: usize) -> Result<Vec<(f64, String)>, String> {
     let zone: Tz = tz
         .parse()
@@ -139,40 +146,55 @@ pub fn time_ticks(t0: f64, t1: f64, tz: &str, target: usize) -> Result<Vec<(f64,
     if !(t0.is_finite() && t1.is_finite()) || t1 <= t0 || target == 0 {
         return Ok(vec![]);
     }
-    let span = (t1 - t0) as i64;
-    let rough = (span / target.max(1) as i64).max(1);
-    let step = *TIME_STEPS
-        .iter()
-        .find(|&&s| s >= rough)
-        .unwrap_or(&86400);
-
-    // Align the first tick to a step boundary in the chart's zone: local
-    // seconds-of-day decide the boundary, so a 30m step lands on :00/:30
-    // as the viewer's clock reads them.
-    let start = t0.floor() as i64;
-    let local = local_datetime(start, &zone)?;
-    let sod = i64::from(local.hour()) * 3600 + i64::from(local.minute()) * 60 + i64::from(local.second());
-    let rem = sod % step;
-    let mut t = if rem == 0 { start } else { start + (step - rem) };
-
+    let (start, end) = (t0.floor() as i64, t1.ceil() as i64);
+    let rough = ((t1 - t0) as i64 / target as i64).max(1);
     let mut out = Vec::new();
-    let end = t1.ceil() as i64;
-    let mut guard = 0u32;
-    while t <= end && guard < 2000 {
-        // A boundary that lands inside a DST gap simply doesn't exist as a
-        // wall-clock time; the instant is still real — label what the zone
-        // actually shows for it.
-        let dt = local_datetime(t, &zone)?;
-        let label = if step >= 86400 {
-            format!("{:02}-{:02}", dt.month(), dt.day())
-        } else {
-            format!("{:02}:{:02}", dt.hour(), dt.minute())
-        };
-        out.push((t as f64, label));
-        t += step;
-        guard += 1;
+    if let Some(&step) = TIME_STEPS.iter().find(|&&s| s >= rough) {
+        // Align the first tick to a step boundary in the chart's zone: local
+        // seconds-of-day decide the boundary, so a 30m step lands on :00/:30
+        // as the viewer's clock reads them.
+        let into = |t: i64| local_datetime(t, &zone).map(|at| i64::from(at.num_seconds_from_midnight()) % step);
+        let mut t = start + (step - into(start)?) % step;
+        while t <= end {
+            // (a clock change on the way moves the boundary)
+            let past = into(t)?;
+            t += if past * 2 <= step { -past } else { step - past };
+            // A boundary that lands inside a DST gap simply doesn't exist as a
+            // wall-clock time; the instant is still real — label what the zone
+            // actually shows for it.
+            let at = local_datetime(t, &zone)?;
+            if (start..=end).contains(&t) {
+                out.push((t as f64, at.format(if step < 60 { "%H:%M:%S" } else { "%H:%M" }).to_string()));
+            }
+            t += step;
+        }
+        return Ok(out);
     }
-    Ok(out)
+    // Whole days, months and years, by the calendar: a day is not always
+    // 24 hours, nor a month 30 days. Each tick is its date's midnight in the
+    // zone (its first moment, where the clocks skip midnight).
+    let first = local_datetime(start, &zone)?.date_naive();
+    let days = DAY_STEPS.iter().find(|&&d| d * DAY >= rough);
+    let months = MONTH_STEPS.iter().copied().find(|m| m * MONTH >= rough).unwrap_or_else(|| 12 * nice_step((rough as f64 / (12 * MONTH) as f64).max(1.0)) as i64);
+    let label = if days.is_some() { "%m-%d" } else if months < 12 { "%Y-%m" } else { "%Y" };
+    // (days are counted from a Monday, months from January)
+    let from = |at: i64, step: i64| at + (step - at.rem_euclid(step)) % step;
+    let mut next = match days {
+        Some(&d) => from(i64::from(first.num_days_from_ce()) - 1, d),
+        None => from(i64::from(first.year()) * 12 + i64::from(first.month0()) + i64::from(first.day() > 1), months),
+    };
+    loop {
+        let date = match days {
+            Some(_) => i32::try_from(next + 1).ok().and_then(NaiveDate::from_num_days_from_ce_opt),
+            None => i32::try_from(next.div_euclid(12)).ok().and_then(|y| NaiveDate::from_ymd_opt(y, next.rem_euclid(12) as u32 + 1, 1)),
+        };
+        let midnight = date.and_then(|d| (0..24).find_map(|h| zone.from_local_datetime(&d.and_hms_opt(h, 0, 0)?).earliest()));
+        let Some(at) = midnight.filter(|at| at.timestamp() <= end) else { return Ok(out) };
+        if at.timestamp() >= start {
+            out.push((at.timestamp() as f64, at.format(label).to_string()));
+        }
+        next += days.copied().unwrap_or(months);
+    }
 }
 
 fn local_datetime(epoch: i64, zone: &Tz) -> Result<DateTime<Tz>, String> {
@@ -339,6 +361,38 @@ mod tests {
         }
         // Unknown zones are loud
         assert!(time_ticks(t0, t1, "Mars/Olympus", 6).is_err());
+    }
+
+    /// The time axis takes about as many labels as it has room for, whatever
+    /// it spans, each its own: a year of days had 365 on top of each other,
+    /// the day the clocks go back came twice and every one after it an hour
+    /// early, and seconds showed as minutes.
+    #[test]
+    fn time_ticks_fit_whatever_they_span() {
+        let at = |y, mo, d, h, mi, s: f64| crate::moments::Moment::from_parts(y, mo, d, h, mi, s, "America/New_York").unwrap().seconds();
+        let labels = |t0: f64, t1: f64| -> Vec<String> { time_ticks(t0, t1, "America/New_York", 6).unwrap().into_iter().map(|(_, l)| l).collect() };
+        assert_eq!(labels(at(2026, 1, 2, 9, 30, 0.0), at(2026, 12, 31, 9, 30, 0.0)), ["2026-04", "2026-07", "2026-10"]);
+        assert_eq!(labels(at(2026, 7, 1, 0, 0, 0.0), at(2026, 7, 31, 0, 0, 0.0)), ["07-06", "07-13", "07-20", "07-27"]);
+        assert_eq!(labels(at(2001, 6, 1, 0, 0, 0.0), at(2026, 6, 1, 0, 0, 0.0)), ["2005", "2010", "2015", "2020", "2025"]);
+        assert_eq!(labels(at(2026, 7, 14, 9, 30, 0.0), at(2026, 7, 14, 9, 30, 50.0)), ["09:30:00", "09:30:15", "09:30:30", "09:30:45"]);
+        // the clocks go back on November 1st, and forward on March 8th
+        let days = time_ticks(at(2026, 10, 30, 0, 0, 0.0), at(2026, 11, 4, 0, 0, 0.0), "America/New_York", 6).unwrap();
+        assert_eq!(days.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["10-30", "10-31", "11-01", "11-02", "11-03", "11-04"]);
+        assert_eq!(days[3].0, at(2026, 11, 2, 0, 0, 0.0));
+        assert_eq!(labels(at(2026, 11, 1, 0, 0, 0.0), at(2026, 11, 1, 18, 0, 0.0)), ["00:00", "06:00", "12:00", "18:00"]);
+        assert_eq!(labels(at(2026, 3, 8, 0, 0, 0.0), at(2026, 3, 8, 15, 0, 0.0)), ["00:00", "03:00", "06:00", "09:00", "12:00", "15:00"]);
+        // (Santiago's clocks go forward at midnight: the day starts at one)
+        let first = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap().and_utc().timestamp() as f64;
+        let santiago = time_ticks(first("2026-09-04 04:00"), first("2026-09-09 03:00"), "America/Santiago", 6).unwrap();
+        assert_eq!(santiago.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["09-04", "09-05", "09-06", "09-07", "09-08", "09-09"]);
+        // from a second to the end of the calendar, a few labels, never twice
+        for span in [1.0, 5.0, 90.0, 4e3, 5e4, 1e5, 6e5, 9e5, 3e6, 1e7, 4e7, 2e8, 2e9, 6e10, 2e12] {
+            for t0 in [0.0, 1.79e9, 1.79e9 + 0.5] {
+                let shown = time_ticks(t0, t0 + span, "America/New_York", 6).unwrap();
+                assert!(shown.len() <= 8 && (span < 90.0 || shown.len() >= 2), "{} s from {}: {:?}", span, t0, shown);
+                assert!(shown.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 != w[1].1), "{} s from {}: {:?}", span, t0, shown);
+            }
+        }
     }
 
     #[test]
