@@ -714,8 +714,7 @@ pub fn render_svg(spec: &ChartSpec) -> Result<String, String> {
             .iter()
             .cloned()
             .filter(|v| v.is_finite())
-            .fold(0.0_f64, f64::max)
-            .max(1.0);
+            .fold(0.0_f64, f64::max);
         let bot = strip_top + vol_h;
         let svy = Scale::new(0.0, vmax, bot, strip_top);
         let bw = (band * 0.8).max(1.0);
@@ -912,6 +911,22 @@ mod render_tests {
         }
         let nothing = [gap, gap, gap];
         assert!(!render_svg(&spec(&nothing, &close, &nothing)).unwrap().contains("NaN"));
+    }
+
+    /// The volume strip's tallest bar fills it, volumes under one too
+    /// (fractions of a coin had been bars a pixel high).
+    #[test]
+    fn fractional_volumes_fill_their_strip() {
+        let (ts, close) = ([0.0, 60.0, 120.0], [1.0, 2.0, 1.5]);
+        let tallest = |volume: &[f64]| -> f64 {
+            let mut s = spec(&ts, &close, &close);
+            s.volume = volume;
+            let svg = render_svg(&s).unwrap();
+            svg.split("<rect").filter(|r| r.contains("opacity=\"0.45\"")).filter_map(|r| r.split("height=\"").nth(1)?.split('"').next()?.parse().ok()).fold(0.0, f64::max)
+        };
+        assert_eq!(tallest(&[0.01, 0.02, 0.005]), 32.0);
+        assert_eq!(tallest(&[100.0, 200.0, 50.0]), 32.0);
+        assert_eq!(tallest(&[0.0, f64::NAN, 0.0]), 0.0);
     }
 
     /// A chart is an image whose name says what it draws, for a reader who
