@@ -1945,8 +1945,14 @@ impl CrowTensor {
         let chunk = Self::numel(&inner_shape);
         // (the row copied, not the matrix: `rows` reads each row, and a
         // walk of a matrix's rows had copied the whole matrix per row)
-        let data = self.numbers();
-        Self::from_vec(data[i * chunk..(i + 1) * chunk].to_vec(), inner_shape)
+        if self.is_contiguous() && !self.is_gpu() {
+            let data = self.numbers();
+            return Self::from_vec(data[i * chunk..(i + 1) * chunk].to_vec(), inner_shape);
+        }
+        // (a transposed matrix's row, or one on the GPU, by its own offset
+        // and strides: `numbers` lays the whole tensor in order)
+        let row = CrowTensor { data: Arc::clone(&self.data), strides: self.strides[1..].to_vec(), offset: self.offset + i * self.strides[0], shape: inner_shape };
+        Self::from_vec(row.to_vec(), row.shape)
     }
 
     /// Split along axis 0 into element tensors (rows for rank 2).
@@ -1954,7 +1960,9 @@ impl CrowTensor {
         if self.ndim() <= 1 {
             return self.to_vec().into_iter().map(Self::scalar).collect();
         }
-        (0..self.shape[0]).map(|i| self.index0(i)).collect()
+        // (from the GPU once, not once a row)
+        let here = self.to_cpu();
+        (0..here.shape[0]).map(|i| here.index0(i)).collect()
     }
 
     /// push[t, x] on a rank-1 tensor: append one element.
@@ -2304,6 +2312,29 @@ pub(crate) mod tests {
         }
         let copies = start.elapsed();
         assert!(gathers * 10 < copies, "100 gathers {:?}, 100 copies {:?}", gathers, copies);
+    }
+
+    /// A transposed matrix's rows are read where they lie, on the CPU and
+    /// from the GPU: a walk of them costs about one copy of the matrix,
+    /// where each row had cost one.
+    #[test]
+    fn a_transposed_matrixs_rows_are_read_where_they_lie() {
+        let t = CrowTensor::from_vec((0..1_000_000).map(f64::from).collect(), vec![1000, 1000]).transpose();
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(t.to_vec());
+        }
+        let copies = start.elapsed();
+        let start = std::time::Instant::now();
+        let rows = t.rows();
+        let walk = start.elapsed();
+        assert!(walk < copies, "a walk of the rows {:?}, 50 copies of the matrix {:?}", walk, copies);
+        assert_eq!((rows.len(), rows[2].shape()), (1000, &[1000][..]));
+        assert_eq!(rows[2].to_vec()[..3], [2.0, 1002.0, 2002.0]);
+        assert_eq!(t.to_gpu().rows()[999].to_vec(), rows[999].to_vec());
+        let three = CrowTensor::from_vec((0..24).map(f64::from).collect(), vec![2, 3, 4]).transpose();
+        assert_eq!(three.rows()[1].to_vec(), three.to_vec()[12..]);
+        assert_eq!(CrowTensor::from_vec(vec![], vec![0, 3]).transpose().rows()[2].shape(), [0]);
     }
 
     /// A number pushed onto a vector nothing else holds grows it where it
