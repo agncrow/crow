@@ -1065,6 +1065,11 @@ fn connect_urls_in_stmt(st: &crate::ast::Stmt, out: &mut Vec<String>) {
         }
         Stmt::FnDecl { body, .. } => body.iter().for_each(|s| connect_urls_in_stmt(s, out)),
         Stmt::Derive { body, .. } => body.iter().for_each(|s| connect_urls_in_stmt(s, out)),
+        // (one opened in a test block, or kept in a field or under a key,
+        // beside a sqlite connection: its program had no driver)
+        Stmt::TestBlock { body, .. } => body.iter().for_each(|s| connect_urls_in_stmt(s, out)),
+        Stmt::FieldAssign { object, value, .. } => [object, value].into_iter().for_each(|e| connect_urls_in_expr(e, out)),
+        Stmt::IndexAssign { object, index, value } => [object, index, value].into_iter().for_each(|e| connect_urls_in_expr(e, out)),
         _ => {}
     }
 }
@@ -1084,10 +1089,14 @@ fn connect_urls_in_expr(e: &crate::ast::Expr, out: &mut Vec<String>) {
             }
         }
         args.iter().for_each(|a| connect_urls_in_expr(a, out));
-        connect_urls_in_expr(callee, out);
+        if !is_connect {
+            connect_urls_in_expr(callee, out);
+        }
         return;
     }
     match e {
+        // (handed on as a value, it opens a url nothing here spells)
+        Expr::Ident(n) if n == "connect" => out.push(String::new()),
         Expr::BinOp { left, right, .. } => {
             connect_urls_in_expr(left, out);
             connect_urls_in_expr(right, out);
@@ -1653,6 +1662,25 @@ mod tests {
 
     use super::*;
     use crate::ast::Stmt;
+
+    /// A driver is carried for every connection a program opens, wherever
+    /// it opens it, and none for a program that opens sqlite's alone
+    #[test]
+    fn a_driver_is_carried_for_each_connection() {
+        let carried = |rest: &str| {
+            let mut urls = Vec::new();
+            let src = format!("use db\n\nconn = connect['sqlite://:memory:']\n{}", rest.replace("PG", "connect['postgres://h/d']"));
+            parse_source(&src).unwrap().iter().for_each(|s| connect_urls_in_stmt(s, &mut urls));
+            db::drivers_for(&urls)
+        };
+        assert_eq!(carried("log[query[conn, 'SELECT 1']]\n"), Vec::<&str>::new());
+        for opens in ["\ntest t[]\n    pg = PG\n", "held = map[]\nheld['a'] = PG\n", "app.conn = PG\n", "a = db.PG\n", "\nfn f[]\n    if true\n        return 1\n    else\n        return PG\n", "xs = [1, PG]\n", "while len[PG] gt 1\n    log[1]\n"] {
+            assert_eq!(carried(opens), vec!["db.postgres"], "{}", opens);
+        }
+        for unknown in ["pg = connect['postgres://`host`/d']\n", "open = connect\n"] {
+            assert_eq!(carried(unknown).len(), 2, "{}", unknown);
+        }
+    }
 
     fn names_called(body: &[Stmt]) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
