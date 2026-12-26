@@ -1645,9 +1645,9 @@ impl PendingSessions {
     const UNSURE: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// A page's session, rendered and waiting for its socket.
-    fn park(&self, state: CrowLiveState, vnode: CrowVNode, head: Head, offers: Offers) -> String {
+    fn park(&self, session: Parked) -> String {
         let token = new_token();
-        self.park_as(token.clone(), Parked::new(Self::WAIT, state, vnode, head, offers));
+        self.park_as(token.clone(), session);
         token
     }
 
@@ -4123,6 +4123,14 @@ where
     state
 }
 
+/// Where a session's `later` runs and its uploads land, made before its
+/// page's `init` runs, which may schedule some.
+fn landing(state: &mut CrowLiveState) -> tokio::sync::mpsc::UnboundedReceiver<LaterDone> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    state.later_tx = Some(tx);
+    rx
+}
+
 /// A fact as its address writes it: text as it stands, anything else as
 /// JSON; none for a fact with no value.
 fn address_text(state: &CrowLiveState, fact: &str) -> Option<String> {
@@ -4602,6 +4610,7 @@ where
                 }
                 fetch_sources(&mut state, &mut Vec::new()).await;
                 state.next_tick();
+                let later = landing(&mut state);
                 // a render runs off the threads that carry the sockets, and
                 // the page's init before it
                 let rendered = tokio::task::spawn_blocking(move || {
@@ -4614,7 +4623,7 @@ where
                     return axum::response::Html("<p>the page failed to render; the server log says why</p>".to_string()).into_response();
                 };
                 let body_html = vnode.to_html();
-                let token = p1.park(state, vnode, head.clone(), offers);
+                let token = p1.park(Parked { later: Some(later), ..Parked::new(PendingSessions::WAIT, state, vnode, head.clone(), offers) });
                 let js = page_js(ws_b.as_deref(), &ws_p, &token);
                 axum::response::Html(page_shell(&body_html, &head, &js)).into_response()
             }
@@ -4723,6 +4732,7 @@ where
                                     }
                                 };
                                 state.next_tick();
+                                let later = landing(&mut state);
                                 let r = r2.clone();
                                 let (h, o) = (h2.clone(), o2.clone());
                                 let rendered = tokio::task::spawn_blocking(move || {
@@ -4732,7 +4742,7 @@ where
                                 })
                                 .await;
                                 let Ok((state, vnode, head, offers)) = rendered else { return };
-                                (Parked { resumed: true, ..Parked::new(PendingSessions::WAIT, state, vnode, head, offers) }, Holding::new(&p2))
+                                (Parked { resumed: true, later: Some(later), ..Parked::new(PendingSessions::WAIT, state, vnode, head, offers) }, Holding::new(&p2))
                             }
                         };
                         let Parked { mut state, vnode: mut last_vnode, head: mut last_head, offers: mut last_offers, resumed: mut send_first, mut behind, later, mut running, mut queue, .. } = c;
@@ -4767,14 +4777,7 @@ where
                         }
                         // where its `later` runs land: a session that comes
                         // back has what landed while its tab was away
-                        let mut later_rx = match later {
-                            Some(rx) => rx,
-                            None => {
-                                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<LaterDone>();
-                                state.later_tx = Some(tx);
-                                rx
-                            }
-                        };
+                        let mut later_rx = later.unwrap_or_else(|| landing(&mut state));
                         // what wakes this loop: a recompute landing, another
                         // session writing a table this page reads
                         let session = match state.handle.clone() {
@@ -5840,7 +5843,7 @@ mod tests {
         let mut state = CrowLiveState::new();
         state.set("n", serde_json::json!(4));
         let head = Head { title: Some("Four".to_string()), metas: Vec::new() };
-        let token = pending.park(state, CrowVNode::text("four"), head.clone(), Offers::default());
+        let token = pending.park(Parked::new(PendingSessions::WAIT, state, CrowVNode::text("four"), head.clone(), Offers::default()));
         assert_eq!(token.len(), 32, "a random token: {}", token);
         let claimed = pending.claim(&token).expect("the page's socket claims its session");
         assert_eq!(claimed.state.get_i64("n", 0), 4);
@@ -6713,6 +6716,42 @@ mod tests {
             let mut back = open(&format!("?t={}", token));
             let (html, _) = hello(&mut back);
             assert!(html.contains("n=4 opened=1"), "the session came back as it was: {}", html);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// What a page's `init` schedules lands on the page that opens, a
+    /// socket's own fresh session too: it had run, and landed nowhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_an_init_schedules_lands() {
+        fn work(s: &mut CrowLiveState) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            s.set("rows", serde_json::json!("landed"));
+        }
+        let mut initial = CrowLiveState::new();
+        initial.set("rows", serde_json::json!("none"));
+        let render = |s: &CrowLiveState| CrowVNode::p(vec![CrowVNode::text(&format!("rows {}", s.get_str("rows", "")))]);
+        let handle = |s: &mut CrowLiveState, event: &str, _: Option<&str>| {
+            if event == "open" {
+                s.spawn_later("work", work);
+            }
+        };
+        let router = CrowLiveView::new("/_ws/", initial, render, handle).with_init("open").into_router("/");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            std::io::Write::write_all(&mut s, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut page = String::new();
+            std::io::Read::read_to_string(&mut s, &mut page).unwrap();
+            assert!(page.contains("rows none"), "the page does not wait for it: {}", page);
+            let token = page.split("pageToken = '").nth(1).and_then(|t| t.split('\'').next()).unwrap();
+            for query in [format!("?p={}", token), String::new()] {
+                let mut tab = Tab::open(port, &query);
+                tab.until(|m| m.to_string().contains("landed"));
+            }
         })
         .await
         .unwrap();

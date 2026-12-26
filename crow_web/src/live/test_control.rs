@@ -163,8 +163,7 @@ async fn answer(c: &Control, op: &str, body: serde_json::Value) -> Result<serde_
                 }
             }
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        state.later_tx = Some(tx);
+        let rx = landing(&mut state);
         fetch_sources(&mut state, &mut Vec::new()).await;
         state.next_tick();
         let clock = body.get("now").and_then(|v| v.as_f64());
