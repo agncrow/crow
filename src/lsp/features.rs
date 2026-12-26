@@ -11,6 +11,7 @@ use lsp_types::{
 };
 
 use super::analysis::Analysis;
+use super::wire;
 
 use crate::lexer::KEYWORDS;
 
@@ -179,9 +180,7 @@ pub fn definition(a: &Analysis, pos: Position, uri: &Uri) -> Option<Location> {
 }
 
 fn file_uri(path: &std::path::Path) -> Option<Uri> {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text: String = abs.to_string_lossy().chars().map(|c| if c == ' ' { "%20".to_string() } else { c.to_string() }).collect();
-    format!("file://{}", text).parse().ok()
+    wire::uri_of(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Every place the name at the cursor is read or written in this file,
@@ -203,9 +202,7 @@ pub fn references(a: &Analysis, pos: Position, uri: &Uri) -> Vec<Location> {
             Named::Module(m) => name == m && dot(i + 1),
         };
         if hit {
-            let start = Position { line: t.line.saturating_sub(1) as u32, character: t.col.saturating_sub(1) as u32 };
-            let end = Position { line: start.line, character: start.character + name.chars().count() as u32 };
-            out.push(Location { uri: uri.clone(), range: Range { start, end } });
+            out.push(Location { uri: uri.clone(), range: token_range(&a.source, t, name) });
         }
     }
     out
@@ -593,12 +590,13 @@ pub fn code_actions(a: &Analysis, uri: &Uri, diagnostics: &[lsp_types::Diagnosti
     // (crate::diagnostic::fixes): one action per fix, its edits together
     let mut out = Vec::new();
     for d in diagnostics {
-        let entry = format!("line {}, col {}: {}", d.range.start.line + 1, d.range.start.character + 1, d.message);
+        let at = wire::read(&a.source, d.range.start);
+        let entry = format!("line {}, col {}: {}", at.line + 1, at.character + 1, d.message);
         let mut by_what: Vec<(String, Vec<TextEdit>)> = Vec::new();
         for f in crate::diagnostic::fixes(&a.source, &entry) {
             let start = Position { line: (f.line - 1) as u32, character: f.start as u32 };
             let end = Position { line: (f.line - 1) as u32, character: f.end as u32 };
-            let edit = TextEdit { range: Range { start, end }, new_text: f.with };
+            let edit = TextEdit { range: wire::told_range(&a.source, Range { start, end }), new_text: f.with };
             match by_what.iter_mut().find(|(w, _)| *w == f.what) {
                 Some((_, edits)) => edits.push(edit),
                 None => by_what.push((f.what, vec![edit])),
@@ -710,12 +708,13 @@ fn renameable(a: &Analysis, pos: Position) -> Result<(usize, String, Reach), Str
 /// it cannot be renamed; none when no name is there.
 pub fn prepare_rename(a: &Analysis, pos: Position) -> Option<Result<Range, String>> {
     token_at(a, pos)?;
-    Some(renameable(a, pos).map(|(i, old, _)| token_range(&a.tokens[i], &old)))
+    Some(renameable(a, pos).map(|(i, old, _)| token_range(&a.source, &a.tokens[i], &old)))
 }
 
-fn token_range(t: &crate::token::SpannedToken, name: &str) -> Range {
+/// Where a name is in its document, as the client reads it.
+fn token_range(text: &str, t: &crate::token::SpannedToken, name: &str) -> Range {
     let start = Position { line: t.line.saturating_sub(1) as u32, character: t.col.saturating_sub(1) as u32 };
-    Range { start, end: Position { line: start.line, character: start.character + name.chars().count() as u32 } }
+    wire::told_range(text, Range { start, end: Position { line: start.line, character: start.character + name.chars().count() as u32 } })
 }
 
 /// The edits a rename makes: every place the name means the same thing —
@@ -766,7 +765,7 @@ pub fn rename(a: &Analysis, pos: Position, new: &str, uri: &Uri) -> Result<lsp_t
                     }
                 };
                 if hit {
-                    edits.push(TextEdit { range: token_range(t, &old), new_text: new.to_string() });
+                    edits.push(TextEdit { range: token_range(&a.source, t, &old), new_text: new.to_string() });
                 }
             }
             _ => {}
@@ -785,7 +784,7 @@ pub fn rename(a: &Analysis, pos: Position, new: &str, uri: &Uri) -> Result<lsp_t
 /// (`use sim.clock`, or `use sim.clock as c` read as `c.name`), each an edit
 /// to that file.
 fn qualified_uses(uri: &Uri, old: &str, new: &str) -> Vec<(Uri, Vec<lsp_types::TextEdit>)> {
-    let path = std::path::PathBuf::from(uri.path().as_str());
+    let path = wire::path_of(uri);
     let Some(dir) = path.parent() else { return Vec::new() };
     let root = crate::project_root(dir);
     let Ok(rel) = path.strip_prefix(&root) else { return Vec::new() };
@@ -843,7 +842,7 @@ fn qualified_uses(uri: &Uri, old: &str, new: &str) -> Vec<(Uri, Vec<lsp_types::T
         let edits: Vec<lsp_types::TextEdit> = tokens
             .windows(3)
             .filter(|w| matches!(&w[0].token, Token::Ident(a) if *a == alias) && matches!(w[1].token, Token::Dot) && matches!(&w[2].token, Token::Ident(n) if n == old))
-            .map(|w| lsp_types::TextEdit { range: token_range(&w[2], old), new_text: new.to_string() })
+            .map(|w| lsp_types::TextEdit { range: token_range(&text, &w[2], old), new_text: new.to_string() })
             .collect();
         if let (false, Some(u)) = (edits.is_empty(), file_uri(&f)) {
             out.push((u, edits));

@@ -10,6 +10,7 @@
 pub mod analysis;
 pub mod features;
 pub mod semantic;
+mod wire;
 
 use lsp_server::{Connection, Message, Notification as ServerNotification, Response};
 use lsp_types::notification::{
@@ -95,6 +96,13 @@ pub(crate) struct State {
     db_url: Option<String>,
 }
 
+impl State {
+    /// A place the client names in a document, as the compiler counts it.
+    fn place(&self, uri: &Uri, at: lsp_types::Position) -> lsp_types::Position {
+        self.docs.get(uri.as_str()).map_or(at, |a| wire::read(&a.source, at))
+    }
+}
+
 /// Why the loop ended: the client ended the session (a shutdown, or its
 /// connection closed), or the server's binary changed under it.
 #[derive(Debug, PartialEq)]
@@ -165,12 +173,12 @@ fn main_loop(
         .workspace_folders
         .as_ref()
         .and_then(|f| f.first())
-        .map(|f| PathBuf::from(f.uri.path().as_str()))
+        .map(|f| wire::path_of(&f.uri))
         .or_else(|| {
             // Older clients send only the deprecated rootUri.
             #[allow(deprecated)]
             let legacy = init.root_uri.as_ref();
-            legacy.map(|u| PathBuf::from(u.path().as_str()))
+            legacy.map(wire::path_of)
         });
     let db_url = root.as_deref().and_then(crate::crowfile_db_url_at);
 
@@ -287,14 +295,14 @@ fn doc_event(not: ServerNotification) -> Option<(Uri, Option<String>)> {
 }
 
 fn open_or_change(state: &mut State, uri: &Uri, text: String) -> Vec<lsp_types::Diagnostic> {
-    let path = PathBuf::from(uri.path().as_str());
+    let path = wire::path_of(uri);
     let dir = path.parent().map(|p| p.to_path_buf());
     let label = path
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_else(|| "file.co".into());
     let analysis = analysis::analyze(&text, dir.as_deref(), state.db_url.as_deref(), &label);
-    let diags = analysis.diagnostics.clone();
+    let diags = analysis.diagnostics.iter().map(|d| lsp_types::Diagnostic { range: wire::told_range(&text, d.range), ..d.clone() }).collect();
     state.docs.insert(uri.as_str().to_string(), analysis);
     diags
 }
@@ -339,7 +347,7 @@ fn handle_request(state: &State, req: lsp_server::Request) -> Response {
                 Err(e) => return Response::new_err(req.id, -32602, e.to_string()),
             };
             let uri = p.text_document_position_params.text_document.uri;
-            let pos = p.text_document_position_params.position;
+            let pos = state.place(&uri, p.text_document_position_params.position);
             let help = state
                 .docs
                 .get(uri.as_str())
@@ -352,7 +360,7 @@ fn handle_request(state: &State, req: lsp_server::Request) -> Response {
                 Err(e) => return Response::new_err(req.id, -32602, e.to_string()),
             };
             let uri = p.text_document_position_params.text_document.uri;
-            let pos = p.text_document_position_params.position;
+            let pos = state.place(&uri, p.text_document_position_params.position);
             let hover = state
                 .docs
                 .get(uri.as_str())
@@ -369,7 +377,7 @@ fn handle_request(state: &State, req: lsp_server::Request) -> Response {
                 Err(e) => return Response::new_err(req.id, -32602, e.to_string()),
             };
             let uri = p.text_document_position_params.text_document.uri;
-            let pos = p.text_document_position_params.position;
+            let pos = state.place(&uri, p.text_document_position_params.position);
             let loc = state
                 .docs
                 .get(uri.as_str())
@@ -383,7 +391,7 @@ fn handle_request(state: &State, req: lsp_server::Request) -> Response {
                 Err(e) => return Response::new_err(req.id, -32602, e.to_string()),
             };
             let uri = p.text_document_position.text_document.uri;
-            let pos = p.text_document_position.position;
+            let pos = state.place(&uri, p.text_document_position.position);
             let refs = state.docs.get(uri.as_str()).map(|d| features::references(d, pos, &uri)).unwrap_or_default();
             Response::new_ok(req.id, refs)
         }
@@ -414,7 +422,8 @@ fn handle_request(state: &State, req: lsp_server::Request) -> Response {
                 Ok(p) => p,
                 Err(e) => return Response::new_err(req.id, -32602, e.to_string()),
             };
-            let answer = state.docs.get(p.text_document.uri.as_str()).and_then(|a| features::prepare_rename(a, p.position));
+            let pos = state.place(&p.text_document.uri, p.position);
+            let answer = state.docs.get(p.text_document.uri.as_str()).and_then(|a| features::prepare_rename(a, pos));
             match answer {
                 Some(Ok(range)) => Response::new_ok(req.id, lsp_types::PrepareRenameResponse::Range(range)),
                 Some(Err(why)) => Response::new_err(req.id, -32803, why), // RequestFailed
@@ -427,7 +436,7 @@ fn handle_request(state: &State, req: lsp_server::Request) -> Response {
                 Err(e) => return Response::new_err(req.id, -32602, e.to_string()),
             };
             let uri = p.text_document_position.text_document.uri;
-            let pos = p.text_document_position.position;
+            let pos = state.place(&uri, p.text_document_position.position);
             match state.docs.get(uri.as_str()).map(|a| features::rename(a, pos, &p.new_name, &uri)) {
                 Some(Ok(edit)) => Response::new_ok(req.id, edit),
                 Some(Err(why)) => Response::new_err(req.id, -32803, why),
@@ -615,6 +624,33 @@ mod tests {
         while !matches!(client_conn.receiver.recv().unwrap(), Message::Response(_)) {}
         send(Message::Notification(N::new("exit".into(), serde_json::Value::Null)));
         server.join().unwrap();
+    }
+
+    /// The protocol's columns are UTF-16 units and its files percent-encoded
+    /// URIs: past an emoji a diagnostic underlines what it is about and a
+    /// rename changes the name alone, and a document in `My Projects` finds
+    /// the parts beside it.
+    #[test]
+    fn columns_and_files_are_read_and_told_as_the_protocol_spells_them() {
+        let dir = std::env::temp_dir().join(format!("crow_lsp_wire_{}", std::process::id())).join("My Projects");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("crowfile"), "name = 'demo'\n").unwrap();
+        std::fs::write(dir.join("lib/calc.co"), "fn twice[x]\n    return x * 2\n").unwrap();
+        let uri = wire::uri_of(&dir.join("main.co")).unwrap();
+        assert!(uri.as_str().contains("My%20Projects"), "{}", uri.as_str());
+        let mut state = State { docs: HashMap::new(), db_url: None };
+        let text = "use lib.calc\n\nn = 2\nlog['🙂', calc.twice[n], nope]\n";
+        let diags = open_or_change(&mut state, &uri, text.to_string());
+        let told: Vec<(&str, u32, u32)> = diags.iter().map(|d| (d.message.as_str(), d.range.start.character, d.range.end.character)).collect();
+        assert_eq!(told, vec![("undefined variable 'nope'", 25, 29)]);
+        let ask = |method: &str, params: serde_json::Value| handle_request(&state, R::new(RequestId::from(1), method.into(), params)).response_result.unwrap();
+        let at = |character: u32| serde_json::json!({"textDocument": {"uri": uri.as_str()}, "position": {"line": 3, "character": character}, "newName": "m"});
+        // (on `n`: the 21st unit, the 20th character)
+        let range = |line: u32, from: u32, to: u32| serde_json::json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}});
+        assert_eq!(ask("textDocument/prepareRename", at(21)), range(3, 21, 22));
+        assert_eq!(ask("textDocument/rename", at(21))["changes"][uri.as_str()], serde_json::json!([{"range": range(2, 0, 1), "newText": "m"}, {"range": range(3, 21, 22), "newText": "m"}]));
+        assert!(ask("textDocument/definition", at(16))["uri"].as_str().is_some_and(|u| u.ends_with("/My%20Projects/lib/calc.co")));
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     /// The server leaves when its binary is replaced, as an install
