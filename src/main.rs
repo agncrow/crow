@@ -267,6 +267,10 @@ fn crow_main() {
             }
         }
         "fix" => {
+            let refuse = |e: &str| -> usize {
+                eprintln!("crow fix: {}", e);
+                process::exit(1);
+            };
             let mut hazard_n: Option<usize> = None;
             let mut option_m: usize = 1;
             let mut db_url: Option<String> = None;
@@ -274,10 +278,8 @@ fn crow_main() {
             let mut rest = args.iter().skip(2);
             while let Some(a) = rest.next() {
                 match a.as_str() {
-                    "--hazard" => hazard_n = rest.next().and_then(|v| v.parse().ok()),
-                    "--option" => {
-                        option_m = rest.next().and_then(|v| v.parse().ok()).unwrap_or(1)
-                    }
+                    "--hazard" => hazard_n = Some(menu_number(a, rest.next()).unwrap_or_else(|e| refuse(&e))),
+                    "--option" => option_m = menu_number(a, rest.next()).unwrap_or_else(|e| refuse(&e)),
                     "--db" => db_url = rest.next().cloned(),
                     f if !f.starts_with('-') => file = Some(f.to_string()),
                     other => {
@@ -2010,6 +2012,17 @@ fn scaffold(dir: &std::path::Path, name: &str, flavour: Flavour) -> Result<Vec<S
         )?;
     }
     Ok(written)
+}
+
+/// The number after `crow fix`'s `--hazard` or `--option`, as its menu
+/// counts from 1. One that is none had been passed over: `--option two`
+/// wrote the first option's fix into the file.
+fn menu_number(flag: &str, given: Option<&String>) -> Result<usize, String> {
+    let given = given.map(|g| g.as_str()).unwrap_or_default();
+    match given.parse() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("{} takes a number of the menu `crow fix file.co` prints, not '{}'", flag, given)),
+    }
 }
 
 /// `crow install [--update [name …]]`: the crowfile's deps into
@@ -7192,6 +7205,15 @@ mod validation_gate_tests {
 #[cfg(test)]
 mod module_parts_tests {
     use super::*;
+
+    #[test]
+    fn a_fixs_number_is_a_number() {
+        let read = |given: Option<&str>| menu_number("--option", given.map(String::from).as_ref());
+        assert_eq!(read(Some("2")), Ok(2));
+        for given in [Some("two"), Some("0"), Some("-1"), None] {
+            assert!(read(given).is_err_and(|e| e.starts_with("--option takes a number")), "{:?}", given);
+        }
+    }
 
     /// A part's names are reserved as its file is: a derivation named for
     /// a ui element is refused when the part is validated alone, and the
