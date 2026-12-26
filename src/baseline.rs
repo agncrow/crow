@@ -402,8 +402,16 @@ impl<'m, 'a> Walker<'m, 'a> {
         }
     }
 
-    fn effect_of(&self, name: &str, args: &[Expr], env: &Env) -> Option<String> {
-        if !is_recorded_effect(name) && !writes_by_statement(name, args) { return None; }
+    /// Whether a call is one of the program's own functions, which a module
+    /// the program does not use may call one of its own by the same name: a
+    /// handler that called the program's `move` had been recorded as
+    /// `effect move`, the file layer's, and what `move` does left unsaid.
+    fn is_own(&self, callee: &Expr) -> bool {
+        matches!(callee, Expr::Ident(n) if self.m.fns.contains_key(n))
+    }
+
+    fn effect_of(&self, callee: &Expr, name: &str, args: &[Expr], env: &Env) -> Option<String> {
+        if self.is_own(callee) || !is_recorded_effect(name) && !writes_by_statement(name, args) { return None; }
         let a: Vec<String> = args.iter().map(|x| canon(x, env)).collect();
         Some(format!("effect {} {}", name, a.join(" ")))
     }
@@ -561,7 +569,7 @@ impl<'m, 'a> Walker<'m, 'a> {
     fn inline_call(&mut self, e: &Expr, env: &Env, path: &Path) -> Option<Vec<(Path, Env)>> {
         let Expr::Call { callee, args } = e else { return None };
         let name = callee_name(callee)?;
-        if is_recorded_effect(&name) || self.m.is_view(&name) || !self.m.writes_state(&name) { return None; }
+        if !self.is_own(callee) && is_recorded_effect(&name) || self.m.is_view(&name) || !self.m.writes_state(&name) { return None; }
         if self.inlined.len() >= INLINE_DEPTH || self.inlined.contains(&name) { return None; }
         let (params, body) = self.m.fns.get(&name).cloned()?;
         // the helper reads the facts as this path left them; its parameters
@@ -588,7 +596,7 @@ impl<'m, 'a> Walker<'m, 'a> {
     fn assign(&mut self, name: &str, value: &Expr, env: &mut Env, path: &mut Path) {
         if let Expr::Call { callee, args } = value {
             if let Some(n) = callee_name(callee) {
-                if let Some(e) = self.effect_of(&n, args, env) { self.record_effect(e, path); }
+                if let Some(e) = self.effect_of(callee, &n, args, env) { self.record_effect(e, path); }
                 if READS.contains(&n.as_str()) || (self.m.fns.contains_key(&n) && !self.m.is_view(&n)) {
                     // the value is a symbol; the path lists what it stands for
                     path.next_q += 1;
@@ -623,7 +631,7 @@ impl<'m, 'a> Walker<'m, 'a> {
     fn expr_stmt(&mut self, e: &Expr, env: &Env, path: &mut Path) {
         let Expr::Call { callee, args } = e else { return };
         let Some(name) = callee_name(callee) else { return };
-        if let Some(eff) = self.effect_of(&name, args, env) {
+        if let Some(eff) = self.effect_of(callee, &name, args, env) {
             self.record_effect(eff, path);
             // later[f]: the deferred half runs with the state it finds
             if name == "later" {
@@ -1975,6 +1983,18 @@ mod tests {
         // one that only reads does nothing a control is for
         let (_, rules) = artifacts(&setup.replace("CREATE TABLE IF NOT EXISTS people (name TEXT)", "SELECT 1 AS one"));
         assert!(rules.iter().any(|r| r.detail.contains("dead control")), "{:?}", rules);
+    }
+
+    /// A handler that calls a function of the program named as a module's
+    /// effect — one of a module the program does not use — does what the
+    /// function does: `move`, the file layer's, had been recorded as the
+    /// effect, and what the program's `move` writes left unsaid.
+    #[test]
+    fn a_programs_own_function_is_no_effect_of_its_name() {
+        let src = "use web, ui\ngoing = false\nfn move[]\n    going = true\nfn go[]\n    move[]\nview home[]\n    return stack[button['Go', click = go], p['`going`']]\npage['/', home]\n";
+        let (art, _) = artifacts(src);
+        let handler = art.entries.get("handler go").cloned().unwrap_or_default();
+        assert!(handler.contains("going := true") && !handler.contains("effect"), "{}", handler);
     }
 
     /// A file's reach names a form as the program writes it: a writing

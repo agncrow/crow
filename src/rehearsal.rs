@@ -116,8 +116,9 @@ pub fn unheld(what: String) -> bool {
 
 /// A builtin that reaches past the program — a shell command, a file
 /// written, moved or removed — recorded instead of run, with what it
-/// answers the program: a shell that ran and said nothing, a write that
-/// landed. `None` outside a rehearsal, or for a builtin that stays real —
+/// answers the program: a shell that ran and said nothing, a process that
+/// started and ended, a write that landed. `None` outside a rehearsal, or
+/// for a builtin that stays real —
 /// a request, which its own body answers: from the fixture a recording
 /// kept, as `200` with nothing to say in a rehearsal that holds none, and
 /// sent in a recording, its answer kept (`crow_runtime::fixtures`).
@@ -166,7 +167,10 @@ pub fn outside(name: &str, vals: &[crate::value::CrowValue]) -> Option<crate::va
     if !recorded {
         return None;
     }
-    Some(if kinds.contains(&crate::effects::Effect::Shell) {
+    Some(if crate::table::answers_a_socket(name) {
+        // (a process to talk to: its socket, with nobody on it)
+        CrowValue::ok(Value::Socket(crow_runtime::sys::Socket::closed()))
+    } else if kinds.contains(&crate::effects::Effect::Shell) {
         // a command that ran and said nothing
         let mut m = std::collections::BTreeMap::new();
         m.insert("status".to_string(), CrowValue::ok(Value::Int(0)));
@@ -465,6 +469,26 @@ mod tests {
         );
         assert!(answer.is_none(), "a request is answered by its own body: {:?}", answer);
         assert!(!Path::new("kept.bin").exists());
+    }
+
+    /// A command started to be talked to is recorded as a command run is,
+    /// and a file stored as one written: a rehearsal had started the one and
+    /// written the other. The process answers as one that ended — its
+    /// socket, closed — so what talks to it goes on with the reason.
+    #[test]
+    fn a_rehearsed_process_and_a_stored_file_are_recorded() {
+        use crate::value::{CrowValue, Value};
+        let text = |s: &str| CrowValue::ok(Value::Str(s.to_string()));
+        let r = begin(Path::new("/no/such/project"));
+        let began = outside("sys.start", &[text("echo hi > crow_rehearsed_process.txt")]);
+        let kept = outside("store", &[text("crow_rehearsed_store.bin"), CrowValue::ok(Value::Bytes(std::sync::Arc::new(crow_runtime::sys::Bytes(vec![1]))))]);
+        end();
+        assert!(matches!(began.map(|v| v.value), Some(Value::Socket(_))), "a process is a socket");
+        assert!(kept.is_some(), "a file stored in a rehearsal is recorded");
+        assert_eq!(
+            r.effects.lock().unwrap().clone(),
+            [r#"sys.start["echo hi > crow_rehearsed_process.txt"]"#.to_string(), r#"store["crow_rehearsed_store.bin", <1 bytes>]"#.to_string()]
+        );
     }
 
     /// Generated rows hold NULL in the second row of a column that can hold

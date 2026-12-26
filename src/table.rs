@@ -2756,18 +2756,21 @@ pub static ROWS: &[Row] = &[
         call: |_args: &[CrowValue], _trace: &str| Ok(write_unit(())),
         take: |_args: Vec<CrowValue>, _trace: &str| Ok(write_unit(())),
     },
-    row!("sys.open", "sys", "open", crow_runtime::sys::open, (Str, Int, Bool, Float) -> Stream, value "sys"),
+    // (every row here that acts past its arguments says so, by a kind of
+    // effect or by its order: a loop over one that did not ran on many
+    // cores, and its notes were written over each other, its files left as
+    // an earlier round wrote them — `an_act_says_so` holds the rows to it)
+    Row { props: &[Prop::Does(crate::effects::Effect::Network)], ..row!("sys.open", "sys", "open", crow_runtime::sys::open, (Str, Int, Bool, Float) -> Stream, value "sys") },
     Row { props: &[Prop::Does(crate::effects::Effect::Network)], ..row!("sys.listen", "sys", "listen", crow_runtime::sys::listen, (Str, Int) -> Stream, value "sys") },
     Row { props: &[Prop::Does(crate::effects::Effect::Network), Prop::Does(crate::effects::Effect::Waits)], ..row!("sys.accept", "sys", "accept", crow_runtime::sys::accept, (Stream, Float) -> Stream, value "sys") },
     row!("sys.address", "sys", "address", crow_runtime::sys::address, (Stream) -> Str, never),
     // a process the program talks to: started as `shell` runs a command,
     // its input and output the socket's stream, what a read took past a
-    // message kept by the socket (the MCP stdio transport stands on it);
-    // as `open`, the handle made is no effect — its `send` and `recv` are
-    row!("sys.start", "sys", "start", crow_runtime::sys::start, (Str) -> Socket, value "sys"),
+    // message kept by the socket (the MCP stdio transport stands on it)
+    Row { props: &[Prop::Does(crate::effects::Effect::Shell)], ..row!("sys.start", "sys", "start", crow_runtime::sys::start, (Str) -> Socket, value "sys") },
     Row { props: &[Prop::Does(crate::effects::Effect::Network)], ..row!("sys.send", "sys", "send", crow_runtime::sys::send, (Stream, Bytes) -> Int, value "sys") },
     Row { props: &[Prop::Does(crate::effects::Effect::Network), Prop::Does(crate::effects::Effect::Waits)], ..row!("sys.recv", "sys", "recv", crow_runtime::sys::recv, (Stream, Int, Float) -> Bytes, value "sys") },
-    row!("sys.close", "sys", "close", crow_runtime::sys::close, (Stream) -> Unit, never),
+    Row { props: &[Prop::Does(crate::effects::Effect::Network)], ..row!("sys.close", "sys", "close", crow_runtime::sys::close, (Stream) -> Unit, never) },
     row!("sys.bytes", "sys", "bytes", crow_runtime::sys::bytes_of_text, (Str) -> Bytes, never),
     row!("sys.text", "sys", "text", crow_runtime::sys::text_of_bytes, (Bytes) -> Str, value "parse"),
     row!("sys.slice", "sys", "slice", crow_runtime::sys::slice, (Bytes, Int, Int) -> Bytes, stops),
@@ -2787,22 +2790,25 @@ pub static ROWS: &[Row] = &[
     Row { taken: Some("crow_runtime::sys::set_byte_taken"), props: &[Prop::InPlace], take: bytes_rows::set_taken, ..row!("sys.set_byte", "sys", "set", crow_runtime::sys::set_byte, (Bytes, Int, Int) -> Bytes, stops) },
     Row { taken: Some("crow_runtime::sys::push_byte_taken"), props: &[Prop::InPlace], take: bytes_rows::push_taken, ..row!("sys.push_byte", "sys", "push", crow_runtime::sys::push_byte, (Bytes, Int) -> Bytes, stops) },
     Row { props: &[Prop::InPlace], ..row!("sys.concat_all", "sys", "concat", crow_runtime::sys::gather, (Chunks) -> Bytes, never) },
-    row!("sys.file", "sys", "file", crow_runtime::sys::file, (Str) -> Bytes, value "sys"),
-    row!("sys.file_lines", "sys", "file_lines", crow_runtime::sys::file_lines, (Str) -> Strs, value "sys"),
-    row!("sys.store", "sys", "store", crow_runtime::sys::store, (Str, Bytes) -> Unit, value "sys"),
-    row!("sys.random", "sys", "random", crow_runtime::sys::random, (Int) -> Bytes, stops),
+    Row { props: &[Prop::Does(crate::effects::Effect::Files)], ..row!("sys.file", "sys", "file", crow_runtime::sys::file, (Str) -> Bytes, value "sys") },
+    Row { props: &[Prop::Does(crate::effects::Effect::Files)], ..row!("sys.file_lines", "sys", "file_lines", crow_runtime::sys::file_lines, (Str) -> Strs, value "sys") },
+    Row { props: &[Prop::Does(crate::effects::Effect::FilesWrite)], ..row!("sys.store", "sys", "store", crow_runtime::sys::store, (Str, Bytes) -> Unit, value "sys") },
+    // (the system's own randomness, not the seeded generator's)
+    Row { props: &[Prop::Varies], ..row!("sys.random", "sys", "random", crow_runtime::sys::random, (Int) -> Bytes, stops) },
     row!("sys.hex", "sys", "hex", crow_runtime::sys::hex, (Bytes) -> Str, never),
     row!("sys.text_with", "sys", "text", crow_runtime::sys::text_with, (Bytes, Str) -> Str, never),
     row!("sys.hash", "sys", "hash", crow_runtime::sys::hash, (Bytes, Str) -> Str, stops),
     row!("sys.hmac", "sys", "hmac", crow_runtime::sys::hmac, (Bytes, Bytes, Str) -> Bytes, stops),
     row!("sys.reply", "sys", "reply", crow_runtime::sources::reply, (Int, Str, TextMap) -> Reply, never),
     // a request's fixture: what a recording kept, what a replay answers
-    // (crow_runtime::fixtures; `request`'s body asks before it sends)
-    row!("sys.replaying", "sys", "replaying", crow_runtime::fixtures::replaying_now, () -> Bool, never),
-    row!("sys.recording", "sys", "recording", crow_runtime::fixtures::recording_now, () -> Bool, never),
-    row!("sys.rehearsing", "sys", "rehearsing", crow_runtime::fixtures::rehearsing_now, () -> Bool, never),
-    row!("sys.replayed", "sys", "replayed", crow_runtime::fixtures::replayed, (Str, Str, Str) -> Reply, value "http"),
-    row!("sys.recorded", "sys", "recorded", crow_runtime::fixtures::recorded, (Str, Str, Str, Int, Str, TextMap) -> Unit, value "sys"),
+    // (crow_runtime::fixtures; `request`'s body asks before it sends). The
+    // fixture `recorded` keeps is the recording's own file, no effect of
+    // the program's, which a rehearsal would note and not write
+    Row { props: &[Prop::Varies], ..row!("sys.replaying", "sys", "replaying", crow_runtime::fixtures::replaying_now, () -> Bool, never) },
+    Row { props: &[Prop::Varies], ..row!("sys.recording", "sys", "recording", crow_runtime::fixtures::recording_now, () -> Bool, never) },
+    Row { props: &[Prop::Varies], ..row!("sys.rehearsing", "sys", "rehearsing", crow_runtime::fixtures::rehearsing_now, () -> Bool, never) },
+    Row { props: &[Prop::Varies], ..row!("sys.replayed", "sys", "replayed", crow_runtime::fixtures::replayed, (Str, Str, Str) -> Reply, value "http") },
+    Row { props: &[Prop::Ordered, Prop::Varies], ..row!("sys.recorded", "sys", "recorded", crow_runtime::fixtures::recorded, (Str, Str, Str, Int, Str, TextMap) -> Unit, value "sys") },
     // bytes as text and back, a signature compared, a number's bytes, and a
     // response of bytes: what a token, a frame's header and a packed value
     // are written over
@@ -2827,8 +2833,10 @@ pub static ROWS: &[Row] = &[
     // mask, a digest as bytes (the handshake's accept key)
     row!("sys.socket_of", "sys", "socket_of", crow_runtime::sys::socket_of, (Stream, Str, Bytes) -> Socket, never),
     row!("sys.stream_of", "sys", "stream_of", crow_runtime::sys::stream_of, (Socket) -> Stream, never),
-    row!("sys.leftover", "sys", "leftover", crow_runtime::sys::leftover, (Socket) -> Bytes, never),
-    row!("sys.unread", "sys", "unread", crow_runtime::sys::unread, (Socket, Bytes) -> Unit, never),
+    // (what a socket holds unread, taken and put back: nothing leaves the
+    // program, and the order shows in what the next read answers)
+    Row { props: &[Prop::Ordered, Prop::Varies], ..row!("sys.leftover", "sys", "leftover", crow_runtime::sys::leftover, (Socket) -> Bytes, never) },
+    Row { props: &[Prop::Ordered, Prop::Varies], ..row!("sys.unread", "sys", "unread", crow_runtime::sys::unread, (Socket, Bytes) -> Unit, never) },
     row!("sys.mask", "sys", "mask", crow_runtime::sys::mask, (Bytes, Bytes) -> Bytes, stops),
     row!("sys.digest", "sys", "digest", crow_runtime::sys::digest, (Bytes, Str) -> Bytes, stops),
     // the special functions the statistics are written over (crow_runtime::stats)
@@ -2836,11 +2844,13 @@ pub static ROWS: &[Row] = &[
     row!("sys.gammainc", "sys", "gammainc", crow_runtime::stats::gammainc, (Float, Float) -> Float, never),
     row!("sys.lgamma", "sys", "lgamma", crow_runtime::stats::lgamma, (Float) -> Float, never),
     row!("sys.shaped", "sys", "shaped", crow_runtime::math::shaped, (Tensor, Ints) -> Tensor, stops),
-    row!("sys.note", "sys", "note", crow_runtime::sys::note, (Stream, Str, Str) -> Unit, never),
-    row!("sys.noted", "sys", "noted", crow_runtime::sys::noted, (Stream, Str) -> Str, never),
-    row!("sys.machine", "sys", "machine", crow_runtime::sys::machine, () -> Str, never),
-    row!("sys.process", "sys", "process", crow_runtime::sys::process, () -> Int, never),
-    row!("sys.alive", "sys", "alive", crow_runtime::sys::alive, (Int) -> Bool, never),
+    // (a connection's notes, as its unread bytes: `st`'s notes written in a
+    // loop on many cores had some of them lost)
+    Row { props: &[Prop::Ordered, Prop::Varies], ..row!("sys.note", "sys", "note", crow_runtime::sys::note, (Stream, Str, Str) -> Unit, never) },
+    Row { props: &[Prop::Varies], ..row!("sys.noted", "sys", "noted", crow_runtime::sys::noted, (Stream, Str) -> Str, never) },
+    Row { props: &[Prop::Varies], ..row!("sys.machine", "sys", "machine", crow_runtime::sys::machine, () -> Str, never) },
+    Row { props: &[Prop::Varies], ..row!("sys.process", "sys", "process", crow_runtime::sys::process, () -> Int, never) },
+    Row { props: &[Prop::Varies], ..row!("sys.alive", "sys", "alive", crow_runtime::sys::alive, (Int) -> Bool, never) },
     row!("sys.rowbinary_of_frame", "sys", "rowbinary_of_frame", crow_runtime::sys::rowbinary_of_frame, (Frame, Texts) -> Bytes, value "frame"),
     row!("sys.xor", "sys", "xor", crow_runtime::sys::xor, (Bytes, Bytes) -> Bytes, stops),
     row!("sys.copy_of_frame", "sys", "copy_of_frame", crow_runtime::sys::copy_of_frame, (Frame) -> Bytes, never),
@@ -2863,7 +2873,7 @@ pub static ROWS: &[Row] = &[
     crow!("db.clickhouse.ch_cancel", "db.clickhouse", "ch_cancel", (Encoded, Stream) -> Int, value "db"),
     // a mailer's fields, and a connection secured (SMTP's STARTTLS)
     row!("sys.mailer_field", "sys", "mailer_field", crow_runtime::sys::mailer_field, (Mailer, Str) -> Str, stops),
-    row!("sys.secure", "sys", "secure", crow_runtime::sys::secure, (Stream, Str) -> Stream, value "sys"),
+    Row { props: &[Prop::Does(crate::effects::Effect::Network)], ..row!("sys.secure", "sys", "secure", crow_runtime::sys::secure, (Stream, Str) -> Stream, value "sys") },
     // the mailer `use web.mail` makes: a handle, its password in no value
     row!("web.mail.smtp", "web.mail", "smtp", crow_runtime::sys::mailer, (Str, Int, Str, Str) -> Mailer, never),
     row!("sys.answer", "sys", "answer", crow_runtime::sys::answer, (Int, Str, TextMap, Bytes) -> Answer, never),
@@ -3311,6 +3321,13 @@ pub fn effect_is(name: &str, which: fn(crate::effects::Effect) -> bool) -> bool 
         .filter(|r| r.name == bare)
         .flat_map(|r| r.props.iter())
         .any(|p| matches!(p, Prop::Does(e) if which(*e)))
+}
+
+/// Whether the builtin of this name answers a socket: a process started, or
+/// a connection upgraded, that the program talks to.
+pub fn answers_a_socket(name: &str) -> bool {
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    rows_named(bare).any(|r| matches!(r.ret, Kind::Socket))
 }
 
 /// Held to the handler's commit (its kind says: a session's, a database
@@ -4580,6 +4597,22 @@ mod tests {
         // (a row's stamp, read by its place in the table, is its own)
         for r in ROWS.iter().chain(FORMS.iter()) {
             assert_eq!(row_stamps(r), answer_stamped(r), "the stamp of {}", r.id);
+        }
+    }
+
+    /// A builtin that answers nothing is called for what it does, so its row
+    /// says what that is: a kind of effect, that its order shows, or that
+    /// the program ends there. One that said nothing was taken for a pure
+    /// call: a loop over the file layer's `store`, or a connection's `note`,
+    /// ran on many cores, and left an earlier round's bytes or lost notes.
+    #[test]
+    fn an_act_says_so() {
+        let says = |r: &Row| r.props.iter().any(|p| matches!(p, Prop::Does(_) | Prop::Ordered | Prop::Ends));
+        let silent: Vec<&str> = ROWS.iter().filter(|r| matches!(r.ret, Kind::Unit) && !says(r)).map(|r| r.id).collect();
+        assert!(silent.is_empty(), "a row that answers nothing says what it does (`Prop::Does`, or `Prop::Ordered`): {:?}", silent);
+        // (and those of the layer that answer something, with an act behind it)
+        for id in ["sys.open", "sys.start", "sys.secure", "sys.leftover", "sys.send", "sys.recv", "sys.move", "sys.link", "sys.flushed"] {
+            assert!(ROWS.iter().any(|r| r.id == id && says(r)), "{} says what it does", id);
         }
     }
 

@@ -11,9 +11,13 @@ use crate::value::{CrowValue, Value};
 
 // --- Impure builtins ---
 /// The builtins a pure function cannot call: an effect of any kind, or a
-/// builtin answering by the run (the table's `impure`: each row says).
-fn impure_builtin(name: &str) -> bool {
-    crate::table::impure(name)
+/// builtin answering by the run (the table's `impure`: each row says) —
+/// `name` as `reached` noted it, a module's with its module. A program's own
+/// function is none, whatever a module the program does not use calls one
+/// of its own: a program's `link` had been taken for the file layer's, and
+/// every function that calls it left out of the probes, its crash unsaid.
+fn impure_builtin(name: &str, ctx: &TypeContext) -> bool {
+    !ctx.functions.contains_key(name) && crate::table::impure(name.rsplit('.').next().unwrap_or(name))
 }
 
 
@@ -1146,8 +1150,12 @@ fn reached(body: &[Stmt], ctx: &TypeContext, out: &mut BTreeSet<String>) {
                     out.insert("rand".to_string());
                 }
             }
-            Expr::FieldAccess { object, field } if matches!(object.as_ref(), Expr::Ident(m) if module(m)) => {
-                out.insert(field.clone());
+            Expr::FieldAccess { object, field } => {
+                if let Expr::Ident(m) = object.as_ref()
+                    && module(m)
+                {
+                    out.insert(format!("{}.{}", m, field));
+                }
             }
             _ => {}
         },
@@ -1188,7 +1196,7 @@ pub fn find_pure_functions(ctx: &TypeContext) -> BTreeSet<String> {
     let call_graph = reach_graph(ctx);
     for (name, callees) in &call_graph {
         for c in callees {
-            if impure_builtin(c.as_str()) {
+            if impure_builtin(c, ctx) {
                 impure.insert(name.clone());
                 break;
             }
@@ -3023,6 +3031,25 @@ mod tests {
         let pure = find_pure_functions(&ctx);
         let kept: Vec<&str> = ["in_text", "quits", "by_module", "by_alias", "noisy", "by_value", "by_option", "plain"].into_iter().filter(|n| pure.contains(*n)).collect();
         assert_eq!(kept, ["plain"], "a field named as a builtin is no call of it");
+    }
+
+    /// The standard library's own layer acts too: a function that stores a
+    /// file, starts a command or opens a connection through it is no pure
+    /// function (`crow check` had run each on inputs it made up, writing
+    /// files named after them and handing them to the shell), and neither is
+    /// one that answers by the run. A program that does not use the layer
+    /// may call a function of its own what the layer calls one: that is
+    /// pure where its body is.
+    #[test]
+    fn a_function_that_acts_through_the_librarys_layer_is_not_pure() {
+        let src = "use sys\n\nfn keeps[path]\n    k = store[path, bytes['x']]\n    return k.ok\nfn keeps_named[path]\n    k = sys.store[path, bytes['x']]\n    return k.ok\nfn begins[command]\n    p = start[command]\n    return p.ok\nfn opens[host]\n    s = open[host, 80, false, 1.0]\n    return s.ok\nfn whose[n]\n    return '`n` `process[]`'\nfn plain[t]\n    return hex[bytes[t]]\nif false\n    log[keeps['a'], keeps_named['a'], begins['a'], opens['a'], whose[1], plain['a']]\n";
+        let (_, ctx) = parse_and_infer(src);
+        let pure = find_pure_functions(&ctx);
+        let kept: Vec<&str> = ["keeps", "keeps_named", "begins", "opens", "whose", "plain"].into_iter().filter(|n| pure.contains(*n)).collect();
+        assert_eq!(kept, ["plain"]);
+        let own = "fn link[a, b]\n    return a + b\nfn start[n]\n    return n + 1\nfn uses[a]\n    return link[start[a], 1]\nlog[uses[1]]\n";
+        let (_, ctx) = parse_and_infer(own);
+        assert_eq!(find_pure_functions(&ctx).into_iter().collect::<Vec<_>>(), ["link", "start", "uses"]);
     }
 
     /// A function that calls itself where a string writes the call, or

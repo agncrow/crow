@@ -1,0 +1,55 @@
+--- A loop whose body acts keeps its order (spec, For Loops), and the standard
+--- library's own layer acts: a file stored, a note kept on a connection, what
+--- a socket holds unread put back. Its builtins had not said so, and a loop
+--- over them ran on many cores, in both modes: of 64 files stored at one path
+--- the one left was round 35's, and of eight letters added to a note one or
+--- more was lost, and the rest stood in any order.
+use sys
+
+path = '/tmp/crow_parity_648.bin'
+for i in range[64]
+    kept = store[path, bytes['round `i`']]
+log[text[file[path]]]
+
+fn add[st, c]
+    held = noted[st, 'order']
+    note[st, 'order', '`held``c` ']
+    return 1
+
+door = listen['127.0.0.1', 0]
+port = int[split[address[door], ':'][1]]
+st = open['127.0.0.1', port, false, 5.0]
+for c in ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l']
+    k = add[st, c]
+log[noted[st, 'order']]
+
+held = socket_of[st, 'here', bytes['']]
+for i in range[32]
+    unread[held, bytes['`i` ']]
+log[text[leftover[held]]]
+log[len[leftover[held]]]
+
+--- through a function that calls the one that acts, its answers collected
+fn keep[st, c]
+    note[st, 'last', c]
+    return c
+
+fn keeps[st, c]
+    return keep[st, c]
+
+said = for c in ['m', 'n', 'o', 'p', 'q', 'r', 's', 't']
+    keeps[st, c]
+log[said, noted[st, 'last']]
+
+--- connections let go in turn, each once
+others = []
+for i in range[4]
+    others = push[others, open['127.0.0.1', port, false, 5.0]]
+for o in others
+    close[o]
+still = for o in others
+    sent = send[o, bytes['x']]
+    sent.ok
+log[still]
+close[st]
+close[door]

@@ -559,7 +559,11 @@ at the top level); and `Prop::Ordered` (`assert`, `running`: no effect,
 but a loop over it keeps its order) with `Prop::Varies` (`running`,
 `captured`: answers by the run, so a function `crow check` probes as pure
 cannot call it) — the three names the loop rule and the checker's purity
-had kept as names. `Prop::Effect`, `Draws`, `Reads`, `Held`, `Session`,
+had kept as names. (The `sys` layer's rows said nothing of the kind until
+2026-12-26: a loop over `store` or `note` ran on many cores, and `crow
+check` ran a function that starts a command on inputs of its own. A row
+that answers nothing now names a kind, `Ordered` or `Ends`, or the
+table's own test fails.) `Prop::Effect`, `Draws`, `Reads`, `Held`, `Session`,
 `Blocks` and `Outside` are gone: one `Prop::Does(Effect)`, and the kind
 answers `held` (session, db.write, mail), `stamps` (files, network,
 db.read, input, process, shell), `recorded` (files.write, shell),

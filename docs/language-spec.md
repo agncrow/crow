@@ -3790,8 +3790,11 @@ given). Decided: the sixteen kinds above, declared on each builtin's row,
 each context's rule stated once in the compiler's one table; a draw is
 no effect on the world (the generator is the program's own), so it orders
 a loop and makes a function impure to `crow check`, and a view may draw; `assert` and `running` are no effects, but their order shows, so a
-loop over them keeps its order; `running` and `captured` answer by the
-run, so a function `crow check` probes as pure cannot call them.
+loop over them keeps its order, as one over what a connection holds does
+(the `sys` layer's `note`, `leftover` and `unread`); `running` and
+`captured` answer by the run, as the layer's `noted`, `random`, `machine`,
+`process` and `alive` do, so a function `crow check` probes as pure cannot
+call them.
 
 ## 15. Background Work: later
 
