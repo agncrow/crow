@@ -1935,18 +1935,35 @@ where
     H: Fn(&mut CrowLiveState, &str, Option<&str>),
 {
     let t0 = std::time::Instant::now();
-    crow_runtime::txn::begin();
-    crow_runtime::moments::at(moment, || handle(&mut copy, event, value));
-    if let Err(e) = crow_runtime::txn::finish(!copy.is_stopped()) {
-        copy.stop(format!("{} stopped: {}", event, e));
-    }
-    copy.name_stop(event);
+    copy = as_one_event(copy, event, moment, |copy| handle(copy, event, value));
     if let Some(budget) = budget_ms() {
         let ms = t0.elapsed().as_millis();
         if ms > budget {
             eprintln!("crow live: handler '{}' took {}ms (budget {}ms)", event, ms, budget);
         }
     }
+    copy
+}
+
+/// Run a handler on its working copy as one event and one transaction.
+fn as_one_event(mut copy: CrowLiveState, name: &str, moment: f64, run: impl FnOnce(&mut CrowLiveState)) -> CrowLiveState {
+    // (one that breaks off rolls back too: its transaction had stayed open
+    // on its thread, and the database locked)
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = crow_runtime::txn::finish(false);
+            }
+        }
+    }
+    let _open = Open;
+    crow_runtime::txn::begin();
+    crow_runtime::moments::at(moment, || run(&mut copy));
+    if let Err(e) = crow_runtime::txn::finish(!copy.is_stopped()) {
+        copy.stop(format!("{} stopped: {}", name, e));
+    }
+    copy.name_stop(name);
     copy
 }
 
@@ -5810,6 +5827,31 @@ mod tests {
         }
         land(&mut state, &mut rx);
         assert_eq!(state.get_i64("n", -1), 3);
+    }
+
+    /// A handler that fails outright rolls its transaction back before its
+    /// thread is let go: the transaction had stayed open there, its rows
+    /// locked, and an in-memory database had kept what the handler wrote.
+    #[test]
+    fn a_handler_that_breaks_off_ends_its_transaction() {
+        thread_local! {
+            static OPEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+            static ENDED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        }
+        crow_runtime::txn::register(crow_runtime::txn::Hooks {
+            begin: || OPEN.with(|o| o.set(Some(true))),
+            finish: |commit| {
+                OPEN.with(|o| o.set(None));
+                ENDED.with(|e| e.set(Some(commit)));
+                Ok(())
+            },
+        });
+        let state = CrowLiveState::new();
+        let broke = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_handler(state.working_copy(), "breaks", None, &|_: &mut CrowLiveState, _: &str, _: Option<&str>| panic!("map has no key 'b'"))));
+        assert!(broke.is_err());
+        assert_eq!((OPEN.with(|o| o.get()), ENDED.with(|e| e.get())), (None, Some(false)), "rolled back");
+        let _ = run_handler(state.working_copy(), "works", None, &|_: &mut CrowLiveState, _: &str, _: Option<&str>| {});
+        assert_eq!((OPEN.with(|o| o.get()), ENDED.with(|e| e.get())), (None, Some(true)));
     }
 
     /// A session whose socket closed waits for its tab under the token the
