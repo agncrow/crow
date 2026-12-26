@@ -313,6 +313,16 @@ mod tests {
         assert_eq!(format!("{:?}", crate::build(&out).unwrap()), format!("{:?}", crate::build(input).unwrap()));
     }
 
+    /// A rule drawn in dashes is the author's, and formatting is formatting
+    /// once: only a closer of three dashes after a comment's words goes.
+    #[test]
+    fn test_a_drawn_rule_is_kept() {
+        let input = "--- Section --------------\nx = 1  --- one ---\n-------------------------\n--- a -- b\n----\n";
+        let out = format_source(input).unwrap();
+        assert_eq!(out, "--- Section --------------\nx = 1  --- one\n-------------------------\n--- a -- b\n----\n");
+        assert_eq!(format_source(&out).unwrap(), out);
+    }
+
     /// Levels are the nesting's, whatever widths it was written at.
     #[test]
     fn test_levels_follow_the_nesting() {
@@ -489,10 +499,12 @@ fn strip_comment_closer(line: &str) -> String {
     };
     let text = &line[line.char_indices().nth(start).map(|(b, _)| b).unwrap_or(0)..];
     let trimmed = text.trim_end();
-    // must have content between the opening --- and a trailing ---
+    // must have content between the opening --- and a trailing ---, three
+    // dashes and no more: a longer run is a rule the author drew
+    // (`--- Section --------`), which had lost three dashes at every format
     if trimmed.len() > 6 && trimmed.ends_with("---") {
         let inner = &trimmed[3..trimmed.len() - 3];
-        if !inner.trim().is_empty() {
+        if !inner.trim().is_empty() && !inner.ends_with('-') {
             let head = &line[..line.len() - text.len()];
             return format!("{}{}", head, trimmed[..trimmed.len() - 3].trim_end());
         }
