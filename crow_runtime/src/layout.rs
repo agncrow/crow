@@ -395,13 +395,15 @@ fn row_order(f: &crate::frame::CrowFrame, sort: Option<&Sorting>) -> Vec<usize> 
     let total = f.nrows();
     // the order the rows show in: the frame's, or the column the reader
     // sorted by (numbers as numbers, moments by when, text alphabetically)
-    // — missing cells last either way, equal cells in the frame's order
+    // — a missing cell, or a float that is no number, last either way, as
+    // the frame's own sort puts them; equal cells in the frame's order
     let mut order: Vec<usize> = (0..total).collect();
     let sorted_by = sort.and_then(|s| s.by.as_ref()).and_then(|(col, desc)| Some((f.columns.iter().position(|x| x == col)?, *desc)));
     if let Some((c, desc)) = sorted_by {
+        let present = |r: usize| f.validity[c][r] && !matches!(f.data[c].as_ref(), Column::Float(v) if v[r].is_nan());
         order.sort_by(|&a, &b| {
             use std::cmp::Ordering;
-            match (f.validity[c][a], f.validity[c][b]) {
+            match (present(a), present(b)) {
                 (false, false) => Ordering::Equal,
                 (false, true) => Ordering::Greater,
                 (true, false) => Ordering::Less,
@@ -1398,6 +1400,18 @@ mod tests {
         let paged = frame_table_html(&f, None, None, None, &[], &[], &[], &[], Some(Paging { size: 2, index: 0, at: 1 }), sorted(Some(("sym", false))));
         assert_eq!(rows(&paged), ["b", "c"], "the second page of the sorted rows");
         assert!(!frame_table_html(&f, None, None, None, &[], &[], &[], &[], None, None).contains("__sort"), "a table not sorted draws plain headers");
+        // a float that is no number goes last either way, as the frame's own
+        // sort puts it: taken for equal to every number, it had left the rest
+        // in no order at all
+        let nan = f64::NAN;
+        let px = vec![3.0, nan, 1.0, nan, 2.0, nan, 0.0];
+        let f = CrowFrame::new(vec!["px".to_string()], vec![Column::Float(px)], vec![vec![true; 7]]);
+        let rows = |down: bool| -> Vec<String> {
+            let order = table_rows(&f, None, Some(&Sorting { index: 0, by: Some(("px".to_string(), down)) })).unwrap();
+            order.iter().map(|&r| f.data[0].fmt_cell(r, true)).collect()
+        };
+        assert_eq!(rows(false), ["0", "1", "2", "3", "nan", "nan", "nan"]);
+        assert_eq!(rows(true), ["3", "2", "1", "0", "nan", "nan", "nan"]);
     }
 
     /// A row's key reaches its handler as the cell holds it: a backslash had
