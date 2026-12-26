@@ -60,8 +60,9 @@ pub fn format_source(source: &str) -> Result<String, String> {
         let content = strip_comment_closer(content);
         let trimmed = content.trim_start();
 
-        let leading = leading_whitespace_len(line);
         let comment = trimmed.starts_with("---");
+        let statement = !at.in_brackets && !comment;
+        let leading = if statement { level_width(line) } else { leading_whitespace_len(line) };
         let indent = if at.in_brackets || (comment && !widths.contains(&leading)) {
             (leading as isize + shift).max(0) as usize
         } else if comment {
@@ -128,6 +129,16 @@ fn shape_of(lines: &[&str]) -> Vec<Shape> {
         at = next;
     }
     out
+}
+
+/// A statement line's width as the lexer measures it to nest it: the
+/// spaces it begins with, then the tabs after them (4 each), and nothing
+/// after those — a tab and two spaces are a tab's width. Counted as 6, a
+/// line written so beside ones written with a tab had been moved into the
+/// block above it, and the program changed.
+fn level_width(line: &str) -> usize {
+    let spaces = line.chars().take_while(|c| *c == ' ').count();
+    spaces + 4 * line[spaces..].chars().take_while(|c| *c == '\t').count()
 }
 
 /// Count leading whitespace as equivalent spaces (tab = 4 spaces).
@@ -288,6 +299,18 @@ mod tests {
         let out = format_source(input).unwrap();
         assert_eq!(out, "fn f[]\n    s = 'one\n   two  \n\n\nthree'\n    return s\n");
         assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    /// A line's level is the one the lexer gives it: spaces, then tabs, and
+    /// what follows the tabs is none of its width. A tab and two spaces,
+    /// beside a tab, had been read as deeper, and the second log moved into
+    /// the `if`.
+    #[test]
+    fn test_a_line_keeps_its_block_whatever_it_is_indented_with() {
+        let input = "for i in [1, 2]\n\tif i gt 1\n\t\tlog['a']\n\t  log['b']\n";
+        let out = format_source(input).unwrap();
+        assert_eq!(out, "for i in [1, 2]\n    if i gt 1\n        log['a']\n    log['b']\n");
+        assert_eq!(format!("{:?}", crate::build(&out).unwrap()), format!("{:?}", crate::build(input).unwrap()));
     }
 
     /// Levels are the nesting's, whatever widths it was written at.
