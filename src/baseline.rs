@@ -47,6 +47,16 @@ const BOUND: &[&str] = &["field", "slider", "checkbox", "toggle", "radio", "tabs
 /// Containers that show under an `open` attribute.
 const OPENERS: &[&str] = &["modal", "drawer", "toast", "details"];
 const INLINE_DEPTH: usize = 4;
+/// The most paths a handler or a view is told by. Each `if` a path meets
+/// doubles them, so one with twenty in a row had taken `crow check` past
+/// what the machine holds: a body of more is walked once (`Walker::once`,
+/// `walk_view_once`), its conditions told beside what it may do.
+const MOST_PATHS: usize = 1024;
+/// The longest text a name is replaced by. A local made from itself line
+/// after line (`x = x * 2 + x`) doubles at each, and thirty such lines were
+/// gigabytes, here and in the baseline's file: a longer one is told by how
+/// it begins and its hash, so a change in it is a change still.
+const LONGEST: usize = 1 << 16;
 
 /// The derived artifacts: one canonical text per declaration, keyed
 /// `kind name` (`handler sim·session·start_session`).
@@ -178,6 +188,45 @@ struct Env {
     nodes: BTreeMap<String, WNode>,
 }
 
+impl Env {
+    /// What a local stands for, where it is read (`LONGEST`).
+    fn read(&self, name: &str) -> Option<String> {
+        self.locals.get(name).map(|t| held(t))
+    }
+
+    /// Goes on past an `if` in a walk made once, from the names as each of
+    /// its branches that go on left them: a name one of them set may hold
+    /// any of its texts, so each is told (the lines given back) and it reads
+    /// as itself from there on. A fact's are told where it is written.
+    fn met(&mut self, left: &[Env], m: &Model) -> Vec<String> {
+        let set: Vec<String> = self.locals.iter().filter(|(n, t)| left.iter().any(|e| e.locals.get(*n) != Some(*t))).map(|(n, _)| n.clone()).collect();
+        let mut told = Vec::new();
+        for name in set {
+            for text in self.locals.get(&name).into_iter().chain(left.iter().filter_map(|e| e.locals.get(&name))) {
+                let line = match text.strip_prefix('\u{1}') {
+                    Some(tree) => format!("{} =\n{}", name, tree.lines().map(|l| format!("  {}\n", l)).collect::<String>().trim_end()),
+                    None => format!("{} = {}", name, held(text)),
+                };
+                if *text != name && !m.is_fact(&name) && !told.contains(&line) {
+                    told.push(line);
+                }
+            }
+            self.nodes.remove(&name);
+            self.locals.insert(name.clone(), name);
+        }
+        told
+    }
+}
+
+fn held(text: &str) -> String {
+    if text.len() <= LONGEST {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(80).collect();
+    let hash: String = crow_runtime::hash::hash(text, "sha256").unwrap_or_default().chars().take(16).collect();
+    format!("{}… ({} characters, {})", start, text.chars().count(), hash)
+}
+
 fn fmt_float(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.1}", f) } else { format!("{}", f) }
 }
@@ -211,8 +260,8 @@ fn canon_span(span: &str, env: &Env) -> String {
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
         if word.is_empty() { return; }
-        match env.locals.get(word.as_str()) {
-            Some(v) => out.push_str(v),
+        match env.read(word) {
+            Some(v) => out.push_str(&v),
             None => out.push_str(word),
         }
         word.clear();
@@ -230,7 +279,7 @@ fn canon(e: &Expr, env: &Env) -> String {
         Expr::Float(f) => fmt_float(*f),
         Expr::Bool(b) => b.to_string(),
         Expr::Str(s) => canon_str(s, env),
-        Expr::Ident(n) => env.locals.get(n).cloned().unwrap_or_else(|| n.clone()),
+        Expr::Ident(n) => env.read(n).unwrap_or_else(|| n.clone()),
         Expr::BinOp { left, op, right } => format!("({} {} {})", canon(left, env), op_str(op), canon(right, env)),
         Expr::UnaryOp { op, expr } => match op {
             UnaryOp::Not => format!("(not {})", canon(expr, env)),
@@ -299,6 +348,8 @@ struct Path {
     calls: BTreeSet<String>,
     may: BTreeSet<String>,
     returns: Option<String>,
+    /// ended by a `return`, so nothing written after goes on from it
+    ended: bool,
     next_q: usize,
 }
 
@@ -331,11 +382,24 @@ struct Walker<'m, 'a> {
     out: Vec<(Path, Env)>,
     in_loop: usize,
     inlined: Vec<String>,
+    /// walked once, whatever its `if`s: what a branch does is what the
+    /// handler may do, as in a loop, and each condition is told
+    once: bool,
+    /// more paths than `MOST_PATHS`: the walk stops, to be made `once`
+    over: bool,
 }
 
 impl<'m, 'a> Walker<'m, 'a> {
     fn sub(&self) -> Walker<'m, 'a> {
-        Walker { m: self.m, out: Vec::new(), in_loop: self.in_loop, inlined: self.inlined.clone() }
+        Walker { m: self.m, out: Vec::new(), in_loop: self.in_loop, inlined: self.inlined.clone(), once: self.once, over: false }
+    }
+
+    /// A path's end.
+    fn end(&mut self, path: Path, env: Env) {
+        self.over |= self.out.len() >= MOST_PATHS;
+        if !self.over {
+            self.out.push((path, env));
+        }
     }
 
     fn effect_of(&self, name: &str, args: &[Expr], env: &Env) -> Option<String> {
@@ -348,7 +412,7 @@ impl<'m, 'a> Walker<'m, 'a> {
     /// a helper with several paths; ends at `return`.
     fn walk(&mut self, stmts: &[Stmt], mut env: Env, mut path: Path) {
         let mut i = 0;
-        while i < stmts.len() {
+        while i < stmts.len() && !self.over {
             let st = &stmts[i];
             i += 1;
             let rest = &stmts[i..];
@@ -380,23 +444,24 @@ impl<'m, 'a> Walker<'m, 'a> {
                     self.expr_stmt(e, &env, &mut path);
                 }
                 Stmt::Return(v) => {
+                    path.ended = true;
                     // a helper called as the last statement is a call for effect
                     if let Some(e) = v {
                         if let Some(forks) = self.inline_call(e, &env, &path) {
-                            for (p, en) in forks { self.out.push((p, en)); }
+                            for (p, en) in forks { self.end(p, en); }
                             return;
                         }
                         if let Expr::Call { .. } = e {
                             let mut p = path.clone();
                             self.expr_stmt(e, &env, &mut p);
-                            if p.effects.len() != path.effects.len() || p.calls.len() != path.calls.len() {
-                                self.out.push((p, env));
+                            if p.effects.len() != path.effects.len() || p.calls.len() != path.calls.len() || (self.once && p.may.len() != path.may.len()) {
+                                self.end(p, env);
                                 return;
                             }
                         }
                     }
                     path.returns = v.as_ref().map(|e| canon(e, &env));
-                    self.out.push((path, env));
+                    self.end(path, env);
                     return;
                 }
                 Stmt::Break | Stmt::Continue => {}
@@ -409,6 +474,28 @@ impl<'m, 'a> Walker<'m, 'a> {
                         s.extend(rest.iter().cloned());
                         self.walk(&s, env, path);
                         return;
+                    }
+                    if self.once {
+                        path.may.insert(format!("if {}", c));
+                        let mut left = Vec::new();
+                        for body in [then_body.as_slice(), else_body.as_deref().unwrap_or_default()] {
+                            let mut sub = self.sub();
+                            sub.walk(body, env.clone(), Path { next_q: path.next_q, ..Path::default() });
+                            left.extend(sub.out.iter().filter(|(p, _)| !p.ended).map(|(_, e)| e.clone()));
+                            self.absorb_loop(&mut path, sub.out);
+                        }
+                        match left.len() {
+                            0 => {
+                                path.ended = true;
+                                self.end(path, env);
+                                return;
+                            }
+                            // (the other ended: its names are as this one
+                            // leaves them)
+                            1 => env = left.remove(0),
+                            _ => path.may.extend(env.met(&left, self.m)),
+                        }
+                        continue;
                     }
                     if self.in_loop > 0 {
                         // inside a loop every branch may run: take both, no fork
@@ -454,7 +541,7 @@ impl<'m, 'a> Walker<'m, 'a> {
                 }
             }
         }
-        self.out.push((path, env));
+        self.end(path, env);
     }
 
     /// A loop body's writes and effects may happen any number of times.
@@ -487,6 +574,7 @@ impl<'m, 'a> Walker<'m, 'a> {
         let mut start = Path::default();
         start.next_q = path.next_q;
         sub.walk(&body, inner, start);
+        self.over |= sub.over;
         let mut forks = Vec::new();
         for (sp, senv) in sub.out {
             let merged = path.then(sp);
@@ -555,8 +643,12 @@ fn signature(m: &Model, name: &str, params: &[String], body: &[Stmt]) -> Vec<Pat
     for (i, p) in params.iter().enumerate() {
         env.locals.insert(p.clone(), format!("${}", i + 1));
     }
-    let mut w = Walker { m, out: Vec::new(), in_loop: 0, inlined: vec![name.to_string()] };
-    w.walk(body, env, Path::default());
+    let mut w = Walker { m, out: Vec::new(), in_loop: 0, inlined: vec![name.to_string()], once: false, over: false };
+    w.walk(body, env.clone(), Path::default());
+    if w.over {
+        w = Walker { m, out: Vec::new(), in_loop: 1, inlined: vec![name.to_string()], once: true, over: false };
+        w.walk(body, env, Path::default());
+    }
     let mut paths: Vec<Path> = w.out.into_iter().map(|(p, _)| p).collect();
     for p in &mut paths { p.conds.sort(); p.conds.dedup(); }
     paths.sort_by(|a, b| a.conds.join(" and ").cmp(&b.conds.join(" and ")));
@@ -610,6 +702,20 @@ struct Wiring {
     wires: BTreeMap<String, Vec<(String, WNode)>>,
     /// view → (guard conditions, tree text) per path, for the states
     path_trees: BTreeMap<String, Vec<(Vec<String>, String)>>,
+}
+
+impl Wiring {
+    /// What a view's walk recorded taken back, to walk it another way.
+    fn forget(&mut self, view: &str) {
+        self.controls.remove(view);
+        self.binds.remove(view);
+        self.composes.remove(view);
+        self.composed_under.remove(view);
+        self.view_paths.remove(view);
+        self.gates.remove(view);
+        self.wires.remove(view);
+        self.path_trees.remove(view);
+    }
 }
 
 /// A value's short name for a placeholder: the last identifier of the
@@ -844,7 +950,15 @@ fn view_tree(m: &Model, name: &str, params: &[String], body: &[Stmt], w: &mut Wi
     let mut env = Env::default();
     for (i, p) in params.iter().enumerate() { env.locals.insert(p.clone(), format!("${}", i + 1)); }
     let mut paths: Vec<(Vec<String>, String)> = Vec::new();
-    walk_view(m, name, body, env, Vec::new(), w, &mut paths);
+    walk_view(m, name, body, env.clone(), Vec::new(), w, &mut paths);
+    if paths.len() > MOST_PATHS {
+        paths.clear();
+        w.forget(name);
+        let mut asked = String::new();
+        if let Some((_, conds)) = walk_view_once(m, name, body, true, env, Vec::new(), &mut asked, w, &mut paths) {
+            view_ends(name, conds, asked, None, w, &mut paths);
+        }
+    }
     paths.sort();
     paths.dedup();
     w.path_trees.insert(name.to_string(), paths.clone());
@@ -857,66 +971,123 @@ fn view_tree(m: &Model, name: &str, params: &[String], body: &[Stmt], w: &mut Wi
     out
 }
 
+/// Each path through a view, forking at every `if`; past `MOST_PATHS`
+/// it stops, one path over.
 fn walk_view(m: &Model, view: &str, stmts: &[Stmt], mut env: Env, conds: Vec<String>, w: &mut Wiring, out: &mut Vec<(Vec<String>, String)>) {
-    let mut i = 0;
-    while i < stmts.len() {
-        let st = &stmts[i];
-        i += 1;
-        match st {
-            Stmt::Assign { name, value } => {
-                if is_node(m, value, &env) {
-                    let mut t = String::new();
-                    let node = tree(m, value, &env, 0, view, w, &mut t);
-                    env.nodes.insert(name.clone(), node);
-                    env.locals.insert(name.clone(), format!("\u{1}{}", t));
-                } else {
-                    let t = canon(value, &env);
-                    env.locals.insert(name.clone(), t);
-                }
-            }
-            Stmt::MultiAssign { names, values } => {
-                let texts: Vec<String> = values.iter().map(|v| canon(v, &env)).collect();
-                for (n, t) in names.iter().zip(texts) { env.locals.insert(n.clone(), t); }
-            }
-            Stmt::Return(Some(e)) => {
-                let mut t = String::new();
-                let mut c = conds.clone(); c.sort();
-                let node = tree(m, e, &env, 0, view, w, &mut t);
-                record_composition(w, view, &c, &t);
-                w.wires.entry(view.to_string()).or_default().push((c.join(" and "), node));
-                out.push((c, t));
+    if out.len() > MOST_PATHS {
+        return;
+    }
+    for (i, st) in stmts.iter().enumerate() {
+        let Stmt::If { condition, then_body, else_body } = st else {
+            if view_stmt(m, view, st, i + 1 == stmts.len(), &mut env, &conds, "", w, out) {
                 return;
             }
-            Stmt::Return(None) => { let mut c = conds.clone(); c.sort(); record_composition(w, view, &c, ""); out.push((c, "nothing".into())); return; }
-            Stmt::If { condition, then_body, else_body } => {
-                let c = canon(condition, &env);
-                let rest = &stmts[i..];
-                let mut s1: Vec<Stmt> = then_body.clone(); s1.extend(rest.iter().cloned());
-                let mut c1 = conds.clone(); c1.push(c.clone());
-                walk_view(m, view, &s1, env.clone(), c1, w, out);
-                let mut s2: Vec<Stmt> = else_body.clone().unwrap_or_default(); s2.extend(rest.iter().cloned());
-                let mut c2 = conds.clone(); c2.push(negate(&c));
-                walk_view(m, view, &s2, env, c2, w, out);
-                return;
+            continue;
+        };
+        let c = canon(condition, &env);
+        let rest = &stmts[i + 1..];
+        let mut s1: Vec<Stmt> = then_body.clone(); s1.extend(rest.iter().cloned());
+        let mut c1 = conds.clone(); c1.push(c.clone());
+        walk_view(m, view, &s1, env.clone(), c1, w, out);
+        let mut s2: Vec<Stmt> = else_body.clone().unwrap_or_default(); s2.extend(rest.iter().cloned());
+        let mut c2 = conds.clone(); c2.push(negate(&c));
+        walk_view(m, view, &s2, env, c2, w, out);
+        return;
+    }
+    view_ends(view, conds, String::new(), None, w, out);
+}
+
+/// A view of more paths than `MOST_PATHS`, walked once: a branch that ends
+/// in a tree of its own is a path, under its condition; what follows an
+/// `if` whose branches both go on is walked once, and the condition with
+/// what the branches set (`Env::met`) is told before the tree (`asked`).
+/// Gives back what goes on past the statements; `tail`: whether they end
+/// the view.
+#[allow(clippy::too_many_arguments)]
+fn walk_view_once(m: &Model, view: &str, stmts: &[Stmt], tail: bool, mut env: Env, mut conds: Vec<String>, asked: &mut String, w: &mut Wiring, out: &mut Vec<(Vec<String>, String)>) -> Option<(Env, Vec<String>)> {
+    for (i, st) in stmts.iter().enumerate() {
+        let last = tail && i + 1 == stmts.len();
+        let Stmt::If { condition, then_body, else_body } = st else {
+            if view_stmt(m, view, st, last, &mut env, &conds, asked, w, out) {
+                return None;
             }
-            Stmt::ExprStmt(e) => {
-                // the last statement of a view is its tree
-                if i == stmts.len() && is_node(m, e, &env) {
-                    let mut t = String::new();
-                    let mut c = conds.clone(); c.sort();
-                    let node = tree(m, e, &env, 0, view, w, &mut t);
-                    record_composition(w, view, &c, &t);
-                    w.wires.entry(view.to_string()).or_default().push((c.join(" and "), node));
-                    out.push((c, t));
-                    return;
+            continue;
+        };
+        let c = canon(condition, &env);
+        let mut branch = |body: &[Stmt], c: String| {
+            let mut under = conds.clone();
+            under.push(c);
+            walk_view_once(m, view, body, last, env.clone(), under, asked, w, out)
+        };
+        let one = branch(then_body, c.clone());
+        let two = branch(else_body.as_deref().unwrap_or_default(), negate(&c));
+        match (one, two) {
+            (None, None) => return None,
+            (Some(on), None) | (None, Some(on)) => (env, conds) = on,
+            (Some((one, _)), Some((two, _))) => {
+                asked.push_str(&format!("if {}\n", c));
+                for line in env.met(&[one, two], m) {
+                    asked.push_str(&line);
+                    asked.push('\n');
                 }
             }
-            _ => {}
         }
     }
-    let mut c = conds; c.sort();
-    record_composition(w, view, &c, "");
-    out.push((c, "nothing".into()));
+    Some((env, conds))
+}
+
+/// One statement of a view's path that is no `if`: a name given its text or
+/// its tree, or the tree the path ends in (true). `asked` is told before it.
+#[allow(clippy::too_many_arguments)]
+fn view_stmt(m: &Model, view: &str, st: &Stmt, last: bool, env: &mut Env, conds: &[String], asked: &str, w: &mut Wiring, out: &mut Vec<(Vec<String>, String)>) -> bool {
+    match st {
+        Stmt::Assign { name, value } => {
+            if is_node(m, value, env) {
+                let mut t = String::new();
+                let node = tree(m, value, env, 0, view, w, &mut t);
+                env.nodes.insert(name.clone(), node);
+                env.locals.insert(name.clone(), format!("\u{1}{}", t));
+            } else {
+                let t = canon(value, env);
+                env.locals.insert(name.clone(), t);
+            }
+        }
+        Stmt::MultiAssign { names, values } => {
+            let texts: Vec<String> = values.iter().map(|v| canon(v, env)).collect();
+            for (n, t) in names.iter().zip(texts) { env.locals.insert(n.clone(), t); }
+        }
+        // the last statement of a view is its tree
+        Stmt::ExprStmt(e) if last && is_node(m, e, env) => {
+            let mut t = asked.to_string();
+            let node = tree(m, e, env, 0, view, w, &mut t);
+            view_ends(view, conds.to_vec(), t, Some(node), w, out);
+            return true;
+        }
+        Stmt::Return(Some(e)) => {
+            let mut t = asked.to_string();
+            let node = tree(m, e, env, 0, view, w, &mut t);
+            view_ends(view, conds.to_vec(), t, Some(node), w, out);
+            return true;
+        }
+        Stmt::Return(None) => {
+            view_ends(view, conds.to_vec(), asked.to_string(), None, w, out);
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+/// A view's path ended: the tree it shows (its text and its node), under
+/// the path's conditions; nothing where it showed none.
+fn view_ends(view: &str, mut conds: Vec<String>, mut text: String, node: Option<WNode>, w: &mut Wiring, out: &mut Vec<(Vec<String>, String)>) {
+    conds.sort();
+    record_composition(w, view, &conds, &text);
+    match node {
+        Some(node) => w.wires.entry(view.to_string()).or_default().push((conds.join(" and "), node)),
+        None => text.push_str("nothing"),
+    }
+    out.push((conds, text));
 }
 
 // ---------------------------------------------------------------- derivation
@@ -1963,6 +2134,49 @@ mod tests {
         // questions: the same answer twice in a row is the property)
         let same = (0..3).any(|_| git_changed_files(std::path::Path::new(".")) == git_changed_files(std::path::Path::new("")));
         assert!(same, "'.' and '' name different directories");
+    }
+
+    /// A handler or a view of many `if`s in a row is told without a path for
+    /// each way through it: they double at every one, and twenty had taken
+    /// `crow check` past two gigabytes. What it does, shows and asks is told
+    /// still, so a change in any of it is one.
+    #[test]
+    fn a_body_of_many_ifs_is_told_in_one_walk() {
+        let program = |n: usize, step: &str, row: &str| {
+            let keys: String = (0..n).map(|i| format!("    if k eq 'k{i}'\n        n = n + {}\n", if i == 7 { step.to_string() } else { i.to_string() })).collect();
+            let rows: String = (0..n).map(|i| format!("    if n gt {i}\n        kids = push[kids, p['{} {i}']]\n", if i == 9 { row } else { "row" })).collect();
+            format!("use web, ui\n\nn = 0\n\nfn typed[k]\n    if k eq 'none'\n        return\n{keys}\nview home[]\n    if n lt 0\n        return p['below']\n    kids = [p['none']]\n{rows}    return div[kids, key = typed]\n\npage['/', home]\n")
+        };
+        let told = |src: &str| artifacts(src).0.entries;
+        let few = told(&program(3, "7", "row"));
+        assert!(few["handler typed"].contains("when ($1 eq 'k0') and ($1 eq 'k1') and ($1 eq 'k2') and (not ($1 eq 'none')):"), "{}", few["handler typed"]);
+        let many = told(&program(40, "7", "row"));
+        let (handler, view) = (&many["handler typed"], &many["view home"]);
+        assert!(handler.len() < 20_000 && view.len() < 20_000, "{} and {} characters", handler.len(), view.len());
+        for part in ["may if ($1 eq 'k39')", "may n := (n + 39)"] {
+            assert!(handler.contains(part), "{}: {}", part, handler);
+        }
+        for part in ["when (n lt 0):\n    p[] 'below'", "when (not (n lt 0)):", "    kids =\n      p[] 'none'\n", "    if (n gt 39)\n    kids = push[kids, p['row 39']]\n", "    div[key = typed] kids\n"] {
+            assert!(view.contains(part), "{}: {}", part, view);
+        }
+        assert_ne!(told(&program(40, "8", "row"))["handler typed"], *handler);
+        assert_ne!(told(&program(40, "7", "line"))["view home"], *view);
+        assert_eq!(told(&program(40, "7", "row")), many);
+    }
+
+    /// A local made from itself line after line is told by how it begins and
+    /// its hash once its text is long: it doubles at each line, and forty
+    /// had been more than any machine holds.
+    #[test]
+    fn a_local_made_from_itself_is_told_briefly() {
+        let program = |last: &str| {
+            let lines: String = (0..60).map(|i| format!("    x = x * {} + x\n", if i == 59 { last.to_string() } else { i.to_string() })).collect();
+            format!("use web, ui\n\nn = 0\nm = 0\n\nfn typed[k]\n    x = n\n{lines}    n = x\n\nfn first[k]\n    x = n\n    x = x * 2 + x\n    m = x\n\nview home[]\n    return div[p['`n` `m`'], key = typed, click = first]\n\npage['/', home]\n")
+        };
+        let told = artifacts(&program("59")).0.entries;
+        assert!(told["handler typed"].len() < 4 * LONGEST, "{} characters", told["handler typed"].len());
+        assert!(told["handler first"].contains("m := ((n * 2) + n)"), "{}", told["handler first"]);
+        assert_ne!(artifacts(&program("58")).0.entries["handler typed"], told["handler typed"]);
     }
 
     /// The store round-trips and the diff attributes removals.
