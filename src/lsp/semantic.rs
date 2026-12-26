@@ -475,7 +475,7 @@ fn opened(last: Option<Kind>, prev: Option<&Token>) -> Option<Kind> {
 
 /// Whether the token at `i` starts a declaration: `fn`, `view`, `derive`,
 /// `struct`, `use`, or `test` as the parser reads it.
-fn opens_decl(toks: &[SpannedToken], i: usize) -> bool {
+pub(super) fn opens_decl(toks: &[SpannedToken], i: usize) -> bool {
     matches!(toks[i].token, Token::Fn | Token::View | Token::Derive | Token::Struct | Token::Use) || opens_test(toks, i)
 }
 
@@ -601,7 +601,7 @@ fn bind(toks: &[SpannedToken], k: usize, r: &mut Region, facts: &mut HashSet<Str
 /// from 1: each one's first character's line and column, and its code.
 /// Read as the lexer reads a string: a backslash takes the character after
 /// it, a backtick opens or closes an interpolation, a quote ends the string.
-fn pieces_at(lines: &[Vec<char>], line: usize, col: usize) -> Vec<(usize, usize, String)> {
+pub(super) fn pieces_at(lines: &[Vec<char>], line: usize, col: usize) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut open: Option<(usize, usize, String)> = None;
     // (0-based: the line, and the character after the quote)

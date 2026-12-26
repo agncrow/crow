@@ -68,19 +68,7 @@ pub fn analyze(
     }
 
     // The parts the document uses, by the name it calls them.
-    let mut parts = std::collections::BTreeMap::new();
-    if let Some(dir) = doc_dir {
-        let root = crate::project_root(dir);
-        for s in &stmts {
-            if let crate::ast::Stmt::Use { path, alias } = s {
-                let file = root.join(format!("{}.co", path.replace('.', "/")));
-                if file.exists() {
-                    let name = alias.clone().unwrap_or_else(|| path.rsplit('.').next().unwrap_or(path).to_string());
-                    parts.insert(name, file);
-                }
-            }
-        }
-    }
+    let parts = doc_dir.map(|dir| parts_of(&stmts, dir)).unwrap_or_default();
 
     // Module expansion (missing modules are skipped, never fatal). A part
     // that fails validated alone is a diagnostic at the line that imports
@@ -198,6 +186,20 @@ pub fn analyze(
         diagnostics,
         parts,
     }
+}
+
+/// The parts statements use, by the name they call each, for a document in
+/// `dir`: each its file, found where the compiler finds it.
+pub(super) fn parts_of(stmts: &[crate::ast::Stmt], dir: &Path) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+    let mut parts = std::collections::BTreeMap::new();
+    for s in stmts {
+        if let crate::ast::Stmt::Use { path, alias } = s
+            && let Some(file) = crate::module_files(&path.replace('.', "/"), dir).into_iter().find(|f| f.exists())
+        {
+            parts.insert(alias.clone().unwrap_or_else(|| path.rsplit('.').next().unwrap_or(path).to_string()), file);
+        }
+    }
+    parts
 }
 
 /// The names a statement's first line defines, read from its text: `x =

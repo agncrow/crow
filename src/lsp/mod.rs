@@ -437,7 +437,9 @@ fn handle_request(state: &State, req: lsp_server::Request) -> Response {
             };
             let uri = p.text_document_position.text_document.uri;
             let pos = state.place(&uri, p.text_document_position.position);
-            match state.docs.get(uri.as_str()).map(|a| features::rename(a, pos, &p.new_name, &uri)) {
+            // (the documents open hold text their files do not yet)
+            let open = state.docs.iter().filter_map(|(u, a)| Some((wire::path_of(&u.parse().ok()?), a.source.as_str()))).collect();
+            match state.docs.get(uri.as_str()).map(|a| features::rename(a, pos, &p.new_name, &uri, &open)) {
                 Some(Ok(edit)) => Response::new_ok(req.id, edit),
                 Some(Err(why)) => Response::new_err(req.id, -32803, why),
                 None => Response::new_ok(req.id, serde_json::Value::Null),

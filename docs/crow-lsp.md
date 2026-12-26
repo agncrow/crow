@@ -20,10 +20,14 @@ with the compiler.
   did you mean 'len'?`) put in its place, and an import a function needs
   (``mean[] is math's: add `use math` ``) added below the file's imports.
 - **Rename** — a local or a parameter within its function (a parameter's
-  name in a named argument of a call to it too), a top-level name across
-  the file and wherever the project's files call it by the part's name
-  (`calc.total`, `c.total` under `use lib.calc as c`). A builtin, a field or
-  a name already in use is refused with the reason.
+  name in a named argument of a call to it too, in every file that calls
+  it), a top-level name across the file and wherever the project's files
+  call it by the part's name (`calc.total`, `c.total` under `use lib.calc
+  as c`), and each of them in the code a string holds (``'all `total`'``).
+  A file open in the editor is read as it stands there, saved or not. A
+  builtin, a field or a name already in use is refused with the reason, and
+  so is a name some function that reads the renamed one gives to something
+  of its own, which would leave the program computing something else.
 - **Database hazards, live** — when the workspace crowfile sets
   `db = 'sqlite://dev.db'` (read as the server starts), the schema-aware
   checks run on every edit: the racy check-then-act gets a warning
@@ -38,9 +42,10 @@ with the compiler.
 - **Hover** — inferred types (`name: str`, `fn add[a: int, b: int] -> int`),
   struct fields.
 - **Signature help** inside a call's brackets, the active parameter marked.
-- **Go to definition** — in the file, and across parts: on `calc.total`
-  it opens the part `use lib.calc` names at `total`'s declaration, on
-  `calc` the part itself.
+- **Go to definition** — in the file, a local's or a parameter's in the
+  function that holds it, and across parts: on `calc.total` it opens the
+  part `use lib.calc` names at `total`'s declaration, on `calc` the part
+  itself.
 - **Find references** — every read and write of the name in the file, its
   declaration included; a part's name only where the part qualifies it,
   and never a record's field of the same name (`p.f` is not `f`).
