@@ -220,7 +220,8 @@ impl CrowTensor {
                 }
             }
         }
-        det * sign
+        // (a determinant of 0 is +0 whatever its sign: it had shown as `-0`)
+        det * sign + 0.0
     }
 
     /// Singular Value Decomposition: self = U * diag(S) * Vt.
@@ -277,7 +278,7 @@ impl CrowTensor {
         } else if p == 1.0 {
             data.iter().fold(0.0, |a, x| a + x.abs())
         } else if p.is_infinite() && p > 0.0 {
-            data.iter().map(|x| x.abs()).fold(0.0_f64, f64::max)
+            data.iter().map(|x| x.abs()).fold(0.0, crate::tensor::nan_max)
         } else {
             data.iter().fold(0.0, |a, x| a + x.abs().powf(p)).powf(1.0 / p)
         }
@@ -289,7 +290,8 @@ impl CrowTensor {
         let a = self.to_vec();
         let b = other.to_vec();
         assert_eq!(a.len(), b.len(), "dot: vectors must have same length ({} vs {})", a.len(), b.len());
-        a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+        // (from +0, as the norms: Rust's `sum` of no floats is -0)
+        a.iter().zip(b.iter()).fold(0.0, |sum, (x, y)| sum + x * y)
     }
 
     /// Moore-Penrose pseudo-inverse via SVD: A⁺ = V * diag(1/σᵢ) * Uᵀ.
@@ -351,7 +353,7 @@ impl CrowTensor {
         let data = self.to_vec();
         let mut result = vec![0.0; rows * cols];
         for i in 0..rows {
-            for j in 0..=i.min(cols - 1) {
+            for j in 0..cols.min(i + 1) {
                 result[i * cols + j] = data[i * cols + j];
             }
         }
@@ -804,6 +806,26 @@ mod tests {
         // [[2,0],[0,1]] → σ_max=2, σ_min=1, cond=2
         let a = CrowTensor::from_vec(vec![2.0, 0.0, 0.0, 1.0], vec![2, 2]);
         approx_eq(a.cond().expect("a condition number"), 2.0, 1e-10);
+    }
+
+    /// A zero is +0 (`dot` of nothing and `det` of a singular matrix had
+    /// shown `-0`), a NaN is in every norm (the largest's had passed over
+    /// it), and `tril` of a matrix of no columns is itself, as `triu`'s is
+    /// (it had stopped).
+    #[test]
+    fn zeros_nans_and_nothing_in_linear_algebra() {
+        let none = CrowTensor::from_vec(vec![], vec![0]);
+        assert_eq!(none.dot(&none).to_bits(), 0.0f64.to_bits());
+        let singular = CrowTensor::from_vec(vec![1.0, 2.0, 2.0, 4.0], vec![2, 2]);
+        assert_eq!(singular.det().to_bits(), 0.0f64.to_bits());
+        let held = CrowTensor::from_vec(vec![f64::NAN, 1.0, -2.0], vec![3]);
+        for p in [1.0, 2.0, 3.0, f64::INFINITY] {
+            assert!(held.norm(p).is_nan(), "the {p} norm is {}", held.norm(p));
+        }
+        assert_eq!(CrowTensor::from_vec(vec![1.0, -2.0], vec![2]).norm(f64::INFINITY), 2.0);
+        assert_eq!(none.norm(f64::INFINITY).to_bits(), 0.0f64.to_bits());
+        let no_columns = CrowTensor::from_vec(vec![], vec![2, 0]);
+        assert_eq!((no_columns.tril().shape().to_vec(), no_columns.triu().shape().to_vec()), (vec![2, 0], vec![2, 0]));
     }
 
     #[test]
