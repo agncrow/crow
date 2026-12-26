@@ -20,7 +20,9 @@ pub fn format_source(source: &str) -> Result<String, String> {
     // Validate: parse to check syntax (we don't use the AST)
     crate::build(source)?;
 
-    let lines: Vec<&str> = source.lines().collect();
+    // (a line's carriage return goes with the line break where the break is
+    // the program's, and stays where it is a string's)
+    let lines: Vec<&str> = source.split_terminator('\n').collect();
     let shape = shape_of(&lines);
     let mut output = String::new();
     let mut consecutive_blanks: usize = 0;
@@ -33,7 +35,7 @@ pub fn format_source(source: &str) -> Result<String, String> {
     for (line, at) in lines.iter().zip(&shape) {
         // the text of a string written across lines: as written
         if at.in_string {
-            output.push_str(line);
+            output.push_str(if at.runs_on { line } else { line.strip_suffix('\r').unwrap_or(line) });
             output.push('\n');
             started = true;
             consecutive_blanks = 0;
@@ -320,6 +322,17 @@ mod tests {
         let input = "--- Section --------------\nx = 1  --- one ---\n-------------------------\n--- a -- b\n----\n";
         let out = format_source(input).unwrap();
         assert_eq!(out, "--- Section --------------\nx = 1  --- one\n-------------------------\n--- a -- b\n----\n");
+        assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    /// A file written with carriage returns is given line breaks alone,
+    /// but for the ones inside a string, which are its text.
+    #[test]
+    fn test_a_strings_carriage_returns_are_kept() {
+        let input = "s = 'one\r\ntwo\r\n'\r\nif true\r\n  log[s]\r\n";
+        let out = format_source(input).unwrap();
+        assert_eq!(out, "s = 'one\r\ntwo\r\n'\nif true\n    log[s]\n");
+        assert_eq!(format!("{:?}", crate::build(&out).unwrap()), format!("{:?}", crate::build(input).unwrap()));
         assert_eq!(format_source(&out).unwrap(), out);
     }
 
