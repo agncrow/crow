@@ -95,13 +95,15 @@ pub fn deep_stacks() {
 
 /// The pool of `n` threads, made the first time it is asked for (none if
 /// the system refuses the threads: the loop then runs where it is), its
-/// threads with the program's stack as the shared pool's are.
+/// threads with the program's stack as the shared pool's are, and each with
+/// the pool's count, which a loop nested there reads (it had read the
+/// crowfile's).
 fn pool(n: usize) -> Option<&'static rayon::ThreadPool> {
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, p)) = pools.iter().find(|(k, _)| *k == n) {
         return Some(*p);
     }
-    let p: &'static rayon::ThreadPool = Box::leak(Box::new(rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(crate::stops::STACK).build().ok()?));
+    let p: &'static rayon::ThreadPool = Box::leak(Box::new(rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(crate::stops::STACK).start_handler(move |_| CORES.with(|c| c.set(n))).build().ok()?));
     pools.push((n, p));
     Some(p)
 }
@@ -169,7 +171,15 @@ mod tests {
             assert_eq!(run(rayon::current_num_threads), 1);
         }
         assert_eq!(get(), 2, "the function's count is put back as it returns");
+        // a crowfile's count is every thread's default, and the two threads'
+        // of this pool is still two (a loop nested in it had run on five)
+        set_default(5);
+        let nested: Vec<usize> = run(|| (0..4).into_par_iter().map(|_| run(rayon::current_num_threads)).collect());
         CORES.with(|c| c.set(before));
+        let unbounded = run(rayon::current_num_threads);
+        set_default(0);
+        assert!(nested.iter().all(|&n| n == 2), "{:?}", nested);
+        assert_eq!(unbounded, 5);
     }
 }
 
