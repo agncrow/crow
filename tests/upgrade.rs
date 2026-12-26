@@ -203,3 +203,34 @@ fn upgrade_replaces_the_installed_binary_with_a_release_held_to_its_hash() {
     nothing_left(&home);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// install.sh takes a release as `crow upgrade --version` does, by its
+/// version or by its tag: `--version v9.9.9` had asked for `crow-v9.9.9-…`
+/// under the tag `vv9.9.9`, which no release has. It stops at the fetch
+/// here, there being no such file, and says which it asked for. Piped to
+/// bash, its `--help` has no file to read itself from, and says so much.
+#[test]
+fn the_install_line_takes_a_release_by_its_tag() {
+    let home = std::env::temp_dir().join(format!("crow_install_tag_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
+    let bash = |args: &[&str], piped: bool| {
+        let mut run = Command::new("bash");
+        run.env("HOME", &home).env("CROW_HOME", home.join(".crow")).env("CROW_DIST_URL", format!("file://{}", home.display()));
+        if piped {
+            run.args(["-s", "--"]).args(args).stdin(std::fs::File::open(&script).unwrap());
+        } else {
+            run.arg(&script).args(args).stdin(Stdio::null());
+        }
+        let out = run.output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    for version in ["9.9.9", "v9.9.9"] {
+        let (ok, said) = bash(&["--version", version], false);
+        assert!(!ok && said.contains("/crow-9.9.9-") && !said.contains("v9.9.9"), "{}", said);
+    }
+    let (ok, said) = bash(&["--help"], true);
+    assert!(ok && said.contains("--version X") && !said.contains("No such file"), "{}", said);
+    let _ = std::fs::remove_dir_all(&home);
+}

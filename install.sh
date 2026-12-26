@@ -34,7 +34,11 @@
 say()  { printf '(o.o) %s\n' "$*"; }
 step() { printf '\n(o.o) %s\n' "$*"; }
 die()  { printf '(x.x) %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+# (piped to bash there is no file to read the text above from)
+usage() {
+    if [ -f "$0" ]; then sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    else say "flags: --version X, --source, --dev, --quick, --uninstall — what each does: https://github.com/agncrow/crow/blob/main/install.sh"; fi
+}
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd)"
 CROW_HOME="${CROW_HOME:-$HOME/.crow}"
@@ -53,6 +57,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# (a release's tag, v0.7.0, is its version 0.7.0, as crow upgrade reads it)
+VERSION="${VERSION#v}"
 if [ "$MODE" = fetch ]; then
     BIN_DIR="$CROW_HOME/bin"
 else
