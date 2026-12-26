@@ -5,6 +5,9 @@
 //! 0. A build has the folder until its program has started; the next one
 //! waits, and a build that died is waited for by no one.
 //!
+//! `crow build` moves the program it built into its place, so one still
+//! running from that name keeps the file it started from.
+//!
 //! cargo here is a stand-in, so the tests build nothing: it takes the name
 //! to build from the manifest, says it is compiling, waits a moment for
 //! another program's source to land where this one's is, and makes a
@@ -96,5 +99,24 @@ fn a_build_that_died_is_not_waited_for() {
     first.wait().unwrap();
     let second = said(run(&dir, "second.co"));
     assert_eq!(second, (true, "I am second".to_string(), String::new()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_program_built_again_leaves_the_running_one_its_file() {
+    use std::io::Read;
+    let dir = folder("again");
+    assert_eq!(said(crow(&dir, "build", "first.co")), (true, "build ok -> ./first".to_string(), String::new()));
+    // what a running program has of its file, held as it holds it: open
+    let mut running = std::fs::File::open(dir.join("first")).unwrap();
+    std::fs::write(dir.join("first.co"), "log['I am newer']\n").unwrap();
+    assert_eq!(said(crow(&dir, "build", "first.co")), (true, "build ok -> ./first".to_string(), String::new()));
+    let new = Command::new(dir.join("first")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&new.stdout), "I am newer\n");
+    let mut old = String::new();
+    running.read_to_string(&mut old).unwrap();
+    assert!(old.contains("I am first"), "the running program's file was written over: {}", old);
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".part")).collect();
+    assert!(left.is_empty(), "{:?}", left);
     let _ = std::fs::remove_dir_all(&dir);
 }

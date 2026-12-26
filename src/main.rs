@@ -2593,21 +2593,36 @@ fn cmd_build() {
 
     // Copy binary to current directory
     let binary_name = binary.file_name().unwrap().to_string_lossy().to_string();
-    let dest = std::path::PathBuf::from(&binary_name);
     if binary.exists() {
-        std::fs::copy(&binary, &dest).unwrap_or_else(|e| {
+        place_binary(binary, &binary_name).unwrap_or_else(|e| {
             eprintln!("error copying binary: {}", e);
             process::exit(1);
         });
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
-        }
         println!("build ok -> ./{}", binary_name);
     } else {
         println!("build ok -> {}", binary.display());
     }
+}
+
+/// A built program put into this directory under its name: copied beside it,
+/// then moved into its place, so a program still running from the name — the
+/// app being served while its next version is built — keeps the file it
+/// started from. (Written over, that file was no longer the one running:
+/// macOS killed every start of the new program, and Linux refused the copy.)
+fn place_binary(binary: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let part = format!(".{}.part", name);
+    let placed = std::fs::copy(binary, &part).and_then(|_| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&part, name)
+    });
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    placed
 }
 
 fn cmd_launch() {
