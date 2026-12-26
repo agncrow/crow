@@ -1500,7 +1500,9 @@ pub fn cast_column(c: &CrowColumn, to: &str) -> Result<CrowColumn, String> {
                 } else {
                     match col {
                         Column::Int(v) => Some(v[i]),
-                        Column::Float(v) => v[i].is_finite().then(|| v[i].trunc() as i64),
+                        // (one past 64 bits is an int of the program's own,
+                        // and none a column holds)
+                        Column::Float(v) => crate::display::whole(v[i].trunc()),
                         Column::Bool(v) => Some(v[i] as i64),
                         Column::Str(t) => t.get(i).trim().parse::<i64>().ok(),
                         Column::DateTime(ms, _) => Some(ms[i].div_euclid(1000)),
@@ -1536,7 +1538,11 @@ pub fn cast_column(c: &CrowColumn, to: &str) -> Result<CrowColumn, String> {
         "str" => {
             let mut b = TextBuilder::with_capacity(n);
             for i in 0..n {
-                b.push(&if valid[i] { col.fmt_cell(i, true) } else { String::new() });
+                b.push(&match col {
+                    _ if !valid[i] => String::new(),
+                    Column::Float(v) => v[i].to_string(),
+                    _ => col.fmt_cell(i, true),
+                });
             }
             (Column::Str(b.finish()), valid.clone())
         }
@@ -1560,7 +1566,7 @@ pub fn cast_column(c: &CrowColumn, to: &str) -> Result<CrowColumn, String> {
                         // missing, as a cell that cannot be converted is)
                         Column::Int(v) => v[i].checked_mul(1000).filter(|ms| ms.abs() <= crate::moments::MOST_MS).map(|ms| (ms, 0)),
                         Column::Float(v) => crate::moments::ms_within(v[i]).map(|ms| (ms, 0)),
-                        Column::Str(t) => crate::frame::parse_datetime(t.get(i)),
+                        Column::Str(t) => Moment::parse(t.get(i)).ok().map(|m| (m.ms, m.offset)),
                         Column::Bool(_) | Column::Vectors(..) => None,
                     }
                 };
@@ -1893,6 +1899,28 @@ mod tests {
                     assert!(want.is_none_or(|r| matches!(got.data.as_ref(), Column::Int(v) if v[k] == r as i64)), "{} {} {}", how, w, k);
                 }
             }
+        }
+    }
+
+    /// A cast over a column answers a cell as the cast of one value does: a
+    /// float past 64 bits is no int a column holds (it had been the last
+    /// one), a date and time without seconds, or parted by a space, is a
+    /// moment (it had been missing), and a float's text is `str`'s own
+    #[test]
+    fn a_cast_over_a_column_is_the_cast_of_each_cell() {
+        let col = |c: Column| CrowColumn { valid: Arc::new(Validity::all(c.len())), data: Arc::new(c) };
+        let i = cast_column(&col(Column::Float(vec![1e19, -1e19, 9_223_372_036_854_775_808.0, -9_223_372_036_854_775_808.0, 2.9, -2.9])), "int").expect("ints");
+        assert_eq!(i.valid.to_vec(), vec![false, false, false, true, true, true]);
+        assert!(matches!(i.data.as_ref(), Column::Int(v) if v[3..] == [i64::MIN, 2, -2]));
+        let floats = [f64::NAN, f64::INFINITY, 4_611_686_018_427_387_904.0, 2.5, 3.0];
+        let t = cast_column(&col(Column::Float(floats.to_vec())), "str").expect("texts");
+        assert!(matches!(t.data.as_ref(), Column::Str(t) if t.iter().eq(floats.iter().map(f64::to_string))));
+        let texts = ["2024-01-15 10:30", "2024-01-15T10:30", "2024-01-15T10:30:00Z", "2024-01-15T10:30+01:00", "2024-02-30", "soon"];
+        let m = cast_column(&col(Column::strs(texts.iter().map(|s| s.to_string()).collect())), "moment").expect("moments");
+        assert_eq!(m.valid.to_vec(), vec![true, true, true, true, false, false]);
+        for (k, s) in texts.iter().enumerate().take(4) {
+            let one = Moment::parse(s).expect("a moment");
+            assert!(matches!(m.data.as_ref(), Column::DateTime(ms, off) if ms[k] == one.ms && off[k] == one.offset), "{}", s);
         }
     }
 }
