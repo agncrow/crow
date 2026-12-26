@@ -236,15 +236,14 @@ pub fn to_html(md: &str) -> String {
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_FOOTNOTES);
     opts.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(md, opts);
-    let mut out = String::new();
+    // (written in one go at the end: footnotes are numbered as they come,
+    // through the whole page)
     let mut buf: Vec<Event> = Vec::new();
     let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut events = parser.into_iter().peekable();
+    let mut events = Parser::new_ext(md, opts).peekable();
     while let Some(ev) = events.next() {
         match ev {
             Event::Start(Tag::CodeBlock(kind)) => {
-                html::push_html(&mut out, buf.drain(..));
                 let info = match &kind {
                     CodeBlockKind::Fenced(s) => s.to_string(),
                     CodeBlockKind::Indented => String::new(),
@@ -277,10 +276,9 @@ pub fn to_html(md: &str) -> String {
                         }
                     }
                 }
-                out.push_str(&code_block(&info, &code, expected.as_deref()));
+                buf.push(Event::Html(code_block(&info, &code, expected.as_deref()).into()));
             }
             Event::Start(Tag::Heading { level, .. }) => {
-                html::push_html(&mut out, buf.drain(..));
                 let mut inner: Vec<Event> = Vec::new();
                 let mut text = String::new();
                 for e in events.by_ref() {
@@ -301,9 +299,9 @@ pub fn to_html(md: &str) -> String {
                     n += 1;
                 }
                 let tag = heading_tag(level);
-                out.push_str(&format!("<{} id=\"{}\"><a class=\"anchor\" href=\"#{}\">", tag, id, id));
-                html::push_html(&mut out, inner.into_iter());
-                out.push_str(&format!("</a></{}>\n", tag));
+                buf.push(Event::Html(format!("<{} id=\"{}\"><a class=\"anchor\" href=\"#{}\">", tag, id, id).into()));
+                buf.append(&mut inner);
+                buf.push(Event::Html(format!("</a></{}>\n", tag).into()));
             }
             Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
                 let dest = if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
@@ -316,7 +314,8 @@ pub fn to_html(md: &str) -> String {
             other => buf.push(other),
         }
     }
-    html::push_html(&mut out, buf.drain(..));
+    let mut out = String::new();
+    html::push_html(&mut out, buf.into_iter());
     // markup, not text: a view passes a string that starts and ends with
     // a tag straight through, so the page ends on its last tag
     out.trim_end().to_string()
@@ -776,6 +775,18 @@ mod tests {
         assert!(s.contains("<pre class=\"output\"><code>not expected"), "a text block elsewhere stays a plain block");
         let e = to_html("```crow,error\nbad[\n```");
         assert!(e.contains("class=\"crow crow-error\" data-mode=\"error\""));
+    }
+
+    /// Footnotes are numbered through the page: each heading and code block
+    /// had started them at 1 again, so two notes read `1` and neither the
+    /// number its definition had.
+    #[test]
+    fn footnotes_count_on_past_a_heading() {
+        let h = to_html("One[^a].\n\n## Next\n\nTwo[^b].\n\n```text\nx\n```\n\nThree[^c].\n\n[^a]: first\n[^b]: second\n[^c]: third\n");
+        for (name, n) in [("a", 1), ("b", 2), ("c", 3)] {
+            assert!(h.contains(&format!("<a href=\"#{}\">{}</a></sup>", name, n)), "the note {} is {}: {}", name, n, h);
+            assert!(h.contains(&format!("id=\"{}\"><sup class=\"footnote-definition-label\">{}</sup>", name, n)), "and so is its text: {}", h);
+        }
     }
 
     #[test]
