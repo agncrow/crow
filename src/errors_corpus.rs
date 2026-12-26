@@ -553,13 +553,7 @@ fn calls_any(line: &str, calls: &[String]) -> bool {
 /// what the program wrote, never as Crow's own bug, the same in both modes
 /// and in the language server — and to the fix the mistake asks for.
 pub fn cmd_test_mistakes(args: &[String]) -> i32 {
-    let n: usize = args.iter().filter(|a| !a.starts_with("--")).find_map(|a| a.parse().ok()).unwrap_or(10);
-    let seed: u64 = args
-        .iter()
-        .position(|a| a == "--seed")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1));
+    let (n, seed) = crate::fuzz::count_and_seed(args);
     let keep = args.iter().any(|a| a == "--keep");
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crow"));
     let dir = Path::new("target").join("crow_mistakes");

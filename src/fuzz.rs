@@ -962,6 +962,17 @@ fn run(args: &[&str], file: &std::path::Path) -> (bool, String, String) {
     }
 }
 
+/// The `[n] [--seed s]` of a run: how many programs (ten when unsaid), from
+/// which seed (the time when unsaid). The seed's number is no count: with n
+/// left out, `--seed 1794668468` had asked for that many programs.
+pub(crate) fn count_and_seed(args: &[String]) -> (usize, u64) {
+    let at = args.iter().position(|a| a == "--seed").map(|i| i + 1);
+    let seed = at.and_then(|i| args.get(i)).and_then(|s| s.parse().ok());
+    let n = args.iter().enumerate().filter(|(i, _)| Some(*i) != at).find_map(|(_, a)| a.parse().ok());
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1);
+    (n.unwrap_or(10), seed.unwrap_or_else(now))
+}
+
 /// `crow test --fuzz [n] [--seed s]`: n programs of twenty cases each,
 /// from seed s (the time when none is given, which the report names so a
 /// run can be repeated), each run by the interpreter and compiled. A
@@ -969,13 +980,7 @@ fn run(args: &[&str], file: &std::path::Path) -> (bool, String, String) {
 /// first line they differ on; a program both refuse alike is counted (the
 /// generator's slip, which the report shows).
 pub fn cmd_test_fuzz(args: &[String]) {
-    let n: usize = args.iter().filter(|a| !a.starts_with("--")).find_map(|a| a.parse().ok()).unwrap_or(10);
-    let seed: u64 = args
-        .iter()
-        .position(|a| a == "--seed")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1));
+    let (n, seed) = count_and_seed(args);
     let keep = args.iter().any(|a| a == "--keep");
     let dir = std::path::Path::new("target").join("crow_fuzz");
     let _ = std::fs::create_dir_all(&dir);
@@ -1123,6 +1128,15 @@ mod tests {
         for (needle, what) in [("moment[", "a moment"), (".ok\n", "a value that can fail, guarded"), ("for x in d", "a parsed list walked"), ("join[", "a join"), ("unique[", "distinct rows"), ("upper[", "text over a column"), ("any[", "a predicate handed"), ("bucket[", "a moment floored"), ("span = ", "a window over a span"), (".f and true", "a parsed value joined with and"), ("any[push[", "a predicate over a list that can fail"), ("kept[", "a frame a function answers"), ("frame.load[", "a loaded frame"), ("sqlite://", "a table in a database")] {
             assert!(all.contains(needle), "no {} generated", what);
         }
+    }
+
+    #[test]
+    fn a_seed_is_no_count() {
+        let read = |s: &str| count_and_seed(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(read("--fuzz 20 --seed 7"), (20, 7));
+        assert_eq!(read("--fuzz --seed 7 20 --keep"), (20, 7));
+        assert_eq!(read("--fuzz --mistakes --seed 1794668468"), (10, 1794668468));
+        assert_eq!(read("--fuzz").0, 10);
     }
 
     /// Whatever the text, the compiler answers with a program or a reason:
