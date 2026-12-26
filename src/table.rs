@@ -2698,7 +2698,7 @@ pub static ROWS: &[Row] = &[
     // unwrapped into a panic compiled)
     row!("math.sparse", "math", "sparse", crow_runtime::math::sparse, (Tensor) -> Sparse, stops),
     row!("math.sparse_coo", "math", "sparse", crow_runtime::math::sparse_coo, (Tensor, Tensor, Tensor, Tensor) -> Sparse, stops),
-    Row { shape: Shape::Dims(&[Dim::Open, Dim::Open]), ..row!("math.dense", "math", "dense", crow_runtime::math::dense, (Sparse) -> Tensor, never) },
+    Row { shape: Shape::Dims(&[Dim::Open, Dim::Open]), ..row!("math.dense", "math", "dense", crow_runtime::math::dense, (Sparse) -> Tensor, stops) },
     Row { shape: Shape::Same(0), ..row!("math.dense_of", "math", "dense", crow_runtime::math::dense_of, (Tensor) -> Tensor, never) },
     row!("math.nnz", "math", "nnz", crow_runtime::math::nnz, (Sparse) -> Int, never),
     Row { shape: Shape::Dims(&[Dim::Open]), ..row!("math.spmv", "math", "spmv", crow_runtime::math::spmv, (Sparse, Tensor) -> Tensor, stops) },

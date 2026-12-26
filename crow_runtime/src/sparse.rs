@@ -94,21 +94,16 @@ impl CrowSparse {
 
     /// Sparse + Sparse addition.
     pub fn add(&self, other: &CrowSparse) -> CrowSparse {
+        let ((r, c), (or, oc)) = (self.shape(), other.shape());
+        assert!((r, c) == (or, oc), "+: a {}×{} and a {}×{} sparse matrix cannot be added: they must be one shape", r, c, or, oc);
         let result = &self.mat + &other.mat;
         CrowSparse { mat: result }
     }
 
-    /// Sparse solve: self * x = b → x (converts to dense, uses faer).
+    /// Sparse solve: self * x = b → x (converts to dense, uses faer), x a
+    /// vector where b is one, as the dense solve answers.
     pub fn solve(&self, b: &CrowTensor) -> CrowTensor {
-        let dense = self.to_dense();
-        // Reshape 1D vector to column vector for faer
-        let b_2d = if b.shape().len() == 1 {
-            let n = b.shape()[0];
-            CrowTensor::from_vec(b.to_vec(), vec![n, 1])
-        } else {
-            b.clone()
-        };
-        dense.solve(&b_2d)
+        self.to_dense().solve(b)
     }
 
     /// Number of stored (non-zero) entries.
@@ -186,6 +181,16 @@ mod tests {
         let c = a.add(&b);
         let d = c.to_dense();
         assert_eq!(d.to_vec(), vec![1.0, 3.0, 4.0, 2.0]);
+    }
+
+    /// Two shapes that differ are named (the kernel's own words had been
+    /// "Dimension mismatch").
+    #[test]
+    #[should_panic(expected = "+: a 2×2 and a 2×3 sparse matrix cannot be added: they must be one shape")]
+    fn a_sum_of_two_shapes_names_them() {
+        let a = CrowSparse::from_dense(&CrowTensor::from_vec(vec![1.0, 0.0, 0.0, 2.0], vec![2, 2]));
+        let b = CrowSparse::from_dense(&CrowTensor::from_vec(vec![1.0, 0.0, 0.0, 2.0, 0.0, 0.0], vec![2, 3]));
+        a.add(&b);
     }
 
     #[test]

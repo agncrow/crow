@@ -833,9 +833,11 @@ pub fn sparse_coo(rows: &CrowTensor, cols: &CrowTensor, vals: &CrowTensor, shape
     Ok(CrowSparse::from_coo(&ri, &ci, &v, nr, nc))
 }
 
-/// `dense[s]`.
-pub fn dense(s: &CrowSparse) -> CrowTensor {
-    s.to_dense()
+/// `dense[s]`: every cell of the matrix, where a value may hold as many.
+pub fn dense(s: &CrowSparse) -> Result<CrowTensor, String> {
+    let (r, c) = s.shape();
+    stops::cells("dense", &[r, c])?;
+    Ok(s.to_dense())
 }
 
 /// `dense[t]` of a tensor: itself.
@@ -876,6 +878,7 @@ pub fn solve_sparse(s: &CrowSparse, b: &CrowTensor) -> Result<CrowTensor, String
         return Err(format!("solve: the matrix must be square, got {}×{}", r, c));
     }
     solvable("solve", r, b)?;
+    stops::cells("solve", &[r, c])?;
     Ok(s.solve(b))
 }
 
@@ -1058,6 +1061,34 @@ mod tests {
         let a = CrowTensor::from_vec(vec![2.0, 0.0, 0.0, 4.0], vec![2, 2]);
         assert_eq!(solve(&a, &t(vec![2.0, 8.0])).map(|x| x.to_vec()), Ok(vec![1.0, 2.0]));
         assert!(solve(&a, &t(vec![1.0, 2.0, 3.0])).is_err());
+    }
+
+    /// `solve` of a sparse matrix answers `b`'s own shape, as a dense
+    /// matrix's does: a vector had come back a matrix of one column, which
+    /// a read of a number stopped on and `+` of a vector made a square of.
+    #[test]
+    fn a_sparse_system_answers_its_right_sides_shape() {
+        let s = sparse(&CrowTensor::from_vec(vec![2.0, 1.0, 1.0, 3.0], vec![2, 2])).expect("a matrix");
+        let x = solve_sparse(&s, &CrowTensor::from_vec(vec![3.0, 5.0], vec![2])).expect("solved");
+        assert_eq!(x.shape(), &[2]);
+        let v = x.to_vec();
+        assert!((v[0] - 0.8).abs() < 1e-12 && (v[1] - 1.4).abs() < 1e-12, "{:?}", v);
+        let m = solve_sparse(&s, &CrowTensor::from_vec(vec![3.0, 5.0], vec![2, 1])).expect("solved");
+        assert_eq!(m.shape(), &[2, 1]);
+    }
+
+    /// A sparse matrix whose every cell is past what a value holds has no
+    /// dense form: `dense` and `solve` say so before anything is made.
+    #[test]
+    fn a_sparse_matrix_too_large_has_no_dense_form() {
+        let n = 1i64 << 19;
+        let last = CrowTensor::from_vec(vec![(n - 1) as f64], vec![1]);
+        let s = sparse_coo(&last, &last, &last, &CrowTensor::from_vec(vec![n as f64, n as f64], vec![2])).expect("one entry");
+        let refused = dense(&s).map(|t| t.shape().to_vec());
+        assert_eq!(refused, Err(format!("dense: a size too large to hold ({} items; at most {})", 1u64 << 38, crate::stops::MOST)));
+        assert!(solve_sparse(&s, &CrowTensor::zeros(vec![n as usize])).is_err_and(|e| e.starts_with("solve: a size too large to hold")));
+        let small = sparse_coo(&CrowTensor::from_vec(vec![1.0], vec![1]), &CrowTensor::from_vec(vec![0.0], vec![1]), &CrowTensor::from_vec(vec![7.0], vec![1]), &CrowTensor::from_vec(vec![2.0, 3.0], vec![2])).expect("one entry");
+        assert_eq!(dense(&small).map(|t| (t.shape().to_vec(), t.to_vec())), Ok((vec![2, 3], vec![0.0, 0.0, 0.0, 7.0, 0.0, 0.0])));
     }
 
     #[test]
