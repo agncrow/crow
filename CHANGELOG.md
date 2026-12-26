@@ -42,6 +42,64 @@ history says the rest.
   write '_x'`. A field after a dot may still (`j.__room`). Written by a
   program, `__pick_items[…]` had reached the hidden form `xs[mask]`
   lowers to.
+- Text of a day that does not exist is refused wherever a moment is read
+  (`moment['2026-02-29']` had answered 1 March), and so is an offset past
+  a day (`+24:00`) and a parsed number past the moments a moment holds. A
+  time without seconds keeps its offset (`2026-02-28T10:00-05:00` had been
+  read as 10:00 UTC), and a CSV column that holds such a day is text.
+- A mask compares whole numbers exactly: an id past 2^53 no longer matches
+  its neighbours, and a join, a window's span and an as-of join tell them
+  apart too. Two masks of two lengths joined with `and` or `or` stop in
+  both modes, naming the two (compiled, the shorter's length had been
+  answered; parity 628).
+- A window skips a NaN, as a group does (one had made every window after it
+  NaN); an infinite cell counts in its own windows alone.
+- A right and an outer join keep the right frame's rows whose key is
+  missing, and 0 and -0 are one key in a join, a group, a sort and among
+  distinct cells.
+- A cast over a column answers each cell as the cast of one value does: a
+  cell past the ints is missing in `int[column]` (it had been the largest
+  int), and `str[column]` writes `NaN`.
+- `$1x` in `sub`'s replacement is the first group and an `x` (it had been
+  a group named `1x`, which is empty): write `${name}` before a letter.
+- A group's sum of ints past 64 bits stops the program, as a window's does
+  (it had wrapped).
+- A NaN has one place in a tensor's order, as in numpy: last in `sort`,
+  `argsort`, `topk` and `unique`, the answer of `max` and `argmax`; `clip`
+  keeps it (parity 598).
+- `arange` makes each item as start + i * step, so it always ends; an
+  item's last digit may differ. A shape past 64 bits, a power past 2^32
+  bits and a sparse matrix too large to be dense are refused, and a
+  decimal's text writes at most a million zeros by its exponent. A
+  program's own seed holds under `CROW_SEED`.
+- `web.auth`'s `verify` refuses a token whose `nbf` (not valid before) is
+  still ahead, as RFC 7519 asks, and verifies nothing with an empty
+  secret: an environment variable that was not set had let in whoever
+  signed with an empty one (module test in src/modules/auth.co).
+- A route or a page that cannot be served ends the program before it
+  listens, with the route and the reason in Crow's own spelling: a second
+  route at one address and method, a path without its slash, a segment
+  that begins with `*`, one address naming its part two ways, a page
+  where a route stands. It had been a panic in the HTTP library's words.
+  A method no route answers (`'PURGE'`) had been served as `GET`, in
+  silence, and is refused the same way.
+- `text`, `html`, a stream and an answer that names no type say
+  `charset=utf-8`: a browser had read `café` in its reader's old encoding.
+  A test that compares the whole content type names it now.
+- A dependency's name that is a path (`../../notes` had removed that
+  folder of the reader's), a package's link that leaves its repository,
+  and a reference that is no tag, branch or commit are refused.
+- A write whose connection is lost while it runs is not sent again: its
+  failure says that whether it took effect is not known. It had been sent
+  twice. A read is asked again, as before.
+- An empty SQLite table is no longer made anew, to take a column the
+  program declares, where it has columns the program does not: the program
+  stops and names them. The columns had been dropped, with the table's own
+  indexes and triggers; those are now made again.
+- The HTTP client keeps an `authorization` and a `cookie` to the host they
+  were given for: they had followed a redirect to any other. An answer
+  shorter than it said it would be, and a header holding a line break, are
+  errors.
 
 ### Added
 
@@ -255,6 +313,13 @@ history says the rest.
   its channels, when it starts (seconds from now, on the page's audio
   clock) and its samples, the channels interleaved, as `f32:…` or
   `base64f32:…`. `@tone` had been a page's only sound, one oscillator's.
+- A migration's file may hold several statements. The file and its record
+  are one transaction, so it is applied whole or not at all, and once
+  however many programs start together.
+- `CROW_DESCRIBE_SECONDS`: how long a build waits for a database to say what
+  a statement answers (half a minute). A database's url takes a password
+  written with `%` and its byte (`p%40ss`), and an IPv6 host in brackets; the
+  password stands in no message and on no command line.
 
 ### Changed
 
@@ -287,6 +352,194 @@ history says the rest.
 
 ### Fixed
 
+- A loop that acts through the standard library's layer (`use sys`) keeps
+  its order, in both modes, as one over any effect does. The layer's
+  builtins had not said that they act, so a loop that stored a file, kept a
+  note on a connection or put a socket's bytes back ran on many cores: of 64
+  files stored at one path the one left was round 35's, and of eight notes
+  one or more was lost, with nothing said (parity 648). `crow check` had
+  taken a function that calls them for a pure one and run it on inputs of
+  its own: it wrote files named after them, and handed them to the shell
+  through `start`. It now leaves such a function alone, its reach names
+  `shell`, `network` and `files.write` where a part starts a process, opens
+  a connection or stores a file, and a rehearsal records `start` and
+  `store` instead of running them. A row that answers nothing and does not
+  say what it does fails the table's own test.
+- `crow check` probes a function that calls one of the program's own named
+  as a builtin of a module the program does not use (`link`, `move`,
+  `start`), and a handler's baseline follows such a function in place of
+  naming an effect of the file layer's: accept the change once.
+- A control bound to a whole number that grows past 64 bits writes to it:
+  in both modes it had been bound to no variable, so what the reader typed
+  was lost, and the page stopped once the number passed 64 bits.
+- A frame's column names are quoted wherever they reach a database: one
+  from a loaded file's header had gone into Postgres's `COPY` as it stood,
+  where it could run a program on the server.
+- A build asks ClickHouse what a statement answers without running it: the
+  server had run its scalar subqueries, at every check. The question ends
+  after half a minute, and with the build; the server had gone on after a
+  build was stopped, and had been asked again after ten minutes. The cells
+  are then typed from what it answered last, and the build says so.
+- A Postgres statement that takes over 30 seconds, and a ClickHouse one over
+  ten minutes, had failed and run a second time. An exception ClickHouse
+  sends after an answer's first rows is the statement's failure; a moment or
+  a UUID out of its type's range is refused, where another had been written.
+- `crow check --record-fixtures` runs no statement that writes: one after a
+  `WITH` or a comment had written to the real database.
+- A handler that stops leaves nothing in the database: a `WITH … INSERT`,
+  half a refused frame and the rows a transaction inside another wrote had
+  stayed, and rows read `FOR UPDATE` were let go as they were read. A
+  Postgres `COMMIT` answered with `ROLLBACK` had passed for done.
+- A page reads again what a statement wrote, however it names the table:
+  `REPLACE INTO`, `INSERT OR IGNORE`, `main.t`, a second table of a `FROM`.
+- A statement's parameters may be a list the program holds, compiled as
+  interpreted (parity 611); what `transact` hands its function takes every
+  statement the connection takes (parity 610). A SQLite column of a kind of
+  its own keeps each value as its own: 10, 10.5, 11 had read 10, 0, 11
+  (parity 612). A `?` in a comment, a quoted name or a dollar-quoted text is
+  no parameter.
+- `crow check --db` and `crow fix` read a statement as SQL, its comments,
+  quoted names and joins: of 17 findings on such statements 16 had been
+  false, and `crow fix` had written an index for half a condition.
+- A whole number grows wherever it is carried round. The compiler keeps an
+  int in 64 bits only where it can show it stays there, and it had thought
+  that shown of a number grown in a loop another variable leaves, handed to
+  a function and taken back through a record, a list or a recursion, read
+  from a frame's column, a map's keys or a function's answer, written
+  through a field that holds a record or none, or kept by the memory module
+  between calls: both modes stopped, or the compiled program alone
+  (parity 632, 633). A large one keeps every digit in a map read with a
+  dot, in a list written down through a variable, summed twice, divided or
+  rounded, and beside a column, a list, a vector or a matrix (parity 635,
+  637, 638). A computed one past 2^53 in a list written down as a vector
+  still stops where the list is made.
+- Compiled, what an operator, a call, an index or a write reads is computed
+  from the left, once, as interpreted: a number beside a tensor or a
+  moment, an index into what a call answers, the value of `m[k][0] = v`
+  before its place (parity 626, 627). A query's parameter that can fail is
+  computed once (it had been computed for its check, its value and each
+  piece of its failure), and `revise` computes the name and the record
+  before what it hands on (parity 647).
+- Compiled, a parsed value is compared whole with a list, a map or a record
+  the program built, and two parsed whole numbers past 2^53 to their last
+  digit (parity 629). A record holding a moment is compared and encoded,
+  one holding NaN or a failed value equals nothing, itself included, in
+  both modes, and a map of whole numbers equals a map of the floats of the
+  same value (parity 639).
+- Compiled, a cell holding NaN or an infinity in a column of a loaded file
+  is the float it is where nothing tells the compiler the column's kind; it
+  had been no value at all (parity 640).
+- A handler called for its value answers what it returns, and an early
+  `return` of a value leaves what the handler wrote landed: compiled,
+  neither had built (served 70).
+- Programs that ran interpreted and did not build compiled: text holding a
+  character that turns the writing direction (parity 625), a local or a
+  record's field compared in an `assert` and read after it (630), a
+  collecting loop that writes its variable (634), a record made inside a
+  condition (636), a tensor that can fail handed where another call hands a
+  matrix (641), a matrix's row compared inside a loop (643), a shape or a
+  mask inside a function `grad` differentiates (644), a list holding a
+  parsed whole number handed to a gradient or through a function value
+  (645), and a record called as one of Rust's own types or crates, `bool`
+  or `std` (646).
+- `sys.byte[b, i]` reads one byte where it lies. Interpreted, each read had
+  copied the whole buffer twice, so reading a file byte by byte took the
+  square of its length.
+- A number's input takes any digits where its variable holds no whole
+  number: a price field showing 4.11 had named no step, and the browser
+  never sent a form holding 4.25 (served 71).
+- CSV: a cell in quotes may hold a line break, as `save` writes one; a
+  byte order mark, a file of a header alone and lines ended by a bare
+  return are read; a column empty in its first hundred rows is typed by
+  its cells; `csv[path]` reads quotes as `frame.load` does; blanks at a
+  cell's ends and a row whose one cell is missing survive `save`.
+- Parquet: a time before 1970 keeps its millisecond, and a file with a
+  column of nothing but missing cells, or a category of numbers or
+  moments, loads.
+- ClickHouse: a damaged answer ends (it could be read without end), and a
+  time before 1970 is read whole.
+- `cp` of a file onto itself keeps it (it had emptied it).
+- `chart.sma`, `chart.rolling_sum` and a trailing `chart.vwap` forget a
+  value that has left the window; a window's `first` and `last` take one
+  pass.
+- A float of 2^63 and past shows its own digits in a frame, in `fmt` and
+  in an encoded list; a frame's wide cells are measured in characters.
+- `math`'s p-values, `gammainc` and `betainc` are right for large
+  parameters, and end; `bessel`, `choose`, `magnitude`, `hamming` and
+  `hanning` are right at their extremes. `where` over no numbers keeps its
+  shape, and `pinv` and `topk` have their answers' shapes. A decimal's
+  functions read every digit, and it rounds once.
+- `grad`: a power's slope at 0 is a number, an element not taken gets 0,
+  `stack` of a literal list works, and a loop of reads takes linear time.
+- On the GPU, `%` is exact, and `sin`, `cos`, `tan`, `sinh` and `tanh` keep
+  their digits; a loop nested in `cpu[n]` keeps n.
+- A compiled page's `later[f]` is a transaction of its own, as the spec
+  and the interpreter have it: work that stops lands nothing and says so
+  (it had landed what it wrote before the stop, in silence), and its
+  notice, its download and its sign-in reach the page. Work a page's
+  `init` schedules lands on that page (it had run, and what it wrote was
+  dropped). Scheduled work recurses as deep as a handler does; a recursion
+  that works in a click had overflowed its thread's stack and ended the
+  server (served 60; crow_web's `a_schedule_lands_whole_or_not_at_all`,
+  `what_an_init_schedules_lands`, `a_schedule_recurses_as_deep_as_a_handler`).
+- A script's and a route's ended `later` runs are let go; each had been
+  kept, with its thread, until the program ended.
+- A compiled handler that fails outright (a key its map lacks) rolls its
+  database transaction back. It had left it open: on SQLite the next
+  handler's write waited five seconds and was lost.
+- What a page sent is done though its socket closes: a click sent as the
+  tab went away, and the clicks waiting behind a slow handler, had been
+  dropped. A tab that reloads while a handler runs, or that lost its
+  network, takes its session as it stands; it had been given a new one.
+- `serve[…, keep = true]` keeps a session from when its page was last
+  open, not from its last click, and files no tab came back for are
+  removed after twenty minutes.
+- Each of a page's polled sources is asked on its own time, beside the
+  page. A source of 3 s beside one of 2 s had been asked every 6 s, a slow
+  one had kept every click waiting, and one of 0 or 0.5 s had ended the
+  page's connection. A server that refuses (a 500) answers no rows; its
+  body had been read as data.
+- A field bound to a number keeps the number when `nan`, `inf` or `1e999`
+  is typed; the page had shown an error from then on.
+- An upload's files are removed however its request ends: a body cut short
+  and a client that left had each left theirs on the disk.
+- A route's handler is given a header holding text beyond ASCII (it had
+  come empty) and every value of a repeated one (only the last had come).
+- An open stream holds none of the threads that handlers run on; with as
+  many streams open as threads, nothing else had been answered.
+- A preflight names the headers it was asked for, so a page on another
+  site can send `Authorization`.
+- A table row's key reaches its handler as the cell holds it (`C:\temp`
+  had come with a tab in it), a column holding NaN sorts, NaN last, and a
+  percent that rounds to zero shows no minus.
+- A chart draws around a missing value (a candle without one had written
+  `NaN` into the drawing), its value labels tell its lines apart, its time
+  axis goes by the calendar whatever it spans (a year of days had shown 365
+  labels), a point alone between two gaps shows, and volumes under one
+  fill their strip.
+- `markdown`: footnotes count on past a heading or a code block, a
+  heading's own link works, and every heading has an id.
+- `web.mail`: a line break in a subject or an address is refused; it had
+  let a form's text add headers, or send a whole other message. A server
+  whose replies are codes alone is understood (it had waited 30 s and
+  failed), and a lone carriage return, a line over 998 characters and a
+  long subject beyond ASCII are written as SMTP carries them.
+- Two programs run at once in one folder are each their own; `crow build`
+  leaves a running program its file (macOS had ended every later start of
+  it); `crow stop book` ends only this project's book.
+- A derivation follows facts read or written by item or field
+  (`prices['a']`, `rows[0].at = 5`): a page had gone on showing the value
+  from before the write.
+- `crow check` runs no function that acts through a string, tells changes
+  in names that differ only in capitals or punctuation, and follows a body
+  of many `if`s in one walk (twenty had taken it past 2 GB).
+- `crow fmt` keeps a line in its block whatever it is indented with, and
+  keeps drawn rules and a string's carriage returns.
+- `crow install` run by a git hook leaves the reader's repository alone;
+  a version not taken asks for no dependency; and `install --update` of a
+  name no dependency has says so.
+- The language server's rename keeps the program's meaning, and its
+  positions are right past an emoji.
 - `crow check --self` holds its cases to the spec's answers again where
   the `python3` on the path has no numpy. `tests/self/reference.py`
   stopped at its first use of numpy that did not ask whether numpy was
