@@ -49,30 +49,14 @@ thread_local! {
 /// `?` is only ever sent expanded, and no database prepares `IN $2` (finch's
 /// headlines, asked about as written, went untyped)
 pub fn in_lists_as_one(sql: &str) -> String {
-    let chars: Vec<char> = sql.chars().collect();
+    use crow_runtime::sql::{pieces, Dialect, Piece};
     let mut out = String::with_capacity(sql.len() + 8);
-    let mut quote: Option<char> = None;
-    for (i, &c) in chars.iter().enumerate() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c == '?' => {
-                let mut j = i;
-                while j > 0 && chars[j - 1].is_whitespace() {
-                    j -= 1;
-                }
-                let after_in = j >= 2
-                    && chars[j - 2..j].iter().collect::<String>().eq_ignore_ascii_case("IN")
-                    && (j == 2 || !(chars[j - 3].is_ascii_alphanumeric() || chars[j - 3] == '_'));
-                if after_in {
-                    out.push_str("(?)");
-                    continue;
-                }
-            }
-            None => {}
+    let mut after_in = false;
+    for (piece, text) in pieces(sql, Dialect::Any) {
+        out.push_str(if after_in && text == "?" { "(?)" } else { text });
+        if piece != Piece::Space {
+            after_in = piece == Piece::Word && text.eq_ignore_ascii_case("in");
         }
-        out.push(c);
     }
     out
 }
@@ -81,7 +65,11 @@ pub fn in_lists_as_one(sql: &str) -> String {
 /// reads (its `IN ?` as the `IN (?)` it is sent as): a read — a `SELECT`
 /// without `INTO`, `VALUES`, `SHOW`, `EXPLAIN`, `DESCRIBE`, a `PRAGMA`
 /// asked — a write, reading rows back where a `RETURNING` clause says, or
-/// not known, where the text parses in no dialect.
+/// not known, where the text parses in no dialect. A write a `WITH` leads
+/// to is one (`WITH x AS (…) INSERT …`, which had been a read: a derivation
+/// was let write a row each time its page was drawn), and so is one it
+/// names (Postgres: `WITH gone AS (DELETE … RETURNING *) SELECT …`), or one
+/// `EXPLAIN ANALYZE` runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Does {
     Reads,
@@ -90,39 +78,46 @@ pub enum Does {
 }
 
 pub fn classify(statement: &str) -> Does {
-    use sqlparser::ast::{SetExpr, Statement};
     use sqlparser::dialect::{ClickHouseDialect, Dialect, GenericDialect, PostgreSqlDialect, SQLiteDialect};
     use sqlparser::parser::Parser;
     let listed = in_lists_as_one(statement);
     let dialects: [&dyn Dialect; 4] = [&GenericDialect {}, &PostgreSqlDialect {}, &SQLiteDialect {}, &ClickHouseDialect {}];
     let Some(statements) = dialects.iter().find_map(|d| Parser::parse_sql(*d, &listed).ok()) else { return Does::Unknown };
-    let mut writes = false;
-    let mut reads_back = false;
+    let mut all = Does::Reads;
     for s in &statements {
-        match s {
-            Statement::Query(q) => {
-                if let SetExpr::Select(select) = q.body.as_ref() {
-                    writes |= select.into.is_some();
-                }
-            }
-            Statement::Explain { .. } | Statement::ExplainTable { .. } | Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowVariable { .. } | Statement::ShowDatabases { .. } | Statement::ShowSchemas { .. } | Statement::ShowFunctions { .. } | Statement::ShowViews { .. } => {}
-            Statement::Pragma { value, .. } => writes |= value.is_some(),
-            Statement::Insert(insert) => {
-                writes = true;
-                reads_back |= insert.returning.is_some();
-            }
-            Statement::Update(update) => {
-                writes = true;
-                reads_back |= update.returning.is_some();
-            }
-            Statement::Delete(delete) => {
-                writes = true;
-                reads_back |= delete.returning.is_some();
-            }
-            _ => writes = true,
-        }
+        all = match (all, statement_does(s)) {
+            (Does::Writes { reads_back: a }, Does::Writes { reads_back: b }) => Does::Writes { reads_back: a || b },
+            (Does::Reads, one) => one,
+            (before, _) => before,
+        };
     }
-    if writes { Does::Writes { reads_back } } else { Does::Reads }
+    all
+}
+
+fn statement_does(s: &sqlparser::ast::Statement) -> Does {
+    use sqlparser::ast::Statement;
+    let writes = |reads_back: bool| Does::Writes { reads_back };
+    match s {
+        Statement::Query(q) => query_does(q),
+        Statement::Explain { analyze: true, statement, .. } if statement_does(statement) != Does::Reads => writes(true),
+        Statement::Explain { .. } | Statement::ExplainTable { .. } | Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowVariable { .. } | Statement::ShowDatabases { .. } | Statement::ShowSchemas { .. } | Statement::ShowFunctions { .. } | Statement::ShowViews { .. } | Statement::Pragma { value: None, .. } => Does::Reads,
+        Statement::Insert(insert) => writes(insert.returning.is_some()),
+        Statement::Update(update) => writes(update.returning.is_some()),
+        Statement::Delete(delete) => writes(delete.returning.is_some()),
+        _ => writes(false),
+    }
+}
+
+fn query_does(q: &sqlparser::ast::Query) -> Does {
+    use sqlparser::ast::SetExpr;
+    let own = match q.body.as_ref() {
+        SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => statement_does(s),
+        SetExpr::Select(select) if select.into.is_some() => Does::Writes { reads_back: false },
+        SetExpr::Query(inner) => query_does(inner),
+        _ => Does::Reads,
+    };
+    let named = q.with.iter().flat_map(|w| &w.cte_tables).any(|cte| query_does(&cte.query) != Does::Reads);
+    if named && own == Does::Reads { Does::Writes { reads_back: true } } else { own }
 }
 
 /// Whether a statement writes, for the compiler's effect kinds: handed
@@ -137,7 +132,7 @@ pub fn writes(statement: Option<&str>) -> bool {
         Does::Unknown => {
             let upper = text.to_ascii_uppercase();
             let first = upper.split(|c: char| !c.is_ascii_alphabetic()).find(|w| !w.is_empty()).unwrap_or("");
-            !(matches!(first, "SELECT" | "WITH" | "VALUES" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "PRAGMA") && !upper.contains(" INTO "))
+            !(matches!(first, "SELECT" | "WITH" | "VALUES" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "PRAGMA") && !upper.contains(" INTO ")) || crate::writes(crate::Dialect::Any, text)
         }
     }
 }
@@ -250,6 +245,21 @@ pub fn describe_on(key: &str, url: &str, ddl: &[String], sql: &str) -> Result<Ve
     answer
 }
 
+/// How many seconds a database has to say what a statement answers, each
+/// time the compiler asks: `CROW_DESCRIBE_SECONDS`, or half a minute. One
+/// that has not said by then is told to stop, and the statement is typed
+/// from what it answered last; a build had waited ten minutes, and asked
+/// again, while the server worked on both.
+pub fn seconds_given() -> u64 {
+    std::env::var("CROW_DESCRIBE_SECONDS").ok().and_then(|n| n.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(30)
+}
+
+/// The columns in what `crow db describe` printed: its last line, as JSON
+/// (a driver may have logged what it swept before it).
+fn columns_printed(out: &str) -> Result<Vec<(String, String)>, String> {
+    serde_json::from_str(out.trim().lines().last().unwrap_or("")).map_err(|e| format!("crow db describe answered no columns: {}", e))
+}
+
 /// The answer of `crow db describe <url> <sql>`, run by this very binary.
 fn describe_by_process(url: &str, sql: &str) -> Result<Vec<(String, String)>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find crow itself: {}", e))?;
@@ -259,15 +269,34 @@ fn describe_by_process(url: &str, sql: &str) -> Result<Vec<(String, String)>, St
         return Err("crow db describe runs from the crow binary alone".to_string());
     }
     if std::env::var("CROW_DEBUG_SCHEMAS").is_ok() {
-        eprintln!("DESCRIBE asks {} for `{}…`", crate::schema::shown_url(url), sql.chars().take(50).collect::<String>());
+        eprintln!("DESCRIBE asks {} for `{}…`", crate::shown_url(url), sql.chars().take(50).collect::<String>());
     }
-    let out = std::process::Command::new(exe).args(["db", "describe", url, sql]).env("CROW_NO_DESCRIBE", "1").output().map_err(|e| format!("cannot run crow db describe: {}", e))?;
+    // (the address goes on its input: a command line is read by every user
+    // of the machine, and each build had shown the password in it. The
+    // input stays open until the answer: its end says that this process is
+    // gone, and the question is withdrawn — so it runs out of the reach of
+    // the terminal's Ctrl-C, which would end it with no word to the server)
+    let piped = std::process::Stdio::piped;
+    let mut asking = std::process::Command::new(exe);
+    asking.args(["db", "describe", "-", sql]).env("CROW_NO_DESCRIBE", "1").stdin(piped()).stdout(piped()).stderr(piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut asking, 0);
+    let out = asking
+        .spawn()
+        .and_then(|mut child| {
+            let mut input = child.stdin.take();
+            // (one that ended before it read this says why itself)
+            let _told = input.as_mut().map(|to| std::io::Write::write_all(to, format!("{}\n", url).as_bytes()));
+            let out = child.wait_with_output();
+            drop(input);
+            out
+        })
+        .map_err(|e| format!("cannot run crow db describe: {}", e))?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if said.is_empty() { "crow db describe answered nothing".to_string() } else { said });
     }
-    let cols: Vec<(String, String)> = serde_json::from_slice(&out.stdout).map_err(|e| format!("crow db describe answered no columns: {}", e))?;
-    Ok(cols)
+    columns_printed(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Ask the database (see `describe_on`, which keeps the answers).
@@ -348,6 +377,55 @@ pub fn mark_nullable(db: &crate::DbHandle, sql: &str, cols: &mut [(String, Strin
 mod tests {
     use super::*;
 
+    /// A statement that writes is one wherever it says so: after a `WITH`,
+    /// in one, or run by an `EXPLAIN ANALYZE`; a word it only names is no
+    /// write
+    #[test]
+    fn a_write_is_told_wherever_it_stands() {
+        let writes = |reads_back| Does::Writes { reads_back };
+        for (sql, does) in [
+            ("WITH x AS (SELECT 1 AS n) INSERT INTO t (n) SELECT n FROM x", writes(false)),
+            ("WITH x AS (SELECT 1 AS n) INSERT INTO t (n) SELECT n FROM x RETURNING n", writes(true)),
+            ("WITH x AS (SELECT 1 AS n) UPDATE t SET n = 2 WHERE n IN (SELECT n FROM x)", writes(false)),
+            ("WITH x AS (SELECT 1 AS n) DELETE FROM t WHERE n IN (SELECT n FROM x)", writes(false)),
+            ("WITH gone AS (DELETE FROM t WHERE n = ? RETURNING n) SELECT count(*) FROM gone", writes(true)),
+            ("EXPLAIN ANALYZE DELETE FROM t", writes(true)),
+            ("SELECT n INTO copied FROM t", writes(false)),
+            ("INSERT INTO t (n) VALUES (?) RETURNING n", writes(true)),
+            ("PRAGMA foreign_keys = 1", writes(false)),
+            ("WITH x AS (SELECT 1 AS n) SELECT n FROM x", Does::Reads),
+            ("(SELECT 1) UNION (SELECT 2)", Does::Reads),
+            ("EXPLAIN DELETE FROM t", Does::Reads),
+            ("EXPLAIN ANALYZE SELECT n FROM t WHERE n IN ?", Does::Reads),
+            ("SELECT replace(name, 'insert into t', '') AS updated FROM t -- delete", Does::Reads),
+            ("SELECT n FROM t FOR UPDATE", Does::Reads),
+        ] {
+            assert_eq!(classify(sql), does, "{}", sql);
+        }
+    }
+
+    /// What a driver logs as it connects is no part of the answer: a
+    /// sweep's line had left the statement after it untyped
+    #[test]
+    fn the_answer_is_the_last_line_printed() {
+        let n = vec![("n".to_string(), "int".to_string())];
+        assert_eq!(columns_printed("[[\"n\",\"int\"]]\n"), Ok(n.clone()));
+        assert_eq!(columns_printed("crow db: stopping queries a finished run (process 7) left running on h:8123\n[[\"n\",\"int\"]]\n"), Ok(n));
+        assert!(columns_printed("").unwrap_err().starts_with("crow db describe answered no columns: "));
+    }
+
+    /// A recording runs on the real database only what reads
+    #[test]
+    fn what_a_recording_may_run() {
+        use crate::fixtures::reads_only;
+        for sql in ["SELECT replace(name, 'a', 'b') FROM t", "-- it's all\nSELECT query FROM system.processes", "SHOW TABLES", "EXPLAIN SELECT 1", "SELECT n FROM t WHERE n IN ?"] {
+            assert!(reads_only(sql), "{}", sql);
+        }
+        for sql in ["WITH x AS (SELECT 5 AS n -- it's one\n) INSERT INTO t (n) SELECT n FROM x", "SELECT n INTO copied FROM t", "WITH d AS (DELETE FROM t RETURNING n) SELECT n FROM d", "/* it's */ DELETE FROM t", "EXPLAIN ANALYZE DELETE FROM t", "PRAGMA user_version", "CALL settle()"] {
+            assert!(!reads_only(sql), "{}", sql);
+        }
+    }
+
     /// A SQLite computed column is typed from the statement when no row
     /// answers the describe probe — finch's blotter P&L read as text in the
     /// compiled program while the interpreter read a number
@@ -397,6 +475,7 @@ mod tests {
     #[test]
     fn a_list_parameter_is_described_as_a_list_of_one() {
         assert_eq!(in_lists_as_one("SELECT a FROM t WHERE b IN ? AND c NOT IN  ? AND d = '? IN ?' AND e = ? AND MIN(f) > ?"), "SELECT a FROM t WHERE b IN (?) AND c NOT IN  (?) AND d = '? IN ?' AND e = ? AND MIN(f) > ?");
+        assert_eq!(in_lists_as_one("SELECT a -- it's\nFROM t WHERE b IN -- which?\n?"), "SELECT a -- it's\nFROM t WHERE b IN -- which?\n(?)");
         let dir = std::env::temp_dir().join(format!("crow_describe_in_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("in.db");

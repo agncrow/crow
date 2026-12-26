@@ -152,10 +152,45 @@ impl Calls for InterpCalls {
 }
 
 /// `crow db describe <url> <sql>`: the columns a statement answers on a
-/// live connection, each marked where it can hold NULL.
+/// live connection, each marked where it can hold NULL. The compiler asks
+/// with `-` for the url, which it writes on the input and leaves open while
+/// it waits: the input's end says that it is gone, and the question is
+/// withdrawn (a build that was stopped had left the server at work on it).
+/// So is one the server has not answered in the time it is given and a
+/// little more, for the way there and back.
 pub fn describe_url(url: &str, sql: &str) -> Result<Vec<(String, String)>, String> {
+    if url != "-" {
+        tooling_ready()?;
+        return crow_db::describe::of_url(url, sql);
+    }
+    let mut address = String::new();
+    std::io::stdin().read_line(&mut address).map_err(|e| format!("cannot read the url on the input: {}", e))?;
+    std::thread::spawn(|| {
+        let _ended = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        withdraw("nobody waits for this answer any more".to_string());
+    });
     tooling_ready()?;
-    crow_db::describe::of_url(url, sql)
+    let seconds = crow_db::describe::seconds_given();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds + 5));
+        withdraw(format!("it had not said after {} s what this statement answers, and was told to stop", seconds + 5));
+    });
+    let answered = crow_db::describe::of_url(address.trim_end(), sql);
+    answered.map_err(|e| WITHDRAWN.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or(e))
+}
+
+/// Why `crow db describe` gave its question up, once it did.
+static WITHDRAWN: Mutex<Option<String>> = Mutex::new(None);
+
+/// Give the question up: the server is told to stop the statement, as when
+/// a program is stopped, and the process ends with the reason — said by the
+/// thread that asked, or here where a server that says nothing holds it.
+fn withdraw(why: String) {
+    WITHDRAWN.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| why.clone());
+    crow_runtime::cancel::shutdown();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{}\n", why).as_bytes());
+    std::process::exit(1);
 }
 
 /// `crow db apply <dir> <url>`: the `.sql` files of the directory not yet
@@ -165,5 +200,5 @@ pub fn apply_migrations(dir: &str, url: &str) -> Result<String, String> {
     tooling_ready()?;
     let db = crow_db::connect(url, Some(1))?;
     let n = db.migrate(dir)?;
-    Ok(format!("applied {} migration{} from {} on {}", n, if n == 1 { "" } else { "s" }, dir, crow_db::schema::shown_url(url)))
+    Ok(format!("applied {} migration{} from {} on {}", n, if n == 1 { "" } else { "s" }, dir, crow_db::shown_url(url)))
 }

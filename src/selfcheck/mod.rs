@@ -1928,7 +1928,7 @@ fn serve_clickhouse(stream: std::net::TcpStream) {
             ("200 OK", Vec::new())
         } else if sql.starts_with("DESCRIBE TABLE t") {
             ("200 OK", b"n\tUInt64\t\t\t\t\t\nname\tNullable(String)\t\t\t\t\t\n".to_vec())
-        } else if sql.starts_with("DESCRIBE TABLE (") && !sql.contains("nope") {
+        } else if (sql.starts_with("DESCRIBE TABLE view(") || sql.starts_with("DESCRIBE TABLE (")) && !sql.contains("nope") {
             ("200 OK", b"n\tUInt64\t\t\t\t\t\nx\tNullable(Float64)\t\t\t\t\t\n".to_vec())
         } else if sql.starts_with("SELECT number AS n") {
             ("200 OK", rows_n_x())

@@ -11,44 +11,24 @@
 
 use crow_runtime::fixtures::{fnv, note_miss, replaying};
 use crow_runtime::frame::{Column, CrowFrame};
+use crow_runtime::sql::{pieces, Dialect, Piece};
 use std::path::{Path, PathBuf};
 
-/// Whether a statement can only read: it starts as a query does and names
-/// no write anywhere (a `WITH … INSERT` writes). Only such a statement goes
-/// to a real database in a recording, and only it is answered from a
-/// fixture in a replay.
+/// Whether a statement can only read: it starts as a query does, and
+/// writes nowhere (`describe::writes`). Only such a statement goes to a real
+/// database in a recording, and only it is answered from a fixture in a
+/// replay. (Told by its words alone, a `WITH … INSERT` whose comment held an
+/// apostrophe and a `SELECT … INTO` were run on the database a recording
+/// reads, and a `SELECT replace(…)` was answered no rows in a replay.)
 pub fn reads_only(sql: &str) -> bool {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote: Option<char> = None;
-    for c in sql.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' || c == '`' => quote = Some(c),
-            None if c.is_ascii_alphanumeric() || c == '_' => word.push(c.to_ascii_uppercase()),
-            None => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-            }
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    let first = words.first().map(String::as_str).unwrap_or("");
-    matches!(first, "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN")
-        && !words.iter().any(|w| {
-            matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "UPSERT" | "REPLACE" | "TRUNCATE" | "DROP" | "ALTER" | "CREATE" | "GRANT" | "REVOKE" | "ATTACH" | "DETACH" | "OPTIMIZE" | "KILL" | "SYSTEM" | "RENAME")
-        })
+    let first = pieces(sql, Dialect::Any).find(|(p, _)| *p == Piece::Word).map_or(String::new(), |(_, w)| w.to_ascii_uppercase());
+    matches!(first.as_str(), "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") && !writes(sql)
 }
 
 
 /// Whether a statement changes rows or the schema, not only reads them.
 pub fn writes(sql: &str) -> bool {
-    let first = sql.trim_start().split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-    matches!(first.as_str(), "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "ALTER" | "DROP" | "REPLACE" | "TRUNCATE" | "UPSERT" | "MERGE")
+    crate::describe::writes(Some(sql))
 }
 
 

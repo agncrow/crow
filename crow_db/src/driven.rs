@@ -204,9 +204,10 @@ impl Url {
         Ok(Url { backend, user, pass, host, port, database })
     }
 
-    /// The parts as the driver takes them.
+    /// The parts as the driver takes them, with the seconds the server has
+    /// to describe a statement.
     pub fn parts(&self) -> String {
-        serde_json::json!({ "host": self.host, "port": self.port, "user": self.user, "pass": self.pass, "database": self.database, "tls": false }).to_string()
+        serde_json::json!({ "host": self.host, "port": self.port, "user": self.user, "pass": self.pass, "database": self.database, "tls": false, "describe": crate::describe::seconds_given() }).to_string()
     }
 
     pub fn shown(&self) -> String {
