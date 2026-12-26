@@ -578,7 +578,8 @@ pub fn cell_formatted(col: &crate::frame::Column, r: usize, valid: bool, format:
     if let Some(places) = places {
         return match number {
             Some(x) if x.is_finite() => {
-                let shown = if format == "percent" { format!("{:.2}", (x * 100.0).round() / 100.0) } else { grouped(x, places) };
+                // (`+ 0.0`: what rounds to zero shows no minus)
+                let shown = if format == "percent" { format!("{:.2}", (x * 100.0).round() / 100.0 + 0.0) } else { grouped(x, places) };
                 if format == "percent" { format!("{}%", shown) } else { shown }
             }
             _ => plain(),
@@ -1295,6 +1296,7 @@ mod tests {
         assert_eq!(f(&x, 0, "number:3"), "1,234.500");
         assert_eq!(f(&x, 0, "number:0"), "1,235");
         assert_eq!(f(&x, 0, "percent"), "1234.50%");
+        assert_eq!(f(&x, 2, "percent"), "0.00%");
         assert_eq!(f(&Column::Int(vec![1000]), 0, "whole"), "1,000");
         let at = Column::Int(vec![1762421400000]);
         assert_eq!(f(&at, 0, "date"), "2025-11-06");
