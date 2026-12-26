@@ -10,8 +10,10 @@
 //! fresh database is no difference), and the tables and columns a database
 //! has beyond the declared ones are its own.
 
+pub use crate::shown_url;
 use crate::{DbHandle, DbTx};
 use crow_runtime::frame::CrowFrame;
+use crow_runtime::sql::{pieces, Dialect, Piece};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -132,84 +134,39 @@ enum Tok<'a> {
 /// ends. Comments are skipped; a group is one token.
 fn tokens(s: &str) -> Vec<(Tok<'_>, usize, usize)> {
     let mut out = Vec::new();
-    let mut it = s.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        if c.is_whitespace() {
+    // the group that is open: where it began, and how many are open in it
+    let mut group: Option<(usize, usize)> = None;
+    let mut j = 0;
+    for (piece, text) in pieces(s, Dialect::Any) {
+        let i = j;
+        j += text.len();
+        if let Some((from, depth)) = &mut group {
+            match (piece, text) {
+                (Piece::Mark, "(") => *depth += 1,
+                (Piece::Mark, ")") => *depth -= 1,
+                _ => {}
+            }
+            if *depth == 0 {
+                out.push((Tok::Group(&s[*from + 1..i]), *from, j));
+                group = None;
+            }
             continue;
         }
-        // a comment: `--` to the line's end, `/*` to `*/`
-        let comment_end = match c {
-            '-' if s[i + 1..].starts_with('-') => Some(s[i..].find('\n').map_or(s.len(), |n| i + n)),
-            '/' if s[i + 1..].starts_with('*') => Some(s[i + 2..].find("*/").map_or(s.len(), |n| i + 2 + n + 2)),
-            _ => None,
+        let t = match piece {
+            Piece::Space => continue,
+            Piece::Word => Tok::Word(text),
+            // (one that is not closed goes to the end)
+            Piece::Quoted => Tok::Quoted(text[1..].strip_suffix(&text[..1]).unwrap_or(&text[1..])),
+            Piece::Mark if text == "(" => {
+                group = Some((i, 1));
+                continue;
+            }
+            Piece::Text | Piece::Mark => Tok::Other(text),
         };
-        if let Some(end) = comment_end {
-            while it.peek().is_some_and(|(j, _)| *j < end) {
-                it.next();
-            }
-            continue;
-        }
-        match c {
-            '"' | '`' | '\'' => {
-                // to the closing quote; a doubled quote is the quote itself
-                let mut end = None;
-                while let Some((j, d)) = it.next() {
-                    if d == c {
-                        if it.peek().is_some_and(|(_, e)| *e == c) {
-                            it.next();
-                            continue;
-                        }
-                        end = Some(j + 1);
-                        break;
-                    }
-                }
-                let (inner, end) = match end {
-                    Some(e) => (&s[i + 1..e - 1], e),
-                    None => (&s[i + 1..], s.len()),
-                };
-                out.push((if c == '\'' { Tok::Other(&s[i..end]) } else { Tok::Quoted(inner) }, i, end));
-            }
-            '(' => {
-                let mut depth = 1;
-                let mut quote: Option<char> = None;
-                let mut end = None;
-                for (j, d) in it.by_ref() {
-                    match quote {
-                        Some(q) if d == q => quote = None,
-                        Some(_) => {}
-                        None => match d {
-                            '\'' | '"' | '`' => quote = Some(d),
-                            '(' => depth += 1,
-                            ')' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    end = Some(j + 1);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        },
-                    }
-                }
-                let (inner, end) = match end {
-                    Some(e) => (&s[i + 1..e - 1], e),
-                    None => (&s[i + 1..], s.len()),
-                };
-                out.push((Tok::Group(inner), i, end));
-            }
-            c if c.is_alphanumeric() || c == '_' || c == '$' => {
-                let mut end = i + c.len_utf8();
-                while let Some((j, d)) = it.peek().copied() {
-                    if !(d.is_alphanumeric() || d == '_' || d == '$') {
-                        break;
-                    }
-                    end = j + d.len_utf8();
-                    it.next();
-                }
-                out.push((Tok::Word(&s[i..end]), i, end));
-            }
-            _ => out.push((Tok::Other(&s[i..i + c.len_utf8()]), i, i + c.len_utf8())),
-        }
+        out.push((t, i, j));
+    }
+    if let Some((from, _)) = group {
+        out.push((Tok::Group(&s[from + 1..]), from, s.len()));
     }
     out
 }
@@ -504,18 +461,26 @@ fn differences(tx: &dyn DbTx, backend: &str, tables: &[Table], missing: bool) ->
             continue;
         }
         // SQLite cannot add a key column in place, nor a NOT NULL one without
-        // a default; no database can add a NOT NULL column without a value
-        // for the rows a table has (a ClickHouse column takes its type's)
+        // a default, nor, to a table with rows, one whose default is worked
+        // out; no database can add a NOT NULL column without a value for the
+        // rows a table has (a ClickHouse column takes its type's)
         let sqlite_cannot = |c: &Column| backend == "sqlite" && (c.key || (c.not_null && !c.filled));
+        let works_out = |c: &Column| backend == "sqlite" && default_works_out(&c.def);
         let needs_value = |c: &Column| c.not_null && !c.filled && backend != "clickhouse";
-        let full = lacking.iter().any(|c| sqlite_cannot(c) || needs_value(c)) && has_rows(tx, backend, t)?;
+        let full = lacking.iter().any(|c| sqlite_cannot(c) || works_out(c) || needs_value(c)) && has_rows(tx, backend, t)?;
+        let columns = |names: &[&str]| format!("column{} {}", if names.len() == 1 { "" } else { "s" }, names.iter().map(|n| format!("'{}'", n)).collect::<Vec<_>>().join(", "));
         if !full && lacking.iter().any(|c| sqlite_cannot(c)) {
-            // a table with no rows is made anew, with every column declared
-            let names: Vec<String> = lacking.iter().map(|c| format!("'{}'", c.name.text)).collect();
+            // a table with no rows is made anew, with every column declared,
+            // and its indexes and triggers made again on it — but not one
+            // with a column of its own, which would be gone
+            let names: Vec<&str> = lacking.iter().map(|c| c.name.text.as_str()).collect();
+            let own: Vec<&str> = has.iter().map(|(n, _)| n.as_str()).filter(|n| !t.columns.iter().any(|c| same(backend, n, &held(backend, &c.name)))).collect();
+            let mut mend = vec![format!("DROP TABLE {}", table_ref(backend, t)), t.create.clone()];
+            mend.extend(made_on(tx, t)?);
             out.push(Difference {
-                what: format!("table '{}' lacks column{} {}", t.shown(), if names.len() == 1 { "" } else { "s" }, names.join(", ")),
-                mend: vec![format!("DROP TABLE {}", table_ref(backend, t)), t.create.clone()],
-                refused: None,
+                what: format!("table '{}' lacks {}", t.shown(), columns(&names)),
+                mend,
+                refused: (!own.is_empty()).then(|| format!("SQLite would have to make the table anew, without its {}, which the program does not declare", columns(&own))),
             });
             continue;
         }
@@ -524,6 +489,8 @@ fn differences(tx: &dyn DbTx, backend: &str, tables: &[Table], missing: bool) ->
                 Some("it is NOT NULL without a default, and the table has rows: a value for them would be a guess".to_string())
             } else if full && sqlite_cannot(c) {
                 Some("SQLite cannot add a PRIMARY KEY or UNIQUE column to a table that has rows".to_string())
+            } else if full && works_out(c) {
+                Some("SQLite cannot add a column whose default is not a constant to a table that has rows".to_string())
             } else {
                 None
             };
@@ -535,6 +502,36 @@ fn differences(tx: &dyn DbTx, backend: &str, tables: &[Table], missing: bool) ->
         }
     }
     Ok(out)
+}
+
+/// Whether a SQLite column's default is worked out as a row is written
+/// (`CURRENT_TIMESTAMP`, `(datetime('now'))`), not a constant.
+fn default_works_out(def: &str) -> bool {
+    let toks = tokens(def);
+    match toks.iter().position(|(t, _, _)| is(t, "DEFAULT")).and_then(|i| toks.get(i + 1)) {
+        Some((Tok::Group(g), _, _)) => !one_literal(g),
+        Some((t, _, _)) => ["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"].iter().any(|k| is(t, k)),
+        None => false,
+    }
+}
+
+/// Whether what a default's parentheses hold is one literal: `(0)`,
+/// `(-1.5)`, `('now')`.
+fn one_literal(g: &str) -> bool {
+    match tokens(g).as_slice() {
+        [(Tok::Group(inner), _, _)] => one_literal(inner),
+        [(Tok::Other(t), _, _)] => t.starts_with('\''),
+        [(t, _, _)] if ["NULL", "TRUE", "FALSE"].iter().any(|k| is(t, k)) => true,
+        _ => g.trim().trim_start_matches(['+', '-']).parse::<f64>().is_ok(),
+    }
+}
+
+/// The statements that made a SQLite table's indexes and triggers, in
+/// order: dropping the table drops them.
+fn made_on(tx: &dyn DbTx, t: &Table) -> Result<Vec<String>, String> {
+    let schema = t.schema.as_ref().map(|s| format!("{}.", quoted("sqlite", &s.text))).unwrap_or_default();
+    let sql = format!("SELECT sql FROM {}sqlite_master WHERE type IN ('index', 'trigger') AND lower(tbl_name) = lower(?) AND sql IS NOT NULL ORDER BY rowid", schema);
+    Ok(strings(&tx.query(&sql, &[serde_json::json!(t.name.text)])?, "sql"))
 }
 
 /// The statements that would give a column its declared type.
@@ -558,17 +555,6 @@ fn retype(backend: &str, t: &Table, c: &Column, has: &[(String, String)]) -> Vec
             ]
         }
     }
-}
-
-/// A url as a message shows it: without its password.
-pub fn shown_url(url: &str) -> String {
-    if let Some((scheme, rest)) = url.split_once("://")
-        && let Some((auth, host)) = rest.split_once('@')
-        && let Some((user, _)) = auth.split_once(':')
-    {
-        return format!("{}://{}@{}", scheme, user, host);
-    }
-    url.to_string()
 }
 
 /// Differences as a stop's words: each (with why reconciling does not
@@ -747,6 +733,13 @@ mod tests {
         let t = parse_table("CREATE TABLE t (a, id SERIAL NOT NULL, -- the name\n name TEXT)").expect("a table");
         let cols: Vec<(&str, &str, bool)> = t.columns.iter().map(|c| (c.name.text.as_str(), c.ty.as_str(), c.filled)).collect();
         assert_eq!(cols, vec![("a", "", false), ("id", "SERIAL", true), ("name", "TEXT", false)]);
+        // a comment's apostrophe and parenthesis are its own
+        let t = parse_table("CREATE TABLE t (id INTEGER, -- it's the key :)\n name TEXT /* not (yet */ NOT NULL) STRICT").expect("a table");
+        assert_eq!(t.columns.iter().map(|c| c.def.as_str()).collect::<Vec<_>>(), vec!["id INTEGER", "name TEXT /* not (yet */ NOT NULL"]);
+        // a default worked out as a row is written, and one that is not
+        for (def, works_out) in [("a TEXT DEFAULT CURRENT_TIMESTAMP", true), ("a TEXT DEFAULT (datetime('now'))", true), ("a INT DEFAULT (1 + 1)", true), ("a TEXT DEFAULT (CURRENT_DATE)", true), ("a INT DEFAULT (0)", false), ("a REAL DEFAULT (-1.5)", false), ("a TEXT DEFAULT ('now')", false), ("a TEXT DEFAULT 'now'", false), ("a TEXT", false)] {
+            assert_eq!(default_works_out(def), works_out, "{}", def);
+        }
         // what declares no table
         assert_eq!(parse_table("CREATE TABLE t AS SELECT 1 AS one"), None);
         assert_eq!(parse_table("CREATE INDEX i ON t (a)"), None);
@@ -770,8 +763,6 @@ mod tests {
             assert_eq!(clickhouse_kind("LowCardinality(Nullable(String))"), "str");
             assert_eq!(clickhouse_kind("DateTime64(3)"), "datetime");
         }
-        assert_eq!(shown_url("postgres://ada:secret@db.example/app"), "postgres://ada@db.example/app");
-        assert_eq!(shown_url("sqlite://data@2.db"), "sqlite://data@2.db");
     }
 
     #[cfg(feature = "sqlite")]
@@ -859,6 +850,39 @@ mod tests {
             let declared = tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, due TEXT NOT NULL)"]);
             check(&h, &url, &declared, Mode::Reconcile).unwrap();
             assert_eq!(columns(&h, "cards"), vec!["id", "due"]);
+        }
+
+        /// What was made on the table by hand is made on it again, and a
+        /// column the program does not declare is never dropped with it.
+        #[test]
+        fn a_table_made_anew_keeps_what_is_not_the_programs() {
+            let (_dir, url) = Scratch::new("anew_keeps");
+            let h = crate::connect(&url, None).unwrap();
+            h.exec("CREATE TABLE cards (id INTEGER PRIMARY KEY, title TEXT)", &[]).unwrap();
+            h.exec("CREATE INDEX by_title ON Cards (title)", &[]).unwrap();
+            h.exec("CREATE TRIGGER told AFTER INSERT ON cards BEGIN UPDATE cards SET title = 'new' WHERE id = new.id; END", &[]).unwrap();
+            let made = |h: &DbHandle| h.query("SELECT name FROM sqlite_master ORDER BY name", &[]).unwrap().col_as_strings("name").unwrap();
+            check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, title TEXT, due TEXT NOT NULL)"]), Mode::Reconcile).unwrap();
+            assert_eq!(columns(&h, "cards"), vec!["id", "title", "due"]);
+            assert_eq!(made(&h), vec!["by_title", "cards", "told"]);
+            let refused = check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, due TEXT NOT NULL, at TEXT NOT NULL)"]), Mode::Reconcile).unwrap_err();
+            assert!(refused.contains("table 'cards' lacks column 'at' — SQLite would have to make the table anew, without its column 'title', which the program does not declare"), "{}", refused);
+            assert_eq!(columns(&h, "cards"), vec!["id", "title", "due"]);
+        }
+
+        /// A default SQLite works out as a row is written is no value for the
+        /// rows a table has: the stop says which column, where it had been
+        /// SQLite's own words alone.
+        #[test]
+        fn a_default_worked_out_is_added_to_an_empty_table_alone() {
+            let (_dir, url) = Scratch::new("works_out");
+            let h = crate::connect(&url, None).unwrap();
+            h.exec("CREATE TABLE cards (id INTEGER PRIMARY KEY)", &[]).unwrap();
+            check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, made TEXT DEFAULT CURRENT_TIMESTAMP)"]), Mode::Reconcile).unwrap();
+            assert_eq!(columns(&h, "cards"), vec!["id", "made"]);
+            h.exec("INSERT INTO cards (id) VALUES (1)", &[]).unwrap();
+            let refused = check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, made TEXT, seen TEXT DEFAULT (datetime('now')))"]), Mode::Reconcile).unwrap_err();
+            assert!(refused.contains("table 'cards' lacks column 'seen' — SQLite cannot add a column whose default is not a constant to a table that has rows"), "{}", refused);
         }
 
         /// Two processes starting at once reconcile one after the other: the
