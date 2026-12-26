@@ -81,7 +81,13 @@ pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
         }
     });
     match started {
-        Ok(handle) => crate::lock(handles()).push(handle),
+        Ok(handle) => {
+            let mut handles = crate::lock(handles());
+            // (a run that ended is let go: each a server's routes schedule
+            // had kept its stack until the server ended)
+            handles.retain(|h| !h.is_finished());
+            handles.push(handle);
+        }
         Err(e) => {
             crate::lock(registry()).remove(name);
             eprintln!("runtime error: later[{}] could not start: {}", name, e);
@@ -181,6 +187,22 @@ mod tests {
         }));
         wait_all();
         assert_eq!(RAN.load(Ordering::SeqCst), 1);
+    }
+
+    /// A run that ended is let go at the next schedule: a server that
+    /// schedules work for each request had kept every one, with its stack.
+    #[test]
+    fn ended_runs_are_let_go() {
+        let _g = serial();
+        for i in 0..50 {
+            let name = format!("t5-{}", i);
+            assert!(spawn(&name, || {}));
+            while running(&name) || crate::lock(handles()).iter().any(|h| !h.is_finished()) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert_eq!(crate::lock(handles()).len(), 1);
+        wait_all();
     }
 
     #[test]
