@@ -72,7 +72,7 @@ fn every_value() -> Vec<Value> {
         Value::map(std::collections::BTreeMap::from([("k".to_string(), CrowValue::ok(Value::Int(1)))])),
         Value::StructInstance(std::sync::Arc::new(crate::value::StructInstance::new("P".into(), "P".into(), std::collections::BTreeMap::from([("x".to_string(), CrowValue::ok(Value::Int(1)))])))),
         Value::Frame(Box::new(crow_runtime::frames::new())),
-        Value::Bytes(crow_runtime::sys::Bytes(vec![1u8, 2])),
+        Value::Bytes(std::sync::Arc::new(crow_runtime::sys::Bytes(vec![1u8, 2]))),
         Value::Json(std::sync::Arc::new(serde_json::json!({"a": 1}))),
         Value::Dual(1.5, 0.5),
         Value::Node(std::sync::Arc::new(crate::ops::tree::Node::Text("a".into()))),

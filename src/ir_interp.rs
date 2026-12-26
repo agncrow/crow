@@ -2106,6 +2106,11 @@ impl IrInterp {
     fn collect_for(&mut self, var: &str, iter: &Expr, body: &[Stmt], parallel: bool, ty: &Ty) -> Result<CrowValue, String> {
         let as_tensor = matches!(ty.payload(), Ty::Tensor(..));
         let it = self.eval(iter)?;
+        // (an argument's conversion, which the program did not write: the
+        // failure is the argument's, and the call answers it)
+        if it.is_error() && crate::ir::converting(var) {
+            return Ok(it);
+        }
         // refused like the statement form's; a function hands the
         // error back from here, as from a return inside the loop
         if it.is_error() {

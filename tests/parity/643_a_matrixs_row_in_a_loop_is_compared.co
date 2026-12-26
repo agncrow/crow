@@ -1,0 +1,36 @@
+--- A row that a loop over a matrix lends its body is compared with a list as
+--- any tensor is. `z.shape eq shape` inside `for shape in [[2, 3], [3, 2]]`
+--- did not build (E0277: the row is borrowed there), where the same row held
+--- by a name did.
+use math
+
+fn drawn[shape]
+    return zeros[2, 3]
+
+same = 0
+for shape in [[2, 3], [3, 2]]
+    d = drawn[shape]
+    if d.shape eq shape
+        same = same + 1
+    log[d.shape eq shape, shape eq d.shape, d.shape ne shape]
+log[same]
+
+--- of floats, and of a list grown item by item
+xs = []
+xs = push[xs, 3.0]
+xs = push[xs, 2.0]
+for row in [[3.0, 2.0], [2.0, 3.0], [3.0, 2.5]]
+    log[xs eq row, row eq xs, xs ne row]
+
+--- in a function, the row handed on
+fn met[shape, z]
+    return z.shape eq shape
+
+fn count[shapes, z]
+    n = 0
+    for shape in shapes
+        if met[shape, z] and z.shape eq shape
+            n = n + 1
+    return n
+
+log[count[[[2, 3], [3, 2], [2, 3]], ones[2, 3]]]

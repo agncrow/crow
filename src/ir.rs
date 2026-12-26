@@ -630,6 +630,14 @@ pub fn held_name(n: usize) -> String {
     format!("__held{}", n)
 }
 
+/// Whether a collecting loop is a conversion, by its item's name: a list
+/// held another way item by item (`held_name`), which the program did not
+/// write. It answers a failed list with its failure, as every conversion
+/// does, where a loop the program writes is refused.
+pub fn converting(var: &str) -> bool {
+    var.strip_prefix("__held").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// A made name as the program wrote what it was made from, through any of
 /// the makings in turn: a `then` chain's step (`x·then·1`), a block's later
 /// variable and a copy per signature (`x·2`, `f·2`), an adapter, a traced

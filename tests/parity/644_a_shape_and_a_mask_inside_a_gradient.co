@@ -1,0 +1,36 @@
+--- Inside a function `grad` differentiates, a shape read from a tensor is
+--- compared with one the function is handed, and a mask is taken of a call's
+--- answer (`abs[x] gt 1.0`) as of a name's. Neither built: the shape handed
+--- is a tensor of whole numbers, which the tape holds as its own value
+--- (E0277), and the call's answer was dropped before the mask read it
+--- (E0716).
+use math
+
+fn squares[x, shape]
+    if not (slice[x.shape, 0, 1] eq shape)
+        halt['another shape']
+    return sum[x .* x]
+
+fn whole[x]
+    return squares[x, [2]]
+
+log[grad[whole][[1.0, 2.0]]]
+
+fn far[x]
+    away = abs[x] gt 1.0
+    return sum[where[away, x, x .* x]]
+
+log[grad[far][[0.5, 2.0]]]
+
+--- the number written first, and a matrix's rows of truths
+fn near[x]
+    close = 1.0 gte abs[x]
+    return sum[where[close, x .* x, x]]
+
+log[grad[near][[0.5, 2.0]]]
+
+fn over[x]
+    on = (x * 2.0) gt 1.0
+    return sum[where[on, x * 3.0, x .* x]]
+
+log[grad[over][[[0.25, 2.0], [1.0, 0.1]]]]

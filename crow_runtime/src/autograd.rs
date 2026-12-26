@@ -188,6 +188,18 @@ impl TensorOf for CrowTensor {
     }
 }
 
+/// The numbers of a traced value beside a list's (`x.shape eq shape` in a
+/// function `grad` differentiates, where the shape it is handed is a
+/// tensor of whole numbers): read, as every comparison reads them.
+impl crate::tensor::Numbers for Traced {
+    fn numbers_into(&self, out: &mut Vec<f64>) {
+        self.value.numbers_into(out);
+    }
+    fn shape_into(&self, shape: &mut Vec<usize>) {
+        self.value.shape_into(shape);
+    }
+}
+
 impl From<f64> for Traced {
     fn from(x: f64) -> Traced {
         Traced::number(x)

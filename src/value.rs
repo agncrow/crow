@@ -348,8 +348,11 @@ pub enum Value {
     /// A WebSocket client's connection (`socket[url]`, written in Crow over
     /// the sys layer), shared by every value that holds it.
     Socket(crow_runtime::sys::Socket),
-    /// Bytes (`use sys`): what a connection reads and writes.
-    Bytes(crow_runtime::sys::Bytes),
+    /// Bytes (`use sys`): what a connection reads and writes, shared by
+    /// every value that holds them, as the compiled program lends them: a
+    /// read of one byte (`sys.byte[b, i]`) had copied them all, twice, and a
+    /// loop over a file's bytes took the square of its length.
+    Bytes(std::sync::Arc<crow_runtime::sys::Bytes>),
     /// A connection `sys.open` made, shared by every value that holds it.
     Stream(crow_runtime::sys::CrowStream),
     /// What a route's handler answers: `text[…]`, `html[…]`, `json[…]`,

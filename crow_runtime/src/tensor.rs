@@ -2273,6 +2273,17 @@ impl<T: Numbers> Numbers for Vec<T> {
     }
 }
 
+/// One a loop lends its body (`for shape in [[2, 3], [3, 2]]`, a matrix's
+/// rows): `z.shape eq shape` there had not built.
+impl<T: Numbers> Numbers for &T {
+    fn numbers_into(&self, out: &mut Vec<f64>) {
+        (**self).numbers_into(out);
+    }
+    fn shape_into(&self, shape: &mut Vec<usize>) {
+        (**self).shape_into(shape);
+    }
+}
+
 /// `a eq b` for two numeric lists held differently (a list built by `push`
 /// against a literal, a list of rows against a matrix).
 pub fn numbers_equal<A: Numbers, B: Numbers>(a: &A, b: &B) -> bool {

@@ -7567,6 +7567,21 @@ impl<'a> Lowerer<'a> {
                 for (i, x) in lowered.into_iter().enumerate() {
                     handed.push(match (params.get(i), x.ty()) {
                         (Some(Ty::Float), Ty::Int) => Expr::Convert { how: Convert::IntToFloat, expr: Box::new(x), ty: Ty::Float },
+                        // (a plain list or a vector where the parameter holds
+                        // items that can fail — another call's, of the one
+                        // version a function taking a function has — is that
+                        // list, each item the success it is, as a record's
+                        // field takes one; it did not build, and a vector's
+                        // numbers met ints as floats: parity 645)
+                        (Some(Ty::List(pe)), Ty::Tensor(..)) if matches!(pe.as_ref(), Ty::Result(_)) => {
+                            let plain = Ty::List(Box::new(pe.payload().clone()));
+                            fallible_items(Expr::Convert { how: Convert::ToList, expr: Box::new(x), ty: plain }, pe)
+                        }
+                        (Some(Ty::List(pe)), Ty::List(e)) if matches!(pe.as_ref(), Ty::Result(_)) && *pe.payload() == *e => fallible_items(x, pe),
+                        (Some(Ty::List(pe)), Ty::List(e)) if matches!(pe.as_ref(), Ty::Result(_)) && *pe.payload() == Ty::Float && *e == Ty::Int => {
+                            let floats = Ty::List(Box::new(Ty::Float));
+                            fallible_items(Expr::Convert { how: Convert::IntsToFloats, expr: Box::new(x), ty: floats }, pe)
+                        }
                         // (a map of ints where the parameter holds floats —
                         // a map of floats handed at another call — is a map of
                         // floats; Rosetta Code, Runtime evaluation/In an

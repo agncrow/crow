@@ -1717,10 +1717,10 @@ pub fn read_column(v: &CrowValue) -> Result<crow_runtime::frame::CrowColumn, Str
     }
 }
 
-/// Bytes, as `sys` reads and writes them.
-pub fn read_bytes(v: &CrowValue) -> Result<crow_runtime::sys::Bytes, String> {
+/// Bytes, as `sys` reads and writes them: read where they lie.
+pub fn read_bytes(v: &CrowValue) -> Result<&crow_runtime::sys::Bytes, String> {
     match &v.value {
-        Value::Bytes(b) => Ok(b.clone()),
+        Value::Bytes(b) => Ok(b),
         _ => Err(format!("expected bytes, got {}", named(v))),
     }
 }
@@ -1728,7 +1728,7 @@ pub fn read_bytes(v: &CrowValue) -> Result<crow_runtime::sys::Bytes, String> {
 /// A list of bytes values, as a connection's chunks are gathered.
 pub fn read_chunks(v: &CrowValue) -> Result<Vec<crow_runtime::sys::Bytes>, String> {
     match &v.value {
-        Value::Array(items) => items.iter().map(read_bytes).collect(),
+        Value::Array(items) => items.iter().map(|i| read_bytes(i).cloned()).collect(),
         _ => Err(format!("expected a list of bytes, got {}", named(v))),
     }
 }
@@ -1743,7 +1743,7 @@ pub fn read_frames(v: &CrowValue) -> Result<Vec<crow_runtime::frame::CrowFrame>,
 }
 
 pub fn write_bytes(b: crow_runtime::sys::Bytes) -> CrowValue {
-    CrowValue::ok(Value::Bytes(b))
+    CrowValue::ok(Value::Bytes(std::sync::Arc::new(b)))
 }
 
 /// A connection `sys.open` made.
@@ -1964,7 +1964,7 @@ macro_rules! read {
     (Texts, $g:expr) => { read_strs(one($g)?)? };
     (Json, $g:expr) => { &*read_json(one($g)?)? };
     (Column, $g:expr) => { &read_column(one($g)?)? };
-    (Bytes, $g:expr) => { &read_bytes(one($g)?)? };
+    (Bytes, $g:expr) => { read_bytes(one($g)?)? };
     (Stream, $g:expr) => { &read_stream(one($g)?)? };
     (Socket, $g:expr) => { &read_socket(one($g)?)? };
     (Mailer, $g:expr) => { &read_mailer(one($g)?)? };
@@ -2102,7 +2102,8 @@ pub fn value_as(kind: Kind, v: &CrowValue) -> Result<CrowValue, String> {
         Kind::Fraction => write_fraction(read_fraction(v)?),
         Kind::Str => CrowValue::ok(Value::Str(read_str(v)?.to_string())),
         Kind::Bool => CrowValue::ok(Value::Bool(read_bool(v)?)),
-        Kind::Bytes => CrowValue::ok(Value::Bytes(read_bytes(v)?)),
+        // (shared, not copied)
+        Kind::Bytes => read_bytes(v).map(|_| CrowValue::ok(v.value.clone()))?,
         Kind::Chunks => CrowValue::ok(Value::Array(std::sync::Arc::new(read_chunks(v)?.into_iter().map(write_bytes).collect()))),
         Kind::Frames => CrowValue::ok(Value::Array(std::sync::Arc::new(read_frames(v)?.into_iter().map(|f| CrowValue::ok(Value::Frame(Box::new(f)))).collect()))),
         Kind::TextMap => CrowValue::ok(Value::map(read_text_map(v)?.into_iter().map(|(k, t)| (k, CrowValue::ok(Value::Str(t)))).collect())),
@@ -4286,6 +4287,27 @@ mod tests {
 
     use super::*;
 
+    /// A value's bytes are read where they lie, and shared by every value
+    /// that holds them: a read of one byte (`sys.byte[b, i]`) copies none,
+    /// where it had copied them all twice. A write copies them only while
+    /// another value holds them.
+    #[test]
+    fn bytes_are_lent_not_copied() {
+        let b = write_bytes(crow_runtime::sys::Bytes(vec![7, 8, 9]));
+        let held = b.clone();
+        let (x, y) = (read_bytes(&b).expect("bytes"), read_bytes(&held).expect("bytes"));
+        assert!(std::ptr::eq(x, y), "one set of bytes, two values");
+        let byte = row("sys.byte").expect("the row");
+        assert_eq!((byte.call)(&[b.clone(), int(1)], "").map(|v| v.plain_int()), Ok(Some(8)));
+        // written where another value holds them: its own copy
+        let set = bytes_rows::set_taken(vec![b, int(0), int(1)], "").expect("written");
+        assert_eq!((read_bytes(&set).expect("bytes").0.clone(), read_bytes(&held).expect("bytes").0.clone()), (vec![1, 8, 9], vec![7, 8, 9]));
+        // and where nothing does, written in place
+        let at = read_bytes(&set).expect("bytes").0.as_ptr();
+        let again = bytes_rows::set_taken(vec![set, int(1), int(2)], "").expect("written");
+        assert_eq!((read_bytes(&again).expect("bytes").0.as_ptr(), read_bytes(&again).expect("bytes").0.clone()), (at, vec![1, 2, 9]));
+    }
+
     /// A row declares the columns of its frame or a provider of them, and
     /// the form that opens a connection says so: the compiler asks the
     /// table and names nothing.
@@ -4918,7 +4940,8 @@ pub mod bytes_rows {
         }
         let first = args.first_mut()?;
         let Value::Bytes(b) = &mut first.value else { return None };
-        Some(std::mem::take(b))
+        // (copied only where another value still holds them)
+        Some(std::sync::Arc::unwrap_or_clone(std::mem::take(b)))
     }
 
     pub fn set_taken(mut args: Vec<CrowValue>, trace: &str) -> Result<CrowValue, String> {

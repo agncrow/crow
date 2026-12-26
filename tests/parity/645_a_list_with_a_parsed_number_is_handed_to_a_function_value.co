@@ -1,0 +1,65 @@
+--- A list holding a whole number read from text is handed to a gradient, and
+--- to a function called through a parameter. Each takes whole numbers of 64
+--- bits, as every function handed as a value does, and the list's items are
+--- held to them one by one, a failed one kept as it is. (Compiled, the list
+--- was handed with its items as they grow, and the program did not build:
+--- E0308.) A plain list handed where another call hands items that can fail
+--- is that list, each item the success it is: compiled it did not build, and
+--- a vector's numbers had met the function's ints as floats, an internal
+--- error interpreted.
+use math
+
+fn f[d, x]
+    return sum[x .* x] * float[d[0]]
+
+d = [int['2'], 3]
+log[grad[f][d, tensor[[1.0, 2.0]]]]
+
+fn first[xs]
+    return xs[0] + 1
+
+fn told[of, xs]
+    return of[xs]
+
+log[told[first, [int['7'], 3]]]
+log[told[first, [int['seven'], 3]].kind]
+
+parsed = []
+for w in split['4 5 6', ' ']
+    parsed = push[parsed, int[w]]
+log[told[first, parsed]]
+log[told[first, [8, 9]]]
+held = [10, 11]
+log[told[first, held], told[first, push[[], 12]]]
+
+fn wide[xs]
+    return xs[0] * 2.0
+
+log[told2[wide, [float['1.5'], 2.0]]]
+log[told2[wide, [2.5, 3]], told2[wide, push[[], 4]]]
+log[told2[wide, some[5]], told2[wide, some[0]].reason]
+
+fn told2[of, xs]
+    return of[xs]
+
+fn some[n]
+    if n eq 0
+        return error['none']
+    return push[[], n * 0.5]
+
+fn told3[of, xs]
+    return of[xs]
+
+fn joined[xs]
+    word = xs[0]
+    return '`word`!'
+
+fn named[n]
+    if n gt 3
+        return error['large']
+    return 't`n`'
+
+log[told3[joined, [named[1], 'b']], told3[joined, ['x', 'y']], told3[joined, [named[4]]].reason]
+
+--- an item past 64 bits is refused where the list is handed
+log[told[first, [int['7'], int['99999999999999999999']]]]

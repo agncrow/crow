@@ -30,4 +30,17 @@ log[asked[four, Sizes[listed['[2, 2]']]]]
 log[width[[[1.0, 2.0, 3.0]]]]
 lost = asked[four, Sizes[listed['two by two']]]
 log[lost.ok, lost.kind]
+
+--- the same with the call written where it is handed on, and a list of sizes
+--- of its own
+fn sizes[t]
+    out = []
+    for w in split[t, ' ']
+        out = push[out, int[w]]
+    return out
+
+log[width[laid[four, sizes['2 2']]]]
+gone = width[laid[four, sizes['2 two']]]
+log[gone.ok, gone.kind]
+
 log[asked[four, Sizes[listed['[4]']]]]

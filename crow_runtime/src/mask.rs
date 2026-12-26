@@ -328,6 +328,22 @@ pub fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     }
 }
 
+/// `same`, of two that hold numbers of two kinds (a map of ints and one of
+/// floats): an int past 64 bits is written in JSON as the text of its
+/// digits (`Int::to_json_value`), and beside a float it is the nearest one,
+/// as everywhere (it had been a text beside a number, equal to none).
+pub fn same_numbers(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    let finite = |v: &J| crate::json::not_finite(v).is_none();
+    match (a, b) {
+        (J::String(_), J::Number(n)) => n.is_f64() && crate::int::Int::of_json(a).is_some_and(|big| Some(big.to_f64()) == n.as_f64()),
+        (J::Number(_), J::String(_)) => same_numbers(b, a),
+        (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_numbers(p, q)),
+        (J::Object(x), J::Object(y)) if finite(a) && finite(b) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same_numbers(v, w))),
+        _ => same(a, b),
+    }
+}
+
 /// A list's mask: each item compared with the value.
 pub fn list<T: AsCell>(items: &[T], cmp: Cmp, value: Cell) -> Result<Vec<bool>, String> {
     items.iter().map(|x| holds(cmp, x.as_cell(), true, value)).collect()

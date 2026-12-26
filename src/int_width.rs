@@ -3170,14 +3170,14 @@ impl<'a> Retype<'a> {
                 self.expr(base);
                 // (a function value applied: its arguments are what it takes,
                 // ints of 64 bits as a function handed as a value takes them
-                // — spec, Numbers That Keep Every Digit — not positions; the
-                // refusal had named a position or a key)
+                // — spec, Numbers That Keep Every Digit — a list's or a map's
+                // items too, not positions; the refusal had named a position
+                // or a key, and a list holding a parsed int, handed to a
+                // gradient or through a function value, did not build)
                 let applied = matches!(base.ty().payload(), Ty::Fn(..));
                 for i in indices.iter_mut() {
                     self.expr(i);
-                    // (a growing int alone, as a position's: a list of items
-                    // nothing typed is no int to narrow)
-                    *i = if applied && matches!(i.ty().payload(), Ty::Big) {
+                    *i = if applied && has_big(&i.ty()) {
                         handed(take(i), crate::table::TakesBig::Refused, crate::ir::Who::HandedArg)
                     } else if applied {
                         take(i)

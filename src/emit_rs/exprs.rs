@@ -1194,7 +1194,9 @@ impl Emitter {
             return None;
         }
         let not = if op == "ne" { "!" } else { "" };
-        Some(format!("({}{{ let _l· = &({}); let _r· = &({}); crow_runtime::mask::same(&crow_runtime::json::ToJson::to_json(_l·), &crow_runtime::json::ToJson::to_json(_r·)) }})", not, l, r))
+        // (two maps of numbers: one past 64 bits is a number still)
+        let of_numbers = if parsed(lt) || parsed(rt) { "" } else { "_numbers" };
+        Some(format!("({}{{ let _l· = &({}); let _r· = &({}); crow_runtime::mask::same{}(&crow_runtime::json::ToJson::to_json(_l·), &crow_runtime::json::ToJson::to_json(_r·)) }})", not, l, r, of_numbers))
     }
 
     /// A parsed value compared (`eq`, `ne`) with a number, text or a bool,
@@ -2988,6 +2990,11 @@ impl Emitter {
                 node @ Expr::Convert { how: Convert::Unwrap, expr: inner, .. } if matches!(self.tt(inner), Ty::Result(_)) => Some((node, inner)),
                 deeper => self.unwrapped_through(deeper),
             },
+            // (and a list converted item by item; parity 645)
+            Expr::ForExpr { var, iter, .. } if crate::ir::converting(var) => match iter.as_ref() {
+                node @ Expr::Convert { how: Convert::Unwrap, expr: inner, .. } if matches!(self.tt(inner), Ty::Result(_)) => Some((node, inner)),
+                deeper => self.unwrapped_through(deeper),
+            },
             _ => None,
         }
     }
@@ -2995,6 +3002,33 @@ impl Emitter {
     /// An argument printed with one of its unwraps read as the payload a
     /// propagation bound (`_prop_0.value.clone()`).
     fn printed_over(&mut self, a: &Expr, node: usize, bound: String) -> String {
+        // (the check of a tensor's rank is a call, printed from a copy of its
+        // arguments, where the unwrap is another node: the payload is bound
+        // to a name, and the check printed over that; a list converted item
+        // by item is walked by that name too)
+        let within = match a {
+            Expr::Call { target: Target::Row(row), args, .. } if std::ptr::eq(*row, crate::table::rank_held()) => args.first(),
+            Expr::ForExpr { var, iter, .. } if crate::ir::converting(var) => Some(iter.as_ref()),
+            _ => None,
+        };
+        if let Some(within) = within {
+            let name = format!("_opened_{}·", self.binop_counter);
+            self.binop_counter += 1;
+            let opened = self.printed_over(within, node, bound);
+            let read = Expr::Local(name.clone(), within.ty());
+            let mut held = a.clone();
+            match &mut held {
+                Expr::Call { args, .. } => {
+                    if let Some(x) = args.first_mut() {
+                        *x = read;
+                    }
+                }
+                Expr::ForExpr { iter, .. } => **iter = read,
+                _ => {}
+            }
+            let printed = self.expr(&held);
+            return format!("{{ let {} = {}; {} }}", name, opened, printed);
+        }
         self.unwrap_as.insert(node, bound);
         let printed = self.expr(a);
         self.unwrap_as.remove(&node);
@@ -3308,16 +3342,19 @@ impl Emitter {
                 // a tensor beside a number is its mask (a matrix's rows of
                 // truths), a constant of the tape, as it is untraced
                 if l_t != r_t {
-                    let (t, n, tt) = if l_t { (l, r, lt) } else { (r, l, rt) };
+                    let tt = if l_t { lt } else { rt };
                     let each = if l_t { format!("_v· {} _s·", sign) } else { format!("_s· {} _v·", sign) };
                     let mask = tt.mask_of();
                     let depth = mask.truths_depth();
-                    let body = format!("let _s· = ({}).as_number().unwrap_or(f64::NAN); let _t· = &({}).value; let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| {}).collect();", n, t, each);
-                    let s = if depth >= 2 {
-                        format!("{{ {} crow_runtime::mask::shaped::<{}>(_f·, _t·.shape()) }}", body, Self::truths_type(depth))
-                    } else {
-                        format!("{{ {} _f· }}", body)
-                    };
+                    // (both read in a match's head, where a value made there —
+                    // `abs[x] gt 1.0`, a call's answer — lives to its end: a
+                    // `let` had dropped it, and the program did not build)
+                    let body = format!("let _f·: Vec<bool> = _t·.to_vec().iter().map(|&_v·| {}).collect();", each);
+                    let answer = if depth >= 2 { format!("crow_runtime::mask::shaped::<{}>(_f·, _t·.shape())", Self::truths_type(depth)) } else { "_f·".to_string() };
+                    let tensor = |v: &str| format!("&({}).value", v);
+                    let number = |v: &str| format!("({}).as_number().unwrap_or(f64::NAN)", v);
+                    let (head, names) = if l_t { (format!("{}, {}", tensor(l), number(r)), "_t·, _s·") } else { (format!("{}, {}", number(l), tensor(r)), "_s·, _t·") };
+                    let s = format!("(match ({}) {{ ({}) => {{ {} {} }} }})", head, names, body, answer);
                     return (s, mask);
                 }
                 return (format!("(({}).as_number().unwrap_or(f64::NAN) {} ({}).as_number().unwrap_or(f64::NAN))", l, sign, r), Ty::Bool);

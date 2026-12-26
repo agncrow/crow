@@ -39,3 +39,10 @@ floats = map[a = 1.0]
 past = map[a = 2 ^ 70]
 log[whole eq floats, floats eq whole, whole ne floats, past eq whole]
 log[push[[], whole] eq push[[], floats]]
+
+--- maps of ints past 64 bits compare to the last digit
+more = map[a = 2 ^ 70 + 1]
+log[past eq map[a = 2 ^ 70], past eq more, past ne more, map[1 = 2 ^ 70] eq map[1 = 5]]
+log[[past] eq [past], [past] eq [whole], [past] eq [more]]
+near = map[a = 1180591620717411303424.0]
+log[past eq near, near eq past, past ne near, more eq near, past eq map[a = 1.5]]
