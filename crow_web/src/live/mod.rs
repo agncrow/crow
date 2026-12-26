@@ -47,6 +47,11 @@ enum LiveAction {
     Polled(Option<(usize, Result<serde_json::Value, String>)>),
     /// A later[] background fn finished — apply its state writes.
     LaterDelta(LaterDone),
+    /// The socket closed, or a tab asked whether it is there said nothing.
+    Gone,
+    /// Another socket brought this session's token: its tab is asked to
+    /// answer, or, its own socket closed, the session is handed over.
+    Asked,
     /// The serve[…, refresh = N] interval fired — re-render this session.
     RefreshTick,
     /// A background recompute landed, or another session wrote a table
@@ -1472,7 +1477,15 @@ impl Offers {
 #[derive(Default)]
 struct PendingSessions {
     parked: std::sync::Mutex<HashMap<String, Parked>>,
+    /// the sessions a socket holds, by the token their tab comes back with
+    /// (and the one it came with last, which it still has until the new one
+    /// reaches it: `true`)
+    held: std::sync::Mutex<HashMap<String, (std::sync::Arc<Attached>, bool)>>,
 }
+
+/// A handler at work: its name, the number of the click it answers, and its
+/// task.
+type Running = (String, Option<u64>, tokio::task::JoinHandle<CrowLiveState>);
 
 /// A session waiting for a socket: a page's, until its socket opens; or one
 /// whose socket closed, until its tab comes back.
@@ -1486,6 +1499,96 @@ struct Parked {
     /// a session that had a page before: its tab shows an old render, so it
     /// is sent its render when it comes back
     resumed: bool,
+    /// its facts moved after that render, its socket closed by then: it is
+    /// rendered anew before it is sent
+    behind: bool,
+    /// where its `later` runs and its uploads land
+    later: Option<tokio::sync::mpsc::UnboundedReceiver<LaterDone>>,
+    /// a session handed from its closed socket to its tab's next one: the
+    /// handler at work, and the events that wait for it
+    running: Option<Running>,
+    queue: std::collections::VecDeque<String>,
+    /// the token its tab came with, where the new one may not have reached
+    /// it: the socket closed at once, the page having said nothing
+    earlier: Option<String>,
+}
+
+impl Parked {
+    /// A session as its render left it, waiting so long.
+    fn new(wait: std::time::Duration, state: CrowLiveState, vnode: CrowVNode, head: Head, offers: Offers) -> Parked {
+        let until = std::time::Instant::now() + wait;
+        Parked { until, state, vnode, head, offers, resumed: false, behind: false, later: None, running: None, queue: Default::default(), earlier: None }
+    }
+}
+
+/// A socket's session, as another socket that brings its token sees it.
+#[derive(Default)]
+struct Attached {
+    /// OPEN or CLOSED, once the page's loop has begun
+    stage: std::sync::atomic::AtomicU8,
+    /// another socket brought its token
+    asked: tokio::sync::Notify,
+    /// …and waits to be handed the session: BY_TOKEN or BY_EARLIER
+    wanted: std::sync::atomic::AtomicU8,
+    /// how often the session was kept from another socket: its tab answered
+    kept: std::sync::atomic::AtomicU64,
+}
+
+/// The page's loop runs, its socket open.
+const OPEN: u8 = 1;
+/// The socket closed, and what the page asked for before is being done.
+const CLOSED: u8 = 2;
+/// Asked for with the token its tab was last given.
+const BY_TOKEN: u8 = 1;
+/// Asked for with the token its tab came with.
+const BY_EARLIER: u8 = 2;
+
+/// The tokens a session is known by while a socket has it, let go as the
+/// socket's task ends — the session waits for its tab by then.
+struct Holding {
+    sessions: std::sync::Arc<PendingSessions>,
+    tokens: Vec<String>,
+    held: std::sync::Arc<Attached>,
+}
+
+impl Holding {
+    fn new(sessions: &std::sync::Arc<PendingSessions>) -> Holding {
+        Holding { sessions: sessions.clone(), tokens: Vec::new(), held: std::sync::Arc::default() }
+    }
+
+    fn under(&mut self, token: &str, earlier: bool) {
+        crow_runtime::lock(&self.sessions.held).insert(token.to_string(), (self.held.clone(), earlier));
+        self.tokens.push(token.to_string());
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        let mut held = crow_runtime::lock(&self.sessions.held);
+        // (the tab's next socket may have it under the same token by now)
+        for token in &self.tokens {
+            if held.get(token).is_some_and(|(by, _)| std::sync::Arc::ptr_eq(by, &self.held)) {
+                held.remove(token);
+            }
+        }
+    }
+}
+
+/// Send the page a message, while its socket is open. One that cannot be sent
+/// says the socket is gone, and so does one the page takes nothing of while
+/// another socket asks for the session.
+async fn tell(socket: &mut axum::extract::ws::WebSocket, gone: &mut bool, held: &Attached, msg: &serde_json::Value) {
+    if *gone {
+        return;
+    }
+    let send = futures_util::SinkExt::send(socket, axum::extract::ws::Message::Text(msg.to_string().into()));
+    *gone = tokio::select! {
+        sent = send => sent.is_err(),
+        _ = async {
+            held.asked.notified().await;
+            tokio::time::sleep(PendingSessions::SILENCE * 5).await;
+        } => true,
+    };
 }
 
 /// A fresh token: 128 random bits, the credential a tab resumes with.
@@ -1500,15 +1603,20 @@ impl PendingSessions {
     const GRACE: std::time::Duration = std::time::Duration::from_secs(600);
     /// At most this many sessions wait at once; the soonest to expire give way.
     const MAX: usize = 1000;
+    /// How long a tab asked whether it is still there has to answer.
+    const SILENCE: std::time::Duration = std::time::Duration::from_secs(2);
+    /// A socket that closed this soon, its page having said nothing, may not
+    /// have brought the page its new token.
+    const UNSURE: std::time::Duration = std::time::Duration::from_secs(10);
 
+    /// A page's session, rendered and waiting for its socket.
     fn park(&self, state: CrowLiveState, vnode: CrowVNode, head: Head, offers: Offers) -> String {
         let token = new_token();
-        self.park_as(token.clone(), state, vnode, head, offers, Self::WAIT, false);
+        self.park_as(token.clone(), Parked::new(Self::WAIT, state, vnode, head, offers));
         token
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn park_as(&self, token: String, state: CrowLiveState, vnode: CrowVNode, head: Head, offers: Offers, wait: std::time::Duration, resumed: bool) {
+    fn park_as(&self, token: String, session: Parked) {
         let now = std::time::Instant::now();
         let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
         parked.retain(|_, p| p.until > now);
@@ -1519,15 +1627,64 @@ impl PendingSessions {
                 None => break,
             }
         }
-        parked.insert(token, Parked { until: now + wait, state, vnode, head, offers, resumed });
+        parked.insert(token, session);
     }
 
     /// Take a waiting session by its token — once: a token is good once.
-    fn claim(&self, token: &str) -> Option<(CrowLiveState, CrowVNode, Head, Offers, bool)> {
+    fn claim(&self, token: &str) -> Option<Parked> {
         let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
-        match parked.remove(token) {
-            Some(p) if p.until > std::time::Instant::now() => Some((p.state, p.vnode, p.head, p.offers, p.resumed)),
-            _ => None,
+        let session = match parked.remove(token) {
+            Some(p) => p,
+            None => {
+                let under = parked.iter().find(|(_, p)| p.earlier.as_deref() == Some(token)).map(|(k, _)| k.clone())?;
+                parked.remove(&under)?
+            }
+        };
+        (session.until > std::time::Instant::now()).then_some(session)
+    }
+
+    /// The session a tab comes back to with its token. The socket the tab had
+    /// before may still have it: closed, with a handler at work, it hands the
+    /// session over as it stands; still open, it asks whether its tab is
+    /// there — a connection lost without a word (a phone that changed
+    /// networks) says nothing, and a tab that answers keeps its session, the
+    /// token having come with a copy of the tab.
+    async fn returned(self: &std::sync::Arc<Self>, token: &str) -> Option<(Parked, Holding)> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let by = std::time::Instant::now() + Self::WAIT;
+        let mut kept: Option<u64> = None;
+        let mut open_since: Option<std::time::Instant> = None;
+        loop {
+            let (held, earlier) = {
+                let mut holding = Holding::new(self);
+                let mut all = crow_runtime::lock(&self.held);
+                if let Some(session) = self.claim(token) {
+                    all.insert(token.to_string(), (holding.held.clone(), true));
+                    drop(all);
+                    holding.tokens.push(token.to_string());
+                    return Some((session, holding));
+                }
+                all.get(token).cloned()?
+            };
+            let now = std::time::Instant::now();
+            let (stage, times) = (held.stage.load(SeqCst), held.kept.load(SeqCst));
+            if *kept.get_or_insert(times) != times || (now >= by && stage != CLOSED) {
+                return None;
+            }
+            match stage {
+                // (it answers at once, and only to one that waits: the
+                // handler it hands over is never left with nobody)
+                CLOSED => {
+                    held.wanted.store(if earlier { BY_EARLIER } else { BY_TOKEN }, SeqCst);
+                    held.asked.notify_one();
+                }
+                OPEN if !earlier => held.asked.notify_one(),
+                // its tab was given another token since: this is a copy's,
+                // unless the socket closed and its loop has yet to see it
+                OPEN if now.duration_since(*open_since.get_or_insert(now)) > std::time::Duration::from_millis(200) => return None,
+                _ => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 }
@@ -4400,72 +4557,76 @@ where
                         // Otherwise — a reconnect, a restarted server — a fresh
                         // session, whose render is sent at once: the page never
                         // keeps showing what the server no longer holds.
-                        let claimed = tab_token.as_deref().and_then(|t| p2.claim(t))
-                            .or_else(|| page_token.as_deref().and_then(|t| p2.claim(t)));
+                        let opened = std::time::Instant::now();
+                        let back = match tab_token.as_deref() {
+                            Some(t) => p2.returned(t).await,
+                            None => None,
+                        };
+                        let came_back = back.is_some();
+                        let claimed = back.or_else(|| page_token.as_deref().and_then(|t| p2.claim(t)).map(|p| (p, Holding::new(&p2))));
                         // a restarted program: the tab's session may have been
                         // kept (a kept copy is read once; a session still held
                         // here makes it stale — it had been forgotten before
                         // it was read, and no kept session came back)
-                        let claimed = match claimed {
-                            Some(c) => {
+                        let (c, mut holding) = match claimed {
+                            // a session its tab comes back to is sent its
+                            // render: the tab shows an old one
+                            Some((c, holding)) => {
                                 if let Some(t) = tab_token.as_deref() {
                                     forget_kept(t);
                                 }
-                                Some(c)
+                                (c, holding)
                             }
-                            None => match tab_token.as_deref().and_then(|t| kept_session(t, &s2)) {
-                                Some(mut state) => {
-                                    state.next_tick();
-                                    let r = r2.clone();
-                                    let rendered = tokio::task::spawn_blocking(move || {
-                                        let (vnode, head, offers) = served_render(&state, &*r);
-                                        (state, vnode, head, offers)
-                                    })
-                                    .await;
-                                    let Ok((state, vnode, head, offers)) = rendered else { return };
-                                    Some((state, vnode, head, offers, true))
-                                }
-                                None => None,
-                            },
-                        };
-                        let (mut state, mut last_vnode, mut last_head, mut last_offers, mut send_first) =
-                            match claimed {
-                                // a session its tab comes back to is sent its
-                                // render: the tab shows an old one
-                                Some((state, vnode, head, offers, resumed)) => (state, vnode, head, offers, resumed),
-                                None => {
-                                    let mut state = start_session(&s2);
-                                    if let Some((record, sid)) = signed {
-                                        state.set_reader(record, sid);
+                            None => {
+                                let kept = tab_token.as_deref().and_then(|t| kept_session(t, &s2));
+                                let fresh = kept.is_none();
+                                let mut state = match kept {
+                                    Some(state) => state,
+                                    None => {
+                                        let mut state = start_session(&s2);
+                                        if let Some((record, sid)) = signed {
+                                            state.set_reader(record, sid);
+                                        }
+                                        // a fresh session starts from its address
+                                        // (one its page could not show was a 404)
+                                        let _ = u2.read_into(&mut state, &address_path, &address_query);
+                                        fetch_sources(&mut state, &mut Vec::new()).await;
+                                        state
                                     }
-                                    // a fresh session starts from its address
-                                    // (one its page could not show was a 404)
-                                    let _ = u2.read_into(&mut state, &address_path, &address_query);
-                                    fetch_sources(&mut state, &mut Vec::new()).await;
-                                    state.next_tick();
-                                    let r = r2.clone();
-                                    let (h, o) = (h2.clone(), o2.clone());
-                                    let rendered = tokio::task::spawn_blocking(move || {
-                                        let state = run_init(state, o.as_deref(), &*h);
-                                        let (vnode, head, offers) = served_render(&state, &*r);
-                                        (state, vnode, head, offers)
-                                    })
-                                    .await;
-                                    let Ok((state, vnode, head, offers)) = rendered else { return };
-                                    (state, vnode, head, offers, true)
-                                }
-                            };
-                        // a sign-in signed out while the tab was away is gone:
-                        // the tab is drawn again as nobody's
+                                };
+                                state.next_tick();
+                                let r = r2.clone();
+                                let (h, o) = (h2.clone(), o2.clone());
+                                let rendered = tokio::task::spawn_blocking(move || {
+                                    let state = if fresh { run_init(state, o.as_deref(), &*h) } else { state };
+                                    let (vnode, head, offers) = served_render(&state, &*r);
+                                    (state, vnode, head, offers)
+                                })
+                                .await;
+                                let Ok((state, vnode, head, offers)) = rendered else { return };
+                                (Parked { resumed: true, ..Parked::new(PendingSessions::WAIT, state, vnode, head, offers) }, Holding::new(&p2))
+                            }
+                        };
+                        let Parked { mut state, vnode: mut last_vnode, head: mut last_head, offers: mut last_offers, resumed: mut send_first, mut behind, later, mut running, mut queue, .. } = c;
+                        // What the last two renders the page received offered:
+                        // a click may cross the render that removed its button.
+                        let mut offers_before = Offers::default();
                         // a drawn renderer: the tree is kept from here on, and the
                         // page it is first sent is a render it was kept from
                         if drawn {
                             state.drawn.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        if state.drop_ended_sign_in() || (drawn && state.drawn_tree.lock().unwrap_or_else(|p| p.into_inner()).is_none()) {
+                        // a sign-in signed out while the tab was away is gone:
+                        // the tab is drawn again as nobody's — and as its facts
+                        // are now, where they moved with its socket closed
+                        if state.drop_ended_sign_in() | std::mem::take(&mut behind) || (drawn && state.drawn_tree.lock().unwrap_or_else(|p| p.into_inner()).is_none()) {
                             let r = r2.clone();
+                            let busy = running.as_ref().map(|(h, _, _)| h.clone());
                             let rendered = tokio::task::spawn_blocking(move || {
-                                let (vnode, head, offers) = served_render(&state, &*r);
+                                let (mut vnode, head, offers) = served_render(&state, &*r);
+                                if let Some(h) = &busy {
+                                    vnode = mark_running(vnode, h);
+                                }
                                 (state, vnode, head, offers)
                             })
                             .await;
@@ -4473,11 +4634,19 @@ where
                             state = s;
                             last_vnode = vnode;
                             last_head = head;
-                            last_offers = offers;
+                            offers_before = std::mem::replace(&mut last_offers, offers);
                             send_first = true;
                         }
-                        let (later_tx, mut later_rx) = tokio::sync::mpsc::unbounded_channel::<LaterDone>();
-                        state.later_tx = Some(later_tx);
+                        // where its `later` runs land: a session that comes
+                        // back has what landed while its tab was away
+                        let mut later_rx = match later {
+                            Some(rx) => rx,
+                            None => {
+                                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<LaterDone>();
+                                state.later_tx = Some(tx);
+                                rx
+                            }
+                        };
                         // what wakes this loop: a recompute landing, another
                         // session writing a table this page reads
                         let session = match state.handle.clone() {
@@ -4490,6 +4659,9 @@ where
                                 match h { Some(h) => h, None => return }
                             }
                         };
+                        // its socket closed: what the page sent before it did is
+                        // still done, and then the session waits for its tab
+                        let mut gone = false;
                         // the bindings' values a drawn renderer was last sent
                         let mut drawn_sent: HashMap<u32, serde_json::Value> = HashMap::new();
                         // what a drawn renderer holds of the page
@@ -4504,24 +4676,20 @@ where
                             } else {
                                 serde_json::json!({ "type": "html", "html": last_vnode.to_html(), "head": head_message(&last_head) })
                             };
-                            if futures_util::SinkExt::send(&mut socket, Message::Text(payload.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
+                            tell(&mut socket, &mut gone, &holding.held, &payload).await;
                         }
                         // the token the tab resumes with: good once, replaced at
                         // every connect, sent only over this socket
                         let resume = new_token();
+                        holding.under(&resume, false);
                         let hello = serde_json::json!({ "type": "session", "token": resume });
-                        if futures_util::SinkExt::send(&mut socket, Message::Text(hello.to_string().into())).await.is_err() {
-                            return;
-                        }
-                        // a sign-in made just before the socket closed is handed on
-                        if let Some(msg) = sign_message(&mut state, &sign_path) {
-                            if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into())).await.is_err() {
-                                return;
+                        tell(&mut socket, &mut gone, &holding.held, &hello).await;
+                        // a sign-in made, and files handed over, as the last
+                        // socket closed are the tab's now
+                        if !gone {
+                            let sign = sign_message(&mut state, &sign_path);
+                            for msg in sign.into_iter().chain(download_messages(&mut state, &download_path)) {
+                                tell(&mut socket, &mut gone, &holding.held, &msg).await;
                             }
                         }
                         keep_session(&resume, &state);
@@ -4531,14 +4699,9 @@ where
                         if !u2.is_empty() {
                             let (address, msg) = u2.message(&state);
                             sent_address = address;
-                            if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into())).await.is_err() {
-                                return;
-                            }
+                            tell(&mut socket, &mut gone, &holding.held, &msg).await;
                         }
-                        // What the last two renders the page received offered:
-                        // a click may cross the render that removed its button.
                         let mut offers = std::mem::take(&mut last_offers);
-                        let mut offers_before = Offers::default();
 
                         // Each polled source is asked its own seconds apart, a
                         // second at least (one tick shared at the shortest had
@@ -4570,17 +4733,26 @@ where
                         // handler runs off this loop on its working copy while
                         // the page stays live, and holds the queue until it ends
                         let session_id = state.session_id;
-                        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+                        // (a session handed over brings both, their clicks
+                        // numbered by a page that is gone)
+                        for text in queue.iter_mut() {
+                            if let Ok(serde_json::Value::Object(mut event)) = serde_json::from_str::<serde_json::Value>(text) {
+                                event.remove("seq");
+                                *text = serde_json::Value::Object(event).to_string();
+                            }
+                        }
+                        if let Some((_, seq, _)) = running.as_mut() {
+                            *seq = None;
+                        }
                         // the next render goes as the whole page (the page asked)
                         let mut whole_page = false;
-                        let mut running: Option<(String, Option<u64>, tokio::task::JoinHandle<CrowLiveState>)> = None;
                         let mut acks: Vec<u64> = Vec::new();
                         // crow dev's word for the pages: a refusal standing
                         // now is shown to a page that opens meanwhile; a later
                         // word goes to every page as it comes
                         let mut dev_seen = match dev_note_now() {
                             (seen, Some(note)) if note.get("error").is_some() => {
-                                let _ = futures_util::SinkExt::send(&mut socket, Message::Text(note.to_string().into())).await;
+                                tell(&mut socket, &mut gone, &holding.held, &note).await;
                                 seen
                             }
                             (seen, _) => seen,
@@ -4591,19 +4763,41 @@ where
                         let mut dev_events: Vec<String> = Vec::new();
                         if dev_token().is_some() {
                             let first = dev_panel(&state.facts_map(), &mut dev_facts, Vec::new(), 0.0, 0);
-                            let _ = futures_util::SinkExt::send(&mut socket, Message::Text(first.to_string().into())).await;
+                            tell(&mut socket, &mut gone, &holding.held, &first).await;
                         }
+                        // the page has said something, so it has its token
+                        let mut heard = false;
+                        // the tab may still have the token it came with: this
+                        // socket brought it a new one and closed at once
+                        let unsure = |heard: bool| came_back && !heard && opened.elapsed() < PendingSessions::UNSURE;
+                        // by when its tab answers, asked whether it is there
+                        let mut silent_by: Option<tokio::time::Instant> = None;
+                        let answers = |m: &Message| matches!(m, Message::Pong(_));
 
                         loop {
+                            holding.held.stage.store(if gone { CLOSED } else { OPEN }, std::sync::atomic::Ordering::SeqCst);
+                            // the socket closed: what the page asked for before is
+                            // done, and then the session waits for its tab
+                            if gone && running.is_none() && queue.is_empty() {
+                                break;
+                            }
                             let next_poll = due.iter().filter(|(_, out)| !out).map(|(at, _)| *at).min();
                             let action = tokio::select! {
-                                msg = futures_util::StreamExt::next(&mut socket) => {
+                                msg = futures_util::StreamExt::next(&mut socket), if !gone => {
                                     match msg {
                                         Some(Ok(m)) => LiveAction::Message(m),
-                                        _ => break,
+                                        _ => LiveAction::Gone,
                                     }
                                 }
-                                _ = tokio::time::sleep_until(next_poll.unwrap_or_else(tokio::time::Instant::now)), if next_poll.is_some() => LiveAction::PollTick,
+                                _ = holding.held.asked.notified(), if gone || silent_by.is_none() => LiveAction::Asked,
+                                _ = tokio::time::sleep_until(silent_by.unwrap_or_else(tokio::time::Instant::now)), if silent_by.is_some() && !gone => {
+                                    // (this loop, kept busy, may have the answer waiting)
+                                    match futures_util::FutureExt::now_or_never(futures_util::StreamExt::next(&mut socket)) {
+                                        Some(Some(Ok(m))) => LiveAction::Message(m),
+                                        _ => LiveAction::Gone,
+                                    }
+                                }
+                                _ = tokio::time::sleep_until(next_poll.unwrap_or_else(tokio::time::Instant::now)), if next_poll.is_some() && !gone => LiveAction::PollTick,
                                 Some(got) = asked.join_next() => LiveAction::Polled(got.ok()),
                                 delta = later_rx.recv() => {
                                     match delta {
@@ -4624,8 +4818,8 @@ where
                             if let (seen, Some(note)) = dev_note_now() {
                                 let fresh = seen > dev_seen;
                                 dev_seen = seen;
-                                if fresh && futures_util::SinkExt::send(&mut socket, Message::Text(note.to_string().into())).await.is_err() {
-                                    break;
+                                if fresh {
+                                    tell(&mut socket, &mut gone, &holding.held, &note).await;
                                 }
                             }
 
@@ -4634,21 +4828,23 @@ where
                             // a click's render is not a tick, so it recomputes only
                             // the derivations whose inputs the click moved.
                             let mut tick = false;
-                            let mut closed = false;
+                            let mut answered = matches!(&action, LiveAction::Message(m) if answers(m));
 
                             match action {
                                 LiveAction::Message(Message::Text(text)) => {
+                                    heard = true;
                                     let mut texts = vec![text.to_string()];
                                     // Input that queued while the last render ran is
                                     // taken now: a slider drag is a burst of events.
                                     loop {
                                         match futures_util::FutureExt::now_or_never(futures_util::StreamExt::next(&mut socket)) {
                                             Some(Some(Ok(Message::Text(more)))) => texts.push(more.to_string()),
-                                            Some(Some(Ok(Message::Close(_)))) | Some(Some(Err(_))) | Some(None) => {
-                                                closed = true;
+                                            // (closed: what came before it is done)
+                                            Some(Some(Err(_))) | Some(None) => {
+                                                gone = true;
                                                 break;
                                             }
-                                            Some(Some(Ok(_))) => {}
+                                            Some(Some(Ok(m))) => answered |= answers(&m),
                                             None => break,
                                         }
                                     }
@@ -4669,6 +4865,19 @@ where
                                         }
                                         queue.push_back(text);
                                     }
+                                }
+                                LiveAction::Gone => gone = true,
+                                LiveAction::Asked if gone => match holding.held.wanted.swap(0, std::sync::atomic::Ordering::SeqCst) {
+                                    // its tab is back, and takes it as it stands
+                                    BY_TOKEN => break,
+                                    BY_EARLIER if unsure(heard) => break,
+                                    0 => {}
+                                    _ => { holding.held.kept.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+                                },
+                                LiveAction::Asked => {
+                                    silent_by = Some(tokio::time::Instant::now() + PendingSessions::SILENCE);
+                                    let ping = futures_util::SinkExt::send(&mut socket, Message::Ping(Vec::new().into()));
+                                    gone = !matches!(tokio::time::timeout(PendingSessions::SILENCE, ping).await, Ok(Ok(())));
                                 }
                                 LiveAction::PollTick => {
                                     let now = tokio::time::Instant::now();
@@ -4732,10 +4941,9 @@ where
                                 }
                                 _ => {}
                             }
-                            if closed {
-                                break;
+                            if answered && silent_by.take().is_some() {
+                                holding.held.kept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }
-
                             // messages the events below hand the page (an upload's ticket)
                             let mut outgoing: Vec<serde_json::Value> = Vec::new();
                             // The next events, one at a time: bound inputs land at
@@ -4860,43 +5068,30 @@ where
                                 render = true;
                             }
 
-                            // an upload's ticket, for the page to send its file by
-                            let mut gone = false;
-                            for msg in outgoing {
-                                if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into())).await.is_err() {
-                                    gone = true;
-                                    break;
-                                }
-                            }
+                            // nobody to send it to: the tab is sent the page when
+                            // it comes back
                             if gone {
-                                break;
+                                behind |= render;
+                                continue;
+                            }
+                            // an upload's ticket, for the page to send its file by
+                            for msg in outgoing {
+                                tell(&mut socket, &mut gone, &holding.held, &msg).await;
                             }
                             // a commit signed the reader in or out: the page
                             // trades a ticket for its cookie
                             if let Some(msg) = sign_message(&mut state, &sign_path) {
-                                if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into())).await.is_err() {
-                                    break;
-                                }
+                                tell(&mut socket, &mut gone, &holding.held, &msg).await;
                             }
                             // files a commit handed the reader: the page fetches each
-                            let mut gone = false;
                             for msg in download_messages(&mut state, &download_path) {
-                                if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into())).await.is_err() {
-                                    gone = true;
-                                    break;
-                                }
-                            }
-                            if gone {
-                                break;
+                                tell(&mut socket, &mut gone, &holding.held, &msg).await;
                             }
                             if !render {
                                 if !acks.is_empty() {
                                     let n = acks.iter().copied().max().unwrap_or(0);
                                     acks.clear();
-                                    let msg = serde_json::json!({ "type": "ack", "ack": n });
-                                    if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into())).await.is_err() {
-                                        break;
-                                    }
+                                    tell(&mut socket, &mut gone, &holding.held, &serde_json::json!({ "type": "ack", "ack": n })).await;
                                 }
                                 continue;
                             }
@@ -5024,12 +5219,7 @@ where
                             let render_ms = render_began.elapsed().as_secs_f64() * 1000.0;
                             let sent = payload.as_ref().map_or(0, |m| m.to_string().len());
                             if let Some(msg) = payload {
-                                if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                                tell(&mut socket, &mut gone, &holding.held, &msg).await;
                             }
                             // the dev panel's word on this render
                             if dev_token().is_some() {
@@ -5046,35 +5236,34 @@ where
                                     word["panel"]["values"] = serde_json::json!(n);
                                 }
                                 word["panel"]["view_ms"] = serde_json::json!((state.render_ms * 10.0).round() / 10.0);
-                                if futures_util::SinkExt::send(&mut socket, Message::Text(word.to_string().into())).await.is_err() {
-                                    break;
-                                }
+                                tell(&mut socket, &mut gone, &holding.held, &word).await;
                             }
                             if !u2.is_empty() {
                                 let (address, msg) = u2.message(&state);
                                 if address != sent_address {
-                                    if futures_util::SinkExt::send(&mut socket, Message::Text(msg.to_string().into())).await.is_err() {
-                                        break;
-                                    }
+                                    tell(&mut socket, &mut gone, &holding.held, &msg).await;
                                     sent_address = address;
                                 }
                             }
                         }
-                        // the socket closed: a handler still running lands first,
-                        // then the session waits for its tab to come back
-                        if let Some((handler, _, job)) = running {
-                            if let Ok(copy) = job.await {
-                                if let Some(stopped) = state.commit(copy) {
-                                    eprintln!("crow live: {}", stopped.logged());
+                        // a session lost to a panicking render has nothing to
+                        // keep (its handler still at work lands all the same)
+                        if state.session_id != session_id || session_id == 0 {
+                            if let Some((handler, _, job)) = running {
+                                if let Ok(copy) = job.await {
+                                    if let Some(stopped) = state.commit(copy) {
+                                        eprintln!("crow live: {}", stopped.logged());
+                                    }
                                 }
+                                later_registry().lock().unwrap_or_else(|p| p.into_inner()).remove(&format!("{}:{}", session_id, handler));
                             }
-                            later_registry().lock().unwrap_or_else(|p| p.into_inner()).remove(&format!("{}:{}", session_id, handler));
+                            return;
                         }
-                        // a session lost to a panicking render has nothing to keep
-                        if state.session_id == session_id && session_id != 0 {
-                            keep_session(&resume, &state);
-                            p2.park_as(resume, state, last_vnode, last_head, offers, PendingSessions::GRACE, true);
-                        }
+                        keep_session(&resume, &state);
+                        let earlier = tab_token.filter(|_| unsure(heard));
+                        let waiting = Parked::new(PendingSessions::GRACE, state, last_vnode, last_head, offers);
+                        p2.park_as(resume, Parked { resumed: true, behind, later: Some(later_rx), running, queue, earlier, ..waiting });
+                        drop(holding);
                     })
                     .into_response()
                 }
@@ -5527,11 +5716,11 @@ mod tests {
         let head = Head { title: Some("Four".to_string()), metas: Vec::new() };
         let token = pending.park(state, CrowVNode::text("four"), head.clone(), Offers::default());
         assert_eq!(token.len(), 32, "a random token: {}", token);
-        let (claimed, vnode, held, _, resumed) = pending.claim(&token).expect("the page's socket claims its session");
-        assert_eq!(claimed.get_i64("n", 0), 4);
-        assert_eq!(vnode.to_html(), "four");
-        assert_eq!(held, head, "and the head its render placed");
-        assert!(!resumed, "a page's own session: its page already shows the render");
+        let claimed = pending.claim(&token).expect("the page's socket claims its session");
+        assert_eq!(claimed.state.get_i64("n", 0), 4);
+        assert_eq!(claimed.vnode.to_html(), "four");
+        assert_eq!(claimed.head, head, "and the head its render placed");
+        assert!(!claimed.resumed, "a page's own session: its page already shows the render");
         assert!(pending.claim(&token).is_none(), "a token claims once");
         assert!(pending.claim("not-a-token").is_none());
     }
@@ -5593,12 +5782,13 @@ mod tests {
         let pending = PendingSessions::default();
         let mut state = CrowLiveState::new();
         state.set("n", serde_json::json!(9));
-        pending.park_as("tabtoken".to_string(), state, CrowVNode::text("nine"), Head::default(), Offers::default(), PendingSessions::GRACE, true);
-        let (back, _, _, _, resumed) = pending.claim("tabtoken").expect("the tab resumes its session");
-        assert_eq!(back.get_i64("n", 0), 9, "the same facts");
-        assert!(resumed, "a resumed session is sent its render");
+        let waiting = |state: CrowLiveState, wait: std::time::Duration| Parked { resumed: true, ..Parked::new(wait, state, CrowVNode::text("nine"), Head::default(), Offers::default()) };
+        pending.park_as("tabtoken".to_string(), waiting(state, PendingSessions::GRACE));
+        let back = pending.claim("tabtoken").expect("the tab resumes its session");
+        assert_eq!(back.state.get_i64("n", 0), 9, "the same facts");
+        assert!(back.resumed, "a resumed session is sent its render");
         assert!(pending.claim("tabtoken").is_none(), "the token is good once");
-        pending.park_as("gone".to_string(), CrowLiveState::new(), CrowVNode::text(""), Head::default(), Offers::default(), std::time::Duration::from_millis(0), true);
+        pending.park_as("gone".to_string(), waiting(CrowLiveState::new(), std::time::Duration::ZERO));
         assert!(pending.claim("gone").is_none(), "a session past its wait is gone");
     }
 
@@ -5740,6 +5930,13 @@ mod tests {
 
         fn send(&mut self, event: &str) {
             self.ws.send(tungstenite::Message::Text(event.to_string().into())).unwrap();
+        }
+
+        /// Close the socket as a page that goes does, answering its token.
+        fn close(mut self) -> String {
+            let _ = self.ws.close(None);
+            let _ = self.ws.flush();
+            self.token
         }
 
         /// The next message `wanted` answers yes to, within ten seconds.
@@ -5972,6 +6169,126 @@ mod tests {
             let mut stale = open(&format!("?t={}", token));
             let (fresh, _) = hello(&mut stale);
             assert!(fresh.contains("n=0"), "a used token starts fresh: {}", fresh);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A page whose work outlasts a reload: a slow click, a quick one, and one
+    /// that schedules a slow run for later.
+    fn away_router() -> axum::Router {
+        let mut initial = CrowLiveState::new();
+        for fact in ["n", "slow", "late"] {
+            initial.set(fact, serde_json::json!(0));
+        }
+        let render = |s: &CrowLiveState| {
+            CrowVNode::div(vec![
+                CrowVNode::p(vec![CrowVNode::text(&format!("n={} slow={} late={}", s.get_i64("n", 0), s.get_i64("slow", 0), s.get_i64("late", 0)))]),
+                CrowVNode::button(vec![CrowVNode::text("inc")]).on_click("inc"),
+                CrowVNode::button(vec![CrowVNode::text("slow")]).on_click("slow"),
+                CrowVNode::button(vec![CrowVNode::text("late")]).on_click("late"),
+            ])
+        };
+        let slow = std::time::Duration::from_millis(700);
+        let handle = move |s: &mut CrowLiveState, event: &str, _: Option<&str>| match event {
+            "inc" => s.set("n", serde_json::json!(s.get_i64("n", 0) + 1)),
+            "slow" => {
+                std::thread::sleep(slow);
+                s.set("slow", serde_json::json!(s.get_i64("slow", 0) + 1));
+            }
+            "late" => {
+                s.spawn_later("work", |s| {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    s.set("late", serde_json::json!(1));
+                });
+            }
+            _ => {}
+        };
+        CrowLiveView::new("/_ws/", initial, render, handle).into_router("/")
+    }
+
+    /// What a page sent is done though its socket closes: a click made as the
+    /// tab went, the clicks waiting behind a handler at work, a `later` run
+    /// under way. The first two had been dropped, and the tab came back to a
+    /// page drawn before the rest landed, its button still busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_closed_socket_loses_nothing_its_page_sent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, away_router()).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let away = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+            let mut tab = Tab::open(port, "");
+            tab.send(r#"{"event":"inc","seq":1}"#);
+            let token = tab.close();
+            away(400);
+            let mut tab = Tab::open(port, &format!("?t={}", token));
+            assert!(tab.html.contains("n=1 slow=0"), "{}", tab.html);
+            // (what waits behind a handler, and the page its end leaves)
+            tab.send(r#"{"event":"slow","seq":1}"#);
+            tab.send(r#"{"event":"inc","seq":2}"#);
+            let token = tab.close();
+            away(1200);
+            let mut tab = Tab::open(port, &format!("?t={}", token));
+            assert!(tab.html.contains("n=2 slow=1"), "{}", tab.html);
+            assert!(!tab.html.contains("aria-busy"), "nothing is at work: {}", tab.html);
+            tab.send(r#"{"event":"late","seq":1}"#);
+            tab.until(|m| m["ack"] == 1);
+            let token = tab.close();
+            away(1200);
+            let mut tab = Tab::open(port, &format!("?t={}", token));
+            if !tab.html.contains("late=1") {
+                tab.until(|m| m.to_string().contains("late=1"));
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A tab that reloads takes its session as it stands: with a handler at
+    /// work, twice at once, or with its last connection lost without a word.
+    /// Each had started afresh, what the reader had done gone. A copy of the
+    /// tab still starts its own, and the tab keeps its session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tab_that_reloads_takes_its_session_as_it_stands() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, away_router()).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let mut tab = Tab::open(port, "");
+            tab.send(r#"{"event":"inc","seq":1}"#);
+            tab.until(|m| m["ack"] == 1);
+            // a handler at work: the page shows it at work, and then its end
+            tab.send(r#"{"event":"slow","seq":2}"#);
+            tab.send(r#"{"event":"inc","seq":3}"#);
+            tab.until(|m| m.to_string().contains("aria-busy"));
+            let token = tab.close();
+            let mut tab = Tab::open(port, &format!("?t={}", token));
+            assert!(tab.html.contains("n=1 slow=0") && tab.html.contains("aria-busy"), "{}", tab.html);
+            let landed = tab.until(|m| m.to_string().contains("slow=1"));
+            assert!(landed["ack"].is_null(), "the clicks were another page's: {}", landed);
+            assert!(landed.to_string().contains("n=2"), "{}", landed);
+            // twice at once: the first of the two never heard its new token
+            let token = tab.close();
+            for _ in 0..2 {
+                drop(tungstenite::connect(format!("ws://127.0.0.1:{}/_ws/?t={}", port, token)).unwrap());
+            }
+            let tab = Tab::open(port, &format!("?t={}", token));
+            assert!(tab.html.contains("n=2 slow=1"), "{}", tab.html);
+            // a connection lost without a word: it is open here, and says nothing
+            let mut back = Tab::open(port, &format!("?t={}", tab.token));
+            assert!(back.html.contains("n=2 slow=1"), "{}", back.html);
+            // a copy of a tab that is there
+            let token = back.token.clone();
+            let copy = std::thread::spawn(move || Tab::open(port, &format!("?t={}", token)));
+            while !copy.is_finished() {
+                let _ = back.ws.read();
+            }
+            let copy = copy.join().unwrap();
+            assert!(copy.html.contains("n=0 slow=0"), "{}", copy.html);
+            back.send(r#"{"event":"inc","seq":1}"#);
+            back.until(|m| m.to_string().contains("n=3"));
+            drop(tab);
         })
         .await
         .unwrap();
