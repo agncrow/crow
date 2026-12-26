@@ -7,6 +7,7 @@
 //! through [`crate::indicators`], the functions a program calls, so the
 //! numbers agree by construction.
 
+use crate::frame::Roll;
 use crate::tensor::CrowTensor;
 
 /// Wrap a result as a one-dimensional tensor (what Crow arrays are).
@@ -16,22 +17,21 @@ pub fn tensor(v: Vec<f64>) -> CrowTensor {
 }
 
 /// Simple moving average over the last `n` rows; NaN until `n` rows exist.
+/// It is a frame's window mean, number for number: one running total keeps
+/// both.
 pub fn sma(v: &[f64], n: usize) -> Vec<f64> {
     let n = n.max(1);
     let mut out = vec![f64::NAN; v.len()];
-    let mut sum = 0.0;
-    let mut count = 0usize;
+    let mut roll = Roll::default();
     for i in 0..v.len() {
-        if v[i].is_finite() {
-            sum += v[i];
-            count += 1;
-        }
         if i >= n && v[i - n].is_finite() {
-            sum -= v[i - n];
-            count -= 1;
+            roll.remove(v[i - n]);
         }
-        if i + 1 >= n && count > 0 {
-            out[i] = sum / count as f64;
+        if v[i].is_finite() {
+            roll.add(v[i]);
+        }
+        if i + 1 >= n {
+            out[i] = roll.mean();
         }
     }
     out
@@ -232,22 +232,22 @@ pub fn vwap(price: &[f64], vol: &[f64]) -> Vec<f64> {
 pub fn rolling_vwap(ts: &[f64], price: &[f64], vol: &[f64], secs: f64) -> Vec<f64> {
     let m = ts.len().min(price.len()).min(vol.len());
     let mut out = vec![f64::NAN; m];
-    let (mut pv, mut v) = (0.0, 0.0);
+    let (mut pv, mut v) = (Roll::default(), Roll::default());
     let mut head = 0usize;
     for i in 0..m {
-        if price[i].is_finite() && vol[i].is_finite() {
-            pv += price[i] * vol[i];
-            v += vol[i];
-        }
         while head < i && ts[head] < ts[i] - secs {
             if price[head].is_finite() && vol[head].is_finite() {
-                pv -= price[head] * vol[head];
-                v -= vol[head];
+                pv.remove(price[head] * vol[head]);
+                v.remove(vol[head]);
             }
             head += 1;
         }
-        if v > 1e-9 {
-            out[i] = pv / v;
+        if price[i].is_finite() && vol[i].is_finite() {
+            pv.add(price[i] * vol[i]);
+            v.add(vol[i]);
+        }
+        if v.sum() > 1e-9 {
+            out[i] = pv.sum() / v.sum();
         }
     }
     out
@@ -257,19 +257,19 @@ pub fn rolling_vwap(ts: &[f64], price: &[f64], vol: &[f64], secs: f64) -> Vec<f6
 pub fn rolling_sum(ts: &[f64], v: &[f64], secs: f64) -> Vec<f64> {
     let m = ts.len().min(v.len());
     let mut out = vec![f64::NAN; m];
-    let mut sum = 0.0;
+    let mut roll = Roll::default();
     let mut head = 0usize;
     for i in 0..m {
-        if v[i].is_finite() {
-            sum += v[i];
-        }
         while head < i && ts[head] < ts[i] - secs {
             if v[head].is_finite() {
-                sum -= v[head];
+                roll.remove(v[head]);
             }
             head += 1;
         }
-        out[i] = sum;
+        if v[i].is_finite() {
+            roll.add(v[i]);
+        }
+        out[i] = if roll.count == 0 { 0.0 } else { roll.sum() };
     }
     out
 }
@@ -364,5 +364,26 @@ mod tests {
     #[test]
     fn cvd_signs_volume_by_the_close_change() {
         assert_eq!(cvd(&[1.0, 2.0, 2.0, 1.0], &[5.0; 4]), vec![0.0, 5.0, 5.0, 0.0]);
+    }
+
+    /// A moving average is of the numbers in it: one far larger that has
+    /// left takes its rounding with it, as a frame's window mean answers
+    /// (its running total had kept the loss for the rest of the series);
+    /// the sum and the average price over trailing seconds too
+    #[test]
+    fn a_moving_average_forgets_what_has_left() {
+        let xs = [1.0, 1e16, 1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(sma(&xs, 2)[3..], [1.5, 2.5, 3.5, 4.5]);
+        let ts: Vec<f64> = (0..7).map(f64::from).collect();
+        assert_eq!(rolling_sum(&ts, &xs, 1.0)[3..], [3.0, 5.0, 7.0, 9.0]);
+        assert_eq!(rolling_vwap(&ts, &xs, &[1.0; 7], 1.0)[3..], [1.5, 2.5, 3.5, 4.5]);
+        let tenths: Vec<f64> = (0..5000).map(|i| f64::from(i % 7) / 10.0).collect();
+        let s = sma(&tenths, 7);
+        assert!(s[6..].iter().all(|x| (x - 0.3).abs() < 1e-15), "{:?}", s.iter().skip(6).map(|x| x - 0.3).fold(0.0f64, |a, b| a.max(b.abs())));
+        // a gap is no number, and a window of gaps has no average
+        let gaps = [1.0, f64::NAN, f64::NAN, 4.0, f64::INFINITY, 6.0];
+        let s = sma(&gaps, 2);
+        assert!(s[0].is_nan() && s[2].is_nan());
+        assert_eq!((s[1], s[3], s[4], s[5]), (1.0, 4.0, 4.0, 6.0));
     }
 }
