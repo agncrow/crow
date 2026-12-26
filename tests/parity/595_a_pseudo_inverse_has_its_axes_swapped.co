@@ -1,0 +1,19 @@
+--- The pseudo-inverse of an n by m matrix is m by n, and the k largest of
+--- fewer than k numbers are all of them. (The compiler had taken the first
+--- to have the matrix's own shape and the second k numbers, and refused
+--- the products and sums their shapes meet in.)
+use math
+a = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+p = pinv[a]
+log[p.shape, (a * p).shape, (p * a).shape]
+log[round[a * p, 6]]
+log[round[p * [[1.0], [2.0]], 6]]
+log[round[p + zeros[3, 2], 6]]
+wide = pinv[transpose[a]]
+log[wide.shape, (wide * transpose[a]).shape]
+log[topk[[1.0, 3.0, 2.0], 2] + [1.0, 1.0]]
+log[topk[[1.0, 2.0], 5] + [1.0, 1.0]]
+fn largest[xs, k]
+    t = topk[xs, k]
+    return sum[t] / len[t]
+log[largest[[4.0, 1.0, 3.0], 2], largest[[4.0, 1.0, 3.0], 9]]
