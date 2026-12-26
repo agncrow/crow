@@ -1552,7 +1552,15 @@ fn declarations_from(stmts: &[Stmt]) -> Vec<(usize, Stmt)> {
     // asks the network, says something — is top-level code, and a test
     // still never runs it; nor one that reads a value left out.
     let fns: BTreeMap<&str, &[Stmt]> = stmts.iter().filter_map(|s| if let Stmt::FnDecl { name, body, .. } = s { Some((name.as_str(), body.as_slice())) } else { None }).collect();
-    let top: BTreeSet<&str> = stmts.iter().filter_map(|s| if let Stmt::Assign { name, .. } = s { Some(name.as_str()) } else { None }).collect();
+    let top: BTreeSet<&str> = stmts
+        .iter()
+        .flat_map(|s| match s {
+            Stmt::Assign { name, .. } => std::slice::from_ref(name),
+            Stmt::MultiAssign { names, .. } => names.as_slice(),
+            _ => &[],
+        })
+        .map(|n| n.as_str())
+        .collect();
     let uses = |m: &dyn Fn(&str) -> bool| stmts.iter().any(|s| matches!(s, Stmt::Use { path, .. } if m(path)));
     let holds_state = uses(&|p| p == "ui" || p == "web.ui") || (uses(&|p| p == "web" || p.starts_with("web.")) && stmts.iter().any(|s| matches!(s, Stmt::Derive { .. })));
     let mut kept: BTreeSet<String> = BTreeSet::new();
@@ -1563,7 +1571,13 @@ fn declarations_from(stmts: &[Stmt]) -> Vec<(usize, Stmt)> {
             // a derivation is a declaration: what a value is, from what
             Stmt::Derive { .. } => true,
             Stmt::Assign { name, value } => {
-                let keep = is_literal(value) || is_connect(value) || (holds_state && reads_only(value, &fns, &top, &kept));
+                let declared = !reads_left_out(value, &top, &kept);
+                let mut pieces = false;
+                each_expr_and_piece(&[Stmt::ExprStmt(value.clone())], &mut |e| pieces |= matches!(e, Expr::Str(s) if s.contains('`')));
+                // (a text with pieces of code is computed as its pieces
+                // are, however plain it looks: one that writes a file, or
+                // reads a value left out, is left out as a call is)
+                let keep = (is_literal(value) && !pieces) || (declared && (is_connect(value) || ((is_literal(value) || holds_state) && reads_only(value, &fns))));
                 if keep {
                     kept.insert(name.clone());
                 }
@@ -1594,10 +1608,17 @@ fn declarations_from(stmts: &[Stmt]) -> Vec<(usize, Stmt)> {
     out
 }
 
-/// Whether a top-level value reaches nothing but reads — through the
-/// functions of the program it calls, at any depth — and reads no
-/// top-level value but those `kept` before it (declarations).
-fn reads_only(value: &Expr, fns: &BTreeMap<&str, &[Stmt]>, top: &BTreeSet<&str>, kept: &BTreeSet<String>) -> bool {
+/// Whether a top-level value reads one the declarations leave out: a name
+/// the top level sets that is not among those `kept` before it.
+fn reads_left_out(value: &Expr, top: &BTreeSet<&str>, kept: &BTreeSet<String>) -> bool {
+    let mut left = false;
+    each_expr_and_piece(&[Stmt::ExprStmt(value.clone())], &mut |e| left |= matches!(e, Expr::Ident(n) if top.contains(n.as_str()) && !kept.contains(n)));
+    left
+}
+
+/// Whether a top-level value reaches nothing but reads, through the
+/// functions of the program it calls or hands on, at any depth.
+fn reads_only(value: &Expr, fns: &BTreeMap<&str, &[Stmt]>) -> bool {
     use crate::effects::Effect;
     // (a request is a read as often as not — Magpie reads a folder served
     // over HTTP with one — and the served page makes it as it starts; what
@@ -1606,34 +1627,29 @@ fn reads_only(value: &Expr, fns: &BTreeMap<&str, &[Stmt]>, top: &BTreeSet<&str>,
     let mut ok = true;
     let mut todo: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let line = [Stmt::ExprStmt(value.clone())];
-    // (the value itself: the top-level names it reads are declared ones)
-    crate::type_infer::each_expr(&line, None, &mut |e, _| match e {
-        Expr::Ident(n) if top.contains(n.as_str()) && !kept.contains(n) => ok = false,
-        _ => {}
-    });
     let mut look = |stmts: &[Stmt], ok: &mut bool, todo: &mut Vec<String>| {
-        crate::type_infer::each_expr(stmts, None, &mut |e, _| {
-            if let Expr::Call { callee, .. } = e {
-                match callee.as_ref() {
-                    Expr::Ident(n) if fns.contains_key(n.as_str()) => todo.push(n.clone()),
-                    // (a row, or an item of a value: `m[k]` is written as a call)
-                    Expr::Ident(n) => *ok &= reads(crate::table::effects_of(n)),
-                    Expr::FieldAccess { object, field } => match object.as_ref() {
-                        Expr::Ident(m) if fns.contains_key(format!("{}.{}", m, field).as_str()) => todo.push(format!("{}.{}", m, field)),
-                        // (a module's row, or one it lacks; else an item of a
-                        // value's field, `s.settings[k]`: a part's function
-                        // is called by its whole name)
-                        Expr::Ident(m) if crate::table::ROWS.iter().any(|r| r.module == m.as_str()) => *ok &= crate::table::rows_named_in(m, field).next().is_some() && reads(crate::table::effects_of_in(m, field)),
-                        _ => {}
-                    },
-                    // (an item of what an expression answers)
+        each_expr_and_piece(stmts, &mut |e| match e {
+            // (called, or handed to what calls it: `any[rows, big]`)
+            Expr::Ident(n) if fns.contains_key(n.as_str()) => todo.push(n.clone()),
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(n) if fns.contains_key(n.as_str()) => {}
+                // (a row, or an item of a value: `m[k]` is written as a call)
+                Expr::Ident(n) => *ok &= reads(crate::table::effects_of(n)),
+                Expr::FieldAccess { object, field } => match object.as_ref() {
+                    Expr::Ident(m) if fns.contains_key(format!("{}.{}", m, field).as_str()) => todo.push(format!("{}.{}", m, field)),
+                    // (a module's row, or one it lacks; else an item of a
+                    // value's field, `s.settings[k]`: a part's function
+                    // is called by its whole name)
+                    Expr::Ident(m) if crate::table::ROWS.iter().any(|r| r.module == m.as_str()) => *ok &= crate::table::rows_named_in(m, field).next().is_some() && reads(crate::table::effects_of_in(m, field)),
                     _ => {}
-                }
-            }
+                },
+                // (an item of what an expression answers)
+                _ => {}
+            },
+            _ => {}
         });
     };
-    look(&line, &mut ok, &mut todo);
+    look(&[Stmt::ExprStmt(value.clone())], &mut ok, &mut todo);
     while ok {
         let Some(f) = todo.pop() else { break };
         if !seen.insert(f.clone()) {
@@ -2561,6 +2577,25 @@ mod tests {
         let script = "f = upper['hi']\ng = 'hi'\n";
         let stmts = crate::build(script).unwrap();
         assert_eq!(left_out_of(&stmts, &declarations(&stmts)).into_iter().collect::<Vec<String>>(), vec!["f".to_string()]);
+    }
+
+    /// A text with pieces of code is computed as its pieces are, and a
+    /// connection's address may be one: one that writes, itself or through a
+    /// function called or handed on, never runs in a test (`told = 'x
+    /// `saved[]`'` had written its file at every `crow test`), and one that
+    /// reads a value left out is left out with it, where every test of the
+    /// program had failed with "line 0: undefined variable 'xs'".
+    #[test]
+    fn a_text_or_a_connection_computed_at_the_top_is_kept_as_a_call_is() {
+        let left = |src: &str| {
+            let stmts = crate::build(src).unwrap();
+            left_out_of(&stmts, &declarations(&stmts)).into_iter().collect::<Vec<String>>()
+        };
+        let saves = "fn saved[]\n    w = write['x.txt', 'y']\n    return 1\n\n";
+        assert_eq!(left(&format!("{saves}name = 'crow'\ntold = 'x `saved[]`'\nhello = 'hello `name`'\nall = ['a', 'b `saved[]`']\n")), ["all", "told"]);
+        assert_eq!(left("xs = range[0, 3]\na, b = 1, 2\ntold = 'n `len[xs]`'\nboth = 'n `a + b`'\nagain = 'x `told`'\n"), ["again", "both", "told", "xs"]);
+        assert_eq!(left("use db\n\nplace = read['where.txt']\nname = 'app'\nbook = connect['sqlite://`place`']\nkept = connect['sqlite://`name`.db']\n"), ["book", "place"]);
+        assert_eq!(left("use web, ui\n\nfn saves[x]\n    w = write['x.txt', 'y']\n    return x gt 1\nfn big[x]\n    return x gt 1\n\nhanded = any[[1, 2], saves]\nread_ = any[[1, 2], big]\ntold = 'x `any[[1, 2], saves]`'\n"), ["handed", "told"]);
     }
 
     /// A test reading a top-level value the declarations leave out (a
