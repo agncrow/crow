@@ -250,13 +250,16 @@ impl CrowApp {
         if self.cors.is_empty() {
             return router;
         }
-        use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+        use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
         let origin = if self.cors.iter().any(|o| o == "*") {
             AllowOrigin::any()
         } else {
             AllowOrigin::list(self.cors.iter().filter_map(|o| o.parse().ok()))
         };
-        router.layer(CorsLayer::new().allow_origin(origin).allow_methods(Any).allow_headers(Any))
+        // (the headers asked for, by name: a wildcard does not cover
+        // Authorization, so a browser that holds to the Fetch standard sent
+        // no token)
+        router.layer(CorsLayer::new().allow_origin(origin).allow_methods(Any).allow_headers(AllowHeaders::mirror_request()))
     }
 }
 
@@ -457,6 +460,25 @@ mod tests {
         assert_eq!(listen_host(None), "127.0.0.1");
         assert_eq!(listen_host(Some("  ".into())), "127.0.0.1");
         assert_eq!(listen_host(Some("0.0.0.0".into())), "0.0.0.0");
+    }
+
+    /// A preflight is answered with the headers it asks for: the wildcard
+    /// it was answered with does not cover Authorization (the Fetch
+    /// standard), which a page on a named site sends its token in.
+    #[tokio::test]
+    async fn a_preflight_names_the_headers_it_allows() {
+        let router = CrowApp::new().route("/api", CrowHandler::new("hello", hello_handler)).cors_origins(&["https://app.example".to_string()]).served_router();
+        let ask = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/api")
+            .header("origin", "https://app.example")
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "authorization,x-trace")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(ask).await.unwrap();
+        assert_eq!(resp.headers().get("access-control-allow-origin").unwrap(), "https://app.example");
+        assert_eq!(resp.headers().get("access-control-allow-headers").unwrap(), "authorization,x-trace");
     }
 
     /// A client that leaves while the handler runs takes its upload with it
