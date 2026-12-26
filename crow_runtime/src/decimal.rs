@@ -46,6 +46,14 @@ fn shed(n: &IBig, k: u32) -> IBig {
     if neg { -q } else { q }
 }
 
+/// A number just rounded to `p` digits, whose rounding may have carried
+/// into one more (9.99 to two is 10.0): the digit more is a 0 past the
+/// point, dropped.
+fn uncarried(digits: IBig, scale: u32, p: u32) -> (IBig, u32) {
+    let ends_in_0 = &digits % IBig::from(10u8) == IBig::ZERO;
+    if scale > 0 && ends_in_0 && (digits == ten(p) || digits == -ten(p)) { (digits / IBig::from(10u8), scale - 1) } else { (digits, scale) }
+}
+
 impl Dec {
     pub fn new(digits: IBig, scale: u32, prec: u32) -> Dec {
         let d = Dec { digits, scale, prec };
@@ -106,8 +114,7 @@ impl Dec {
         if have > p {
             let drop = have - p;
             if drop <= self.scale {
-                self.digits = shed(&self.digits, drop);
-                self.scale -= drop;
+                (self.digits, self.scale) = uncarried(shed(&self.digits, drop), self.scale - drop, p);
             } else {
                 // past the point: the whole number rounded at its tens
                 let whole = shed(&self.digits, drop);
@@ -184,7 +191,7 @@ impl Dec {
                 scale -= 1;
             }
         }
-        let (q, scale) = if scale < 0 { (q * ten((-scale) as u32), 0u32) } else { (q, scale as u32) };
+        let (q, scale) = if scale < 0 { (q * ten((-scale) as u32), 0u32) } else { uncarried(q, scale as u32, p) };
         Ok(Dec { digits: if neg { -q } else { q }, scale, prec: self.prec.max(o.prec) })
     }
 
@@ -211,7 +218,9 @@ impl Dec {
             return Err(format!("{} ^ {}: an exponent past 32 bits makes a number no memory holds", self, e));
         };
         let digits = crate::int::power(&self.digits, k, || format!("{} ^ {}", self, e))?;
-        let up = Dec::new(digits, self.scale.checked_mul(k).ok_or_else(|| format!("{} ^ {}: too many places", self, e))?, self.prec);
+        // (exact below 0, where the quotient rounds: the one rounding)
+        let prec = if n < 0 { 0 } else { self.prec };
+        let up = Dec::new(digits, self.scale.checked_mul(k).ok_or_else(|| format!("{} ^ {}: too many places", self, e))?, prec);
         if n >= 0 {
             Ok(up)
         } else {
@@ -593,6 +602,22 @@ mod tests {
         assert_eq!(of("sqrt", "2.00000000000000000000000000000000000000000000000000000001"), "1.414213562373095048801688724");
         let e = of("exp", "123456.7890123456789012345678901234567890123");
         assert!(e.starts_with("40014883400483112842576048680000") && e.len() == 53_617, "{}", &e[..40]);
+    }
+
+    /// A decimal given digits rounds once, and to that many: a power below
+    /// 0 had rounded the power first, and a rounding that carries kept a
+    /// digit more (9.99 to two digits was 10.0).
+    #[test]
+    fn a_decimal_rounds_once_and_to_its_digits() {
+        let to = |x: &str, n: u32| d(x).with_digits(n).expect("digits");
+        for (x, n, e, want) in [("1.7", 4, -9, "0.008433"), ("1.23", 5, -13, "0.067801"), ("0.37", 3, -21, "1170000000"), ("9.87", 3, -5, "0.0000107")] {
+            assert_eq!(to(x, n).pow(&Int::Small(e)).expect("a power").to_string(), want, "{x} ^ {e} to {n} digits");
+        }
+        assert_eq!((to("9.99", 2).to_string(), to("-0.9999", 3).to_string(), to("99.96", 3).to_string()), ("10".into(), "-1.00".into(), "100".into()));
+        assert_eq!((to("9.94", 2).to_string(), to("999", 2).to_string(), to("0.0996", 2).to_string()), ("9.9".into(), "1000".into(), "0.10".into()));
+        let q = d(&format!("0.{}", "9".repeat(29))).div(&d("1")).expect("a quotient");
+        assert_eq!(q.to_string(), format!("1.{}", "0".repeat(27)));
+        assert_eq!(d(&"9".repeat(29)).div(&d("1")).expect("a quotient").to_string(), format!("1{}", "0".repeat(29)));
     }
 
     /// 0, 1 and -1 written with no places are exact to any power
