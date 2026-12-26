@@ -864,7 +864,9 @@ impl CrowTensor {
     /// (its parameters checked: the reason, never a panic)
     pub fn poisson(shape: Vec<usize>, lambda: f64) -> Result<Self, String> {
         use rand_distr::Poisson;
-        let dist: Poisson<f64> = Poisson::new(lambda).map_err(|_| "poisson: lambda must be > 0".to_string())?;
+        let dist: Poisson<f64> = Poisson::new(lambda).map_err(|_| {
+            if lambda > 0.0 { format!("poisson: lambda must be at most {}", Poisson::<f64>::MAX_LAMBDA) } else { "poisson: lambda must be > 0".to_string() }
+        })?;
         let n = Self::numel(&shape);
         let data = rng::gen_random_vec(n, |r| {
             let v: f64 = dist.sample(r);
@@ -2335,6 +2337,19 @@ pub(crate) mod tests {
         let three = CrowTensor::from_vec((0..24).map(f64::from).collect(), vec![2, 3, 4]).transpose();
         assert_eq!(three.rows()[1].to_vec(), three.to_vec()[12..]);
         assert_eq!(CrowTensor::from_vec(vec![], vec![0, 3]).transpose().rows()[2].shape(), [0]);
+    }
+
+    /// A Poisson mean too large is refused as that, not as one not above 0.
+    #[test]
+    fn a_poisson_mean_is_refused_for_what_it_is() {
+        let refused = |lambda: f64| CrowTensor::poisson(vec![1], lambda).err();
+        for low in [0.0, -1.0, f64::NAN] {
+            assert_eq!(refused(low).as_deref(), Some("poisson: lambda must be > 0"));
+        }
+        for high in [1e300, f64::INFINITY] {
+            assert_eq!(refused(high).as_deref(), Some("poisson: lambda must be at most 18440000000000000000"));
+        }
+        assert_eq!(refused(1e19), None);
     }
 
     /// A number pushed onto a vector nothing else holds grows it where it
