@@ -181,11 +181,11 @@ pub fn verify(root: &Path) -> Result<(), String> {
 }
 
 thread_local! {
-    /// The project roots this process has verified: once each.
+    /// The project roots this thread has verified: once each.
     static VERIFIED: std::cell::RefCell<std::collections::HashSet<PathBuf>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
-/// `verify`, once per project root in a process (every command that reads
+/// `verify`, once per project root in a thread (every command that reads
 /// a program calls it where a `use` is expanded).
 pub fn verified(root: &Path) -> Result<(), String> {
     let seen = VERIFIED.with(|v| v.borrow().contains(root));
