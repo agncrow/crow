@@ -1,0 +1,22 @@
+--- Text of a day that does not exist is an error value of kind 'time',
+--- wherever a date is read from text. (29 February of a common year
+--- answered 1 March, 31 April answered 1 May, in both modes, and a
+--- column loaded from a file held those days.)
+use frame, io
+for d in ['2026-02-29', '2026-02-31', '2026-04-31', '1900-02-29', '2023-02-29T10:00:00Z', '2026-02-29T10:00:00-05:00', '2026-13-01', '2026-01-01T24:00', '2026-01-01T10:00+24:00']
+    m = moment[d]
+    log[d, m.ok, m.kind]
+for d in ['2024-02-29', '2000-02-29', '2026-04-30T23:59:59.999Z', '2026-02-28T10:00-05:00', '2026-02-28 10:00']
+    log[d, moment[d]]
+--- a file's column that holds one is text, and read as moments that cell
+--- alone is missing
+w = write['/tmp/crow_parity_581.csv', 'day,n\n2026-02-28,1\n2026-02-29,2\n2026-03-01,3\n']
+f = frame.load['/tmp/crow_parity_581.csv']
+if w.ok and f.ok
+    log[f]
+    log[moment[f.day]]
+g = write['/tmp/crow_parity_581b.csv', 'day,n\n2024-02-29,1\n2024-03-01,2\n']
+h = frame.load['/tmp/crow_parity_581b.csv']
+if g.ok and h.ok
+    log[h]
+log[moment[2026, 2, 29].ok, moment[2024, 2, 29].ok]

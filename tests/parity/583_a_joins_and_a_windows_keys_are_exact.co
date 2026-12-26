@@ -1,0 +1,21 @@
+--- Frames joined on ids past 2^53 match the same id alone, an outer or a
+--- right join keeps the rows whose key is missing, 0 and -0 are one key,
+--- and a window skips a NaN as a group does. (Neighbouring ids had
+--- joined, rows without a key were dropped, and a NaN made every window
+--- after it NaN.)
+use frame, math
+a = frame.new[id = [1234567890123456789, 1234567890123456790], v = ['one', 'two']]
+b = frame.new[id = [1234567890123456790, 1234567890123456791], w = ['TWO', 'THREE']]
+log[join[a, b, 'id']]
+log[join[a, b, 'id', 'outer']]
+left = frame.new[k = ['a', 'b'], x = [1, 2]]
+right = frame.new[k = ['b', 'c'], y = [20, 30]]
+gaps = join[left, right, 'k', 'left']
+more = frame.new[y = [20, 7], z = ['match', 'none']]
+log[join[more, gaps, 'y', 'right']]
+log[join[more, gaps, 'y', 'outer']]
+z = frame.new[q = [0.0, -0.0, 1.0], n = [1, 2, 3]]
+log[group[z, 'q', ['n', 'sum']]]
+log[len[unique[z, 'q']]]
+c = frame.new[t = [1, 2, 3, 4, 5], p = [1.0, 0.0 / 0.0, 3.0, 4.0, 5.0]]
+log[window[c, 'p', 'sum', n = 2], window[c, 'p', 'mean', n = 3], window[c, 'p', 'max', n = 2], window[c, 'p', 'first', n = 2], window[c, 'p', 'last', n = 2]]

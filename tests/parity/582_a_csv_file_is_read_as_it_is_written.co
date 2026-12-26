@@ -1,0 +1,27 @@
+--- A frame saved as CSV reads back as it was: quotes, commas and line
+--- breaks in a cell; and a file from elsewhere is read with its byte
+--- order mark and its `\r\n`, a header alone, and a quote that never
+--- closes. (A cell of two lines had come back as two rows.)
+use frame, io
+f = frame.new[id = [1, 2, 3], note = ['a, b', 'she said "no"', 'two\nlines'], day = ['x', 'é, ü', '日本\n語']]
+s = save[f, '/tmp/crow_parity_582.csv']
+g = frame.load['/tmp/crow_parity_582.csv']
+if s.ok and g.ok
+    log[len[g]]
+    for i in range[len[g]]
+        log[g.id[i], encode[g.note[i]], encode[g.day[i]]]
+    log[encode[csv['/tmp/crow_parity_582.csv']]]
+mark = decode['77u/', 'base64']
+w = write['/tmp/crow_parity_582_mark.csv', '`mark`sym,"px"\r\nAAPL,1.5\r\nMSFT,2\r\n']
+a = frame.load['/tmp/crow_parity_582_mark.csv']
+if w.ok and a.ok
+    log[a]
+    log[a.sym]
+h = write['/tmp/crow_parity_582_header.csv', 'a,b,c\n']
+b = frame.load['/tmp/crow_parity_582_header.csv']
+if h.ok and b.ok
+    log[len[b]]
+q = write['/tmp/crow_parity_582_open.csv', 'a,b\n"one,2\nthree,4\n']
+c = frame.load['/tmp/crow_parity_582_open.csv']
+if q.ok and c.ok
+    log[c]
