@@ -61,12 +61,7 @@ impl Session {
     /// schedule asked for again while it ran, run once more from here.
     fn land(&mut self) {
         while let Ok(done) = self.later.try_recv() {
-            for (k, v) in done.delta {
-                self.state.set(&k, v);
-            }
-            if let Some((name, f)) = done.again {
-                self.state.rerun_later(&name, f);
-            }
+            self.state.land(done, &mut Vec::new());
         }
     }
 

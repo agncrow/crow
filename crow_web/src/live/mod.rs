@@ -45,7 +45,7 @@ enum LiveAction {
     /// A polled source answered: which, and what (nothing, when asking it
     /// failed in Rust).
     Polled(Option<(usize, Result<serde_json::Value, String>)>),
-    /// A later[] background fn finished — apply its state writes.
+    /// A later[] background fn finished, or an upload is kept — land it.
     LaterDelta(LaterDone),
     /// The socket closed, or a tab asked whether it is there said nothing.
     Gone,
@@ -1017,11 +1017,14 @@ fn later_pending() -> &'static std::sync::Mutex<std::collections::HashSet<String
     P.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-/// What a schedule's run sends the page's loop: the facts it changed, and,
-/// when it was asked for again while it ran, the function to run once more
-/// from the state as it then stands (an upload sends its record alone).
+/// What a schedule's run sends the page's loop: its working copy, to land as
+/// a handler's does, with its stop, if it stopped; and, when it was asked for
+/// again while it ran, the function to run once more from the state as it
+/// then stands. An upload sends its record alone.
+#[derive(Default)]
 pub struct LaterDone {
     pub delta: Vec<(String, serde_json::Value)>,
+    pub ran: Option<(Box<CrowLiveState>, Option<Stopped>)>,
     pub again: Option<(String, fn(&mut CrowLiveState))>,
 }
 
@@ -1945,7 +1948,8 @@ where
     copy
 }
 
-/// Run a handler on its working copy as one event and one transaction.
+/// Run a handler, or a scheduled function, on its working copy as one event
+/// and one transaction.
 fn as_one_event(mut copy: CrowLiveState, name: &str, moment: f64, run: impl FnOnce(&mut CrowLiveState)) -> CrowLiveState {
     // (one that breaks off rolls back too: its transaction had stayed open
     // on its thread, and the database locked)
@@ -2146,7 +2150,13 @@ impl CrowLiveState {
     /// effects in program order. A stopped handler lands nothing: the
     /// reader is told it stopped, with an id, as the session's notice, and
     /// the stop — its reason beside the id — is returned for the log.
-    pub fn commit(&mut self, copy: CrowLiveState) -> Option<Stopped> {
+    pub fn commit(&mut self, mut copy: CrowLiveState) -> Option<Stopped> {
+        let stopped = copy.stopped.take().map(Stopped::new);
+        self.commit_as(copy, stopped)
+    }
+
+    /// `commit`, of a copy whose stop has its id.
+    fn commit_as(&mut self, copy: CrowLiveState, stopped: Option<Stopped>) -> Option<Stopped> {
         let tables: Vec<(String, u64)> = copy.local_tables.lock().unwrap_or_else(|p| p.into_inner()).drain().collect();
         // what each write said lands before its table's readers look again —
         // on a stop too: a store without transactions kept what it was given
@@ -2155,13 +2165,12 @@ impl CrowLiveState {
         }
         // a message the handler sent at once was sent, stop or not
         self.mails.extend(copy.mails);
-        if let Some(reason) = copy.stopped {
+        if let Some(stopped) = stopped {
             // its transactions rolled back, but a store without them
             // (ClickHouse) kept what it was given: its readers look again
             for (t, v) in tables {
                 publish_table(&t, v, self.session_id);
             }
-            let stopped = Stopped::new(reason);
             self.notice = Some((stopped.told(), crow_runtime::moments::now()));
             return Some(stopped);
         }
@@ -2196,6 +2205,54 @@ impl CrowLiveState {
             }
         }
         None
+    }
+
+    /// What a `later` run, or an upload, sent the session lands: a run's
+    /// writes and effects as a handler's do, nothing of one that stopped —
+    /// and one asked for again while it ran runs once more, from here.
+    fn land(&mut self, done: LaterDone, dev_events: &mut Vec<String>) {
+        for (k, v) in done.delta {
+            self.set(&k, v);
+        }
+        if let Some((copy, stopped)) = done.ran {
+            // (no act of the reader's: a page that schedules its own work
+            // each second does not show itself catching up each time)
+            let acted = self.acted;
+            if let Some(stopped) = self.commit_as(*copy, stopped)
+                && dev_token().is_some()
+            {
+                dev_events.push(stopped.logged());
+            }
+            self.acted = acted;
+        }
+        if let Some((name, f)) = done.again {
+            self.rerun_later(&name, f);
+        }
+    }
+
+    /// What a scheduled run did past its page, which may be gone, or away
+    /// for minutes, is done as the run ends: other pages look again at the
+    /// tables it wrote, and, unless it stopped, its mail goes out. Returns
+    /// what it scheduled.
+    fn reach_out(&mut self) -> Vec<(String, fn(&mut CrowLiveState))> {
+        for (v, keys) in self.local_writes.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            log_write(v, keys);
+        }
+        for (t, v) in self.local_tables.lock().unwrap_or_else(|p| p.into_inner()).drain() {
+            publish_table(&t, v, self.session_id);
+        }
+        let mut scheduled = Vec::new();
+        for effect in std::mem::take(&mut self.held) {
+            match effect {
+                _ if self.is_stopped() => {}
+                Held::Mail(mail, send) => {
+                    let _ = self.deliver(mail, send, false);
+                }
+                Held::Later(name, f) => scheduled.push((name, f)),
+                of_the_page => self.held.push(of_the_page),
+            }
+        }
+        scheduled
     }
 
     /// The page's signed-in reader: a map of strings, empty when nobody is.
@@ -2961,30 +3018,34 @@ impl CrowLiveState {
     }
 
     /// Schedule a background fn for this session, coalesced (spec §15): the
-    /// fn runs against a snapshot of state on its own thread, and the keys
-    /// it changed are sent back to the live loop, which applies them and
-    /// re-renders — state never mutates concurrently. Asked for again while
-    /// it runs, it runs once more when it ends, from the state as it then
-    /// stands, however many ask meanwhile (a schedule skipped in flight had
-    /// left a page with the earlier run's answer, where the interpreter,
-    /// running each inline, showed the latest).
+    /// fn runs against a working copy of the state on its own thread, and
+    /// the copy is sent back to the live loop, which lands it as it lands a
+    /// handler's and re-renders — state never mutates concurrently. Asked
+    /// for again while it runs, it runs once more when it ends, from the
+    /// state as it then stands, however many ask meanwhile (a schedule
+    /// skipped in flight had left a page with the earlier run's answer,
+    /// where the interpreter, running each inline, showed the latest).
     pub fn spawn_later(&mut self, name: &str, f: fn(&mut CrowLiveState)) -> bool {
         // a handler's schedule waits for its commit, and a stop drops it
         if self.copy {
             self.held.push(Held::Later(name.to_string(), f));
-            return true;
+        } else {
+            self.start_later(name, f);
         }
+        true
+    }
+
+    fn start_later(&self, name: &str, f: fn(&mut CrowLiveState)) {
         let key = format!("{}:{}", self.session_id, name);
         {
             let mut reg = crow_runtime::lock(later_registry());
             if reg.contains(&key) {
                 crow_runtime::lock(later_pending()).insert(key);
-                return true;
+                return;
             }
             reg.insert(key.clone());
         }
         self.run_later(key, name.to_string(), f);
-        true
     }
 
     /// The run a schedule asked for again starts, from the loop's state as
@@ -2996,35 +3057,49 @@ impl CrowLiveState {
         self.run_later(key, name.to_string(), f);
     }
 
-    /// One run of a schedule, on a thread of its own. Its writes are sent
-    /// before its key leaves the registry, so a reader that sees it no
-    /// longer running has them (the harness's settle); a run asked for
-    /// again meanwhile stays in flight and asks the loop for the next one.
+    /// One run of a schedule, on a thread of its own: one event and one
+    /// transaction, on a working copy, as a handler is. Its copy is sent before its key leaves the registry, so a
+    /// reader that sees it no longer running has its writes (the harness's
+    /// settle); a run asked for again meanwhile stays in flight and asks the
+    /// loop for the next one.
     fn run_later(&self, key: String, name: String, f: fn(&mut CrowLiveState)) {
-        let mut snapshot = self.clone();
-        let tx = self.later_tx.clone();
-        std::thread::spawn(move || {
-            // (a run that panics is let go, and what was asked of it with it)
-            struct InFlight(Option<String>);
-            impl Drop for InFlight {
-                fn drop(&mut self) {
-                    if let Some(k) = self.0.take() {
-                        let mut reg = crow_runtime::lock(later_registry());
-                        crow_runtime::lock(later_pending()).remove(&k);
-                        reg.remove(&k);
-                    }
+        // (what was asked of a run is let go with it, however it ends)
+        struct InFlight(Option<String>);
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                if let Some(k) = self.0.take() {
+                    let mut reg = crow_runtime::lock(later_registry());
+                    crow_runtime::lock(later_pending()).remove(&k);
+                    reg.remove(&k);
                 }
             }
-            let mut guard = InFlight(Some(key));
-            let before = snapshot.facts_map();
-            // a scheduled function is one event and one transaction of its own
-            crow_runtime::txn::begin();
-            crow_runtime::moments::at(crow_runtime::moments::clock(), || f(&mut snapshot));
-            let _ = crow_runtime::txn::finish(!snapshot.is_stopped());
-            let delta: Vec<(String, serde_json::Value)> = snapshot.facts_map().into_iter().filter(|(k, v)| before.get(k) != Some(v)).collect();
-            let Some(tx) = tx else { return };
-            let _ = tx.send(LaterDone { delta, again: None });
-            let Some(k) = guard.0.take() else { return };
+        }
+        let mut guard = InFlight(Some(key));
+        let mut copy = self.working_copy();
+        // (its derivations are its own: the page renders meanwhile)
+        copy.derived = std::sync::Arc::new(std::sync::RwLock::new(self.derived.read().unwrap_or_else(|p| p.into_inner()).clone()));
+        let tx = self.later_tx.clone();
+        let thread = std::thread::Builder::new().name("crow-later".to_string());
+        let started = thread.spawn(move || {
+            let run = || as_one_event(copy, &name, crow_runtime::moments::clock(), f);
+            let mut ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
+                // (one that failed outright stopped)
+                let why = crow_runtime::stops::panic_words(p.as_ref());
+                CrowLiveState { stopped: Some(format!("{} stopped: {}", name, why)), ..CrowLiveState::new() }
+            });
+            let scheduled = ran.reach_out();
+            let next = (!scheduled.is_empty()).then(|| ran.working_copy());
+            let stopped = ran.stopped.take().map(Stopped::new);
+            if let Some(stopped) = &stopped {
+                eprintln!("crow live: {}", stopped.logged());
+            }
+            if let Some(tx) = &tx {
+                let _ = tx.send(LaterDone { ran: Some((Box::new(ran), stopped)), ..LaterDone::default() });
+            }
+            for (n, g) in scheduled {
+                next.iter().for_each(|from| from.start_later(&n, g));
+            }
+            let (Some(tx), Some(k)) = (tx, guard.0.take()) else { return };
             let again = {
                 let mut reg = crow_runtime::lock(later_registry());
                 let asked = crow_runtime::lock(later_pending()).remove(&k);
@@ -3033,11 +3108,14 @@ impl CrowLiveState {
                 }
                 asked
             };
-            if again && tx.send(LaterDone { delta: Vec::new(), again: Some((name, f)) }).is_err() {
+            if again && tx.send(LaterDone { again: Some((name, f)), ..LaterDone::default() }).is_err() {
                 // (the page's loop is gone: nothing will run it again)
                 crow_runtime::lock(later_registry()).remove(&k);
             }
         });
+        if let Err(e) = started {
+            eprintln!("crow live: a schedule could not start — {}", e);
+        }
     }
 
     /// Is a later[] schedule for this session still in flight?
@@ -3151,7 +3229,7 @@ impl CrowLiveState {
 
 impl Clone for CrowLiveState {
     /// A copy with a cache of its own: a new session from the app's initial
-    /// state, or the snapshot a `later` function runs against.
+    /// state.
     fn clone(&self) -> Self {
         Self {
             facts: self.facts.box_clone(),
@@ -4956,14 +5034,7 @@ where
                                     }
                                 }
                                 LiveAction::LaterDelta(done) => {
-                                    for (k, v) in done.delta {
-                                        state.set(&k, v);
-                                    }
-                                    // (asked for again while it ran: once more,
-                                    // from the state its writes left)
-                                    if let Some((name, f)) = done.again {
-                                        state.rerun_later(&name, f);
-                                    }
+                                    state.land(done, &mut dev_events);
                                     render = true;
                                 }
                                 LiveAction::RefreshTick => {
@@ -5386,7 +5457,7 @@ where
                         // the field's variable holds the file, as the page's
                         // next render shows
                         let record = serde_json::json!({ "name": up.name, "type": up.kind, "size": up.size.to_string(), "path": path });
-                        let _ = up.tx.send(LaterDone { delta: vec![(up.key, record)], again: None });
+                        let _ = up.tx.send(LaterDone { delta: vec![(up.key, record)], ..LaterDone::default() });
                         axum::http::StatusCode::NO_CONTENT.into_response()
                     }
                     Err(e) => {
@@ -5803,12 +5874,7 @@ mod tests {
         assert!(state.spawn_later("bump", bump));
         let land = |state: &mut CrowLiveState, rx: &mut tokio::sync::mpsc::UnboundedReceiver<LaterDone>| {
             while let Ok(done) = rx.try_recv() {
-                for (k, v) in done.delta {
-                    state.set(&k, v);
-                }
-                if let Some((name, f)) = done.again {
-                    state.rerun_later(&name, f);
-                }
+                state.land(done, &mut Vec::new());
             }
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -5827,6 +5893,54 @@ mod tests {
         }
         land(&mut state, &mut rx);
         assert_eq!(state.get_i64("n", -1), 3);
+    }
+
+    /// A schedule is one transaction of its own, as a handler is, in both
+    /// modes: what it holds for its commit — a notice, a file — reaches the
+    /// page, and one that stops, or fails outright, lands nothing and says
+    /// so (spec §15). The compiled page had taken the facts written before
+    /// the stop, in silence, and no notice or file of any schedule.
+    #[test]
+    fn a_schedule_lands_whole_or_not_at_all() {
+        fn says(s: &mut CrowLiveState) {
+            s.set("n", serde_json::json!(1));
+            s.notice("the work is done".to_string());
+            s.download("work.csv", b"a,b".to_vec());
+        }
+        fn stops(s: &mut CrowLiveState) {
+            s.set("n", serde_json::json!(5));
+            s.notice("not said".to_string());
+            s.stop("stops stopped: no number".to_string());
+        }
+        fn breaks(s: &mut CrowLiveState) {
+            s.set("n", serde_json::json!(7));
+            panic!("map has no key 'b'");
+        }
+        let mut state = CrowLiveState::new();
+        state.session_id = next_session_id();
+        state.set("n", serde_json::json!(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LaterDone>();
+        state.later_tx = Some(tx);
+        let mut run = |state: &mut CrowLiveState, name: &str, f: fn(&mut CrowLiveState)| {
+            assert!(state.spawn_later(name, f));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while state.later_running(name) {
+                assert!(std::time::Instant::now() < deadline, "the run ends");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            while let Ok(done) = rx.try_recv() {
+                state.land(done, &mut Vec::new());
+            }
+            state.notice.take().map(|(text, _)| text).unwrap_or_default()
+        };
+        assert_eq!(run(&mut state, "says", says), "the work is done");
+        assert_eq!(state.get_i64("n", -1), 1);
+        assert_eq!(std::mem::take(&mut state.downloads), [("work.csv".to_string(), b"a,b".to_vec())]);
+        for (name, f) in [("stops", stops as fn(&mut CrowLiveState)), ("breaks", breaks)] {
+            let told = run(&mut state, name, f);
+            assert!(told.starts_with(&format!("{} stopped, and nothing changed", name)), "{}", told);
+            assert_eq!(state.get_i64("n", -1), 1, "{} landed nothing", name);
+        }
     }
 
     /// A handler that fails outright rolls its transaction back before its
