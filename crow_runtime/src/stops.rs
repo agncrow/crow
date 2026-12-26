@@ -260,6 +260,12 @@ pub fn cells(what: &str, dims: &[usize]) -> Result<usize, String> {
     if n > MOST as u128 {
         return Err(too_large(what, n));
     }
+    // (a size of 0 leaves nothing to hold, but the strides are the other
+    // sizes multiplied, in the machine's own whole numbers)
+    let strides = dims.iter().fold(1u128, |acc, &d| acc.saturating_mul(d.max(1) as u128));
+    if strides > isize::MAX as u128 {
+        return Err(too_large(what, strides));
+    }
     Ok(n as usize)
 }
 

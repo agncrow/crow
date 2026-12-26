@@ -429,7 +429,7 @@ pub fn shaped(t: &CrowTensor, dims: Vec<i64>) -> Result<CrowTensor, String> {
 
 pub fn reshape(t: &CrowTensor, sizes: &[i64]) -> Result<CrowTensor, String> {
     let shape: Vec<usize> = sizes.iter().map(|&n| stops::size("reshape", n)).collect::<Result<_, _>>()?;
-    let n: usize = shape.iter().product();
+    let n = stops::cells("reshape", &shape)?;
     if n != t.len() {
         return Err(format!("reshape: {} values cannot fill shape {:?} ({} values)", t.len(), shape, n));
     }
@@ -941,6 +941,27 @@ mod tests {
         assert_eq!(full(&[2], 7.0).map(|t| t.to_vec()), Ok(vec![7.0, 7.0]));
         assert_eq!(arange(0.0, 1.0, 0.0).map(|_| ()), Err("arange: step cannot be zero".to_string()));
         assert_eq!(linspace(0.0, 1.0, 3).map(|t| t.to_vec()), Ok(vec![0.0, 0.5, 1.0]));
+    }
+
+    /// A shape whose sizes multiply past 64 bits is too large in Crow's
+    /// words, a size of 0 among them or not (it had stopped as an integer
+    /// overflow).
+    #[test]
+    fn a_shape_past_sixty_four_bits_is_too_large() {
+        let one = CrowTensor::from_vec(vec![1.0], vec![1]);
+        let none = CrowTensor::from_vec(vec![], vec![0]);
+        for (made, what) in [
+            (reshape(&one, &[1 << 33, 1 << 33]), "reshape"),
+            (reshape(&none, &[0, 1 << 33, 1 << 33]), "reshape"),
+            (zeros(&[0, 1 << 33, 1 << 33]), "zeros"),
+            (full(&[1 << 33, 0, 1 << 33], 1.0), "full"),
+            (zeros(&[1 << 33, 1 << 33]), "zeros"),
+        ] {
+            let e = made.map(|t| t.shape().to_vec()).expect_err("a shape past 64 bits");
+            assert!(e.starts_with(&format!("{what}: a size too large to hold")), "{e}");
+        }
+        assert_eq!(reshape(&none, &[0, 7]).map(|t| t.shape().to_vec()), Ok(vec![0, 7]));
+        assert_eq!(zeros(&[3, 0]).map(|t| t.shape().to_vec()), Ok(vec![3, 0]));
     }
 
     #[test]
