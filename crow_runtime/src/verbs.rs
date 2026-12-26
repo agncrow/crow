@@ -186,18 +186,49 @@ impl Window {
     }
 }
 
+/// The column a span is measured on: whole numbers (a moment's
+/// milliseconds, ints), which keep every digit — a clock of nanoseconds is
+/// past those a float holds — or floats.
+#[derive(Clone, Copy)]
+enum Clock<'a> {
+    Whole(&'a [i64]),
+    Float(&'a [f64]),
+}
+
+impl Clock<'_> {
+    fn earlier(self, a: usize, b: usize) -> bool {
+        match self {
+            Clock::Whole(t) => t[a] < t[b],
+            Clock::Float(t) => t[a] < t[b],
+        }
+    }
+
+    /// Whether row `a`, no later than row `b`, lies `span` or more before it.
+    fn left(self, a: usize, b: usize, span: f64) -> bool {
+        match self {
+            Clock::Whole(t) => t[b].abs_diff(t[a]) as f64 >= span,
+            Clock::Float(t) => t[a] <= t[b] - span,
+        }
+    }
+
+    fn is_nan(self, row: usize) -> bool {
+        matches!(self, Clock::Float(t) if t[row].is_nan())
+    }
+}
+
 /// Where each row's window starts within its partition: `n` rows back (every
 /// row so far when `n` is 0), or the rows whose clock is within `span` before
 /// the row's own — the partition in ascending order of its clock, or the
-/// reason it is not.
-fn window_starts(rows: &[usize], n: usize, clock: Option<(&[f64], f64)>, on: &str) -> Result<Vec<usize>, String> {
+/// reason it is not. A row is in its own window whatever the span (one below
+/// the step of a float that large had run on past the last row).
+fn window_starts(rows: &[usize], n: usize, clock: Option<(Clock, f64)>, on: &str) -> Result<Vec<usize>, String> {
     match clock {
         None => Ok((0..rows.len()).map(|k| if n == 0 { 0 } else { k.saturating_sub(n - 1) }).collect()),
         Some((t, span)) => {
             let mut start = 0;
             let mut out = Vec::with_capacity(rows.len());
             for k in 0..rows.len() {
-                if k > 0 && t[rows[k]] < t[rows[k - 1]] {
+                if k > 0 && t.earlier(rows[k], rows[k - 1]) {
                     return Err(format!(
                         "window: a span is measured along '{}' in ascending order, and row {} comes after row {} but is earlier — sort[df, '{}'] first",
                         on,
@@ -206,7 +237,7 @@ fn window_starts(rows: &[usize], n: usize, clock: Option<(&[f64], f64)>, on: &st
                         on
                     ));
                 }
-                while t[rows[start]] <= t[rows[k]] - span {
+                while start < k && t.left(rows[start], rows[k], span) {
                     start += 1;
                 }
                 out.push(start);
@@ -257,17 +288,17 @@ impl CrowFrame {
         // the clock a span is measured on: a moment's column in
         // milliseconds, numbers as they are; a row with no clock is in no
         // window
-        let clock: Option<(Vec<f64>, f64)> = if timed {
+        let clock: Option<(Clock, f64)> = if timed {
             let oi = self.col_index(on).ok_or_else(|| format!("window: column '{}' not found", on))?;
             let valid = self.validity[oi].as_ref();
-            let (values, scaled): (Vec<f64>, f64) = match self.data[oi].as_ref() {
-                Column::DateTime(ms, _) => (ms.iter().map(|m| *m as f64).collect(), span * 1000.0),
-                Column::Int(v) => (v.iter().map(|x| *x as f64).collect(), span),
-                Column::Float(v) => (v.clone(), span),
+            let (values, scaled) = match self.data[oi].as_ref() {
+                Column::DateTime(ms, _) => (Clock::Whole(ms), span * 1000.0),
+                Column::Int(v) => (Clock::Whole(v), span),
+                Column::Float(v) => (Clock::Float(v), span),
                 other => return Err(format!("window: on = '{}' names a column of {}, and a span is measured on moments or numbers", on, other.dtype_name())),
             };
             for (row, id) in ids.iter_mut().enumerate() {
-                if !valid[row] || values[row].is_nan() {
+                if !valid[row] || values.is_nan(row) {
                     *id = u32::MAX;
                 }
             }
@@ -320,7 +351,7 @@ impl CrowFrame {
                 Ok(CrowColumn { data: Arc::new(Column::Int(out)), valid: Arc::new(present) })
             }
             Window::Agg(agg) => {
-                let starts: Vec<Vec<usize>> = members.iter().map(|rows| window_starts(rows, n, clock.as_ref().map(|(t, s)| (t.as_slice(), *s)), on)).collect::<Result<_, _>>()?;
+                let starts: Vec<Vec<usize>> = members.iter().map(|rows| window_starts(rows, n, clock, on)).collect::<Result<_, _>>()?;
                 self.aggregate_windows(col, ci, agg, &members, &starts, &in_partition)
             }
         }
@@ -822,6 +853,30 @@ fn shared_codes<'a>(l: &'a Column, lv: &Validity, r: &'a Column, rv: &Validity) 
     }
 }
 
+/// For each row of the left clock, the row of the right one, of the same
+/// keys, that is the latest at or before it (each side a clock, which of
+/// its cells are there, and its keys' codes); a NaN is no time.
+fn latest_at<T: Copy + PartialOrd>((lt, lv, lcodes): (&[T], &Validity, &[Vec<u32>]), (rt, rv, rcodes): (&[T], &Validity, &[Vec<u32>])) -> Vec<Option<usize>> {
+    let timed = |t: T, there: bool| there && t.partial_cmp(&t).is_some();
+    let keyed = |codes: &[Vec<u32>], row: usize| if codes.is_empty() { Some(Key::Few([0; 4])) } else { key_of(codes, row) };
+    let mut groups: HashMap<Key, Vec<(T, usize)>> = HashMap::new();
+    for (row, &t) in rt.iter().enumerate().filter(|&(row, &t)| timed(t, rv[row])) {
+        if let Some(k) = keyed(rcodes, row) {
+            groups.entry(k).or_default().push((t, row));
+        }
+    }
+    for rows in groups.values_mut() {
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    }
+    lt.iter()
+        .enumerate()
+        .map(|(row, &t)| {
+            let rows = groups.get(&keyed(lcodes, row).filter(|_| timed(t, lv[row]))?)?;
+            rows.partition_point(|(at, _)| *at <= t).checked_sub(1).map(|i| rows[i].1)
+        })
+        .collect()
+}
+
 impl CrowFrame {
     /// `join[a, b, keys, how]`: the rows of both whose keys match (`inner`),
     /// with every row of the left (`left`), of the right (`right`), of
@@ -944,50 +999,30 @@ impl CrowFrame {
     }
 
     /// The pairs of an as-of join: for each left row, the right row of the
-    /// same exact keys whose clock is the latest at or before the left's.
+    /// same exact keys whose clock is the latest at or before the left's —
+    /// two clocks of whole numbers compared digit by digit (a clock of
+    /// nanoseconds read as floats had matched a row after its own), an int
+    /// clock with a float one as floats.
     fn asof_pairs(&self, other: &CrowFrame, lc: usize, rc: usize, lcodes: &[Vec<u32>], rcodes: &[Vec<u32>]) -> Result<(Vec<Option<usize>>, Vec<Option<usize>>), String> {
         let clock = |frame: &CrowFrame, ci: usize, side: &str| -> Result<Vec<f64>, String> {
             Ok(match frame.data[ci].as_ref() {
-                Column::DateTime(ms, _) => ms.iter().map(|m| *m as f64).collect(),
-                Column::Int(v) => v.iter().map(|x| *x as f64).collect(),
+                Column::Int(v) | Column::DateTime(v, _) => v.iter().map(|x| *x as f64).collect(),
                 Column::Float(v) => v.clone(),
                 other => return Err(format!("join: an as-of join matches its last key by time, and the {} frame's '{}' holds {}", side, frame.columns[ci], other.dtype_name())),
             })
         };
-        let lt = clock(self, lc, "left")?;
-        let rt = clock(other, rc, "right")?;
-        let same_kind = matches!((self.data[lc].as_ref(), other.data[rc].as_ref()), (Column::DateTime(..), Column::DateTime(..)) | (Column::Int(_) | Column::Float(_), Column::Int(_) | Column::Float(_)));
-        if !same_kind {
-            return Err(format!("join: the as-of key '{}' holds {} on the left and {} on the right", self.columns[lc], self.data[lc].dtype_name(), other.data[rc].dtype_name()));
-        }
         let (lv, rv) = (self.validity[lc].as_ref(), other.validity[rc].as_ref());
-        let mut groups: HashMap<Key, Vec<(f64, usize)>> = HashMap::new();
-        for row in 0..other.nrows() {
-            if !rv[row] || rt[row].is_nan() {
-                continue;
+        let right = match (self.data[lc].as_ref(), other.data[rc].as_ref()) {
+            (Column::Int(l), Column::Int(r)) | (Column::DateTime(l, _), Column::DateTime(r, _)) => latest_at((l, lv, lcodes), (r, rv, rcodes)),
+            (l, r) => {
+                let (lt, rt) = (clock(self, lc, "left")?, clock(other, rc, "right")?);
+                if matches!(l, Column::DateTime(..)) || matches!(r, Column::DateTime(..)) {
+                    return Err(format!("join: the as-of key '{}' holds {} on the left and {} on the right", self.columns[lc], l.dtype_name(), r.dtype_name()));
+                }
+                latest_at((&lt, lv, lcodes), (&rt, rv, rcodes))
             }
-            if let Some(k) = key_of(rcodes, row).or_else(|| (rcodes.is_empty()).then(|| Key::Few([0; 4]))) {
-                groups.entry(k).or_default().push((rt[row], row));
-            }
-        }
-        for rows in groups.values_mut() {
-            rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
-        }
-        let mut left_indices = Vec::with_capacity(self.nrows());
-        let mut right_indices = Vec::with_capacity(self.nrows());
-        for row in 0..self.nrows() {
-            left_indices.push(Some(row));
-            let key = key_of(lcodes, row).or_else(|| (lcodes.is_empty()).then(|| Key::Few([0; 4])));
-            let hit = match key {
-                Some(k) if lv[row] && !lt[row].is_nan() => groups.get(&k).and_then(|rows| {
-                    let at = rows.partition_point(|(t, _)| *t <= lt[row]);
-                    at.checked_sub(1).map(|i| rows[i].1)
-                }),
-                _ => None,
-            };
-            right_indices.push(hit);
-        }
-        Ok((left_indices, right_indices))
+        };
+        Ok(((0..self.nrows()).map(Some).collect(), right))
     }
 
     /// The joined frame from the pairs of rows: the left's columns, then
@@ -1717,5 +1752,29 @@ mod tests {
         assert_eq!(column(&f.sort("k", true).expect("sorted"), "v").0, Column::Int(vec![3, 1, 2]));
         assert_eq!(column(&f.sort_keys(&["k", "v"], &[false, false]).expect("sorted"), "v").0, Column::Int(vec![1, 2, 3]));
         assert_eq!(column(&f.sort_keys(&["k", "v"], &[true, false]).expect("sorted"), "v").0, Column::Int(vec![3, 1, 2]));
+    }
+
+    /// A clock of whole numbers is measured in whole numbers: nanoseconds
+    /// of today are past the digits a float holds, and a span shorter than
+    /// a float's step had run past the frame's end, or taken a row late;
+    /// an as-of join had matched a row after its own
+    #[test]
+    fn a_clock_of_nanoseconds_keeps_its_digits() {
+        let t = 1_700_000_000_000_000_000;
+        let f = frame(&[("t", Column::Int(vec![t, t + 50, t + 120, t + 500]), None), ("x", Column::Int(vec![1, 2, 3, 4]), None)]);
+        // (pandas 2.1: Series(x, to_datetime(t)).rolling('100ns').sum())
+        assert_eq!(f.window_over("x", "sum", 0, &[], 100.0, "t").map(|c| (*c.data).clone()), Ok(Column::Int(vec![1, 3, 5, 4])));
+        let g = frame(&[("t", Column::Int(vec![t, t + 100, t + 200]), None), ("x", Column::Int(vec![1, 2, 3]), None)]);
+        let h = frame(&[("t", Column::Int(vec![t + 50, t + 150]), None), ("y", Column::Int(vec![10, 20]), None)]);
+        let j = g.join_keys(&h, &["t"], "asof").expect("joined");
+        assert_eq!(column(&j, "y"), (Column::Int(vec![0, 10, 20]), vec![false, true, true]));
+        // a float clock whose span is under its step still holds each row's own cell
+        let k = frame(&[("t", Column::Float(vec![1e17, 2e17]), None), ("x", Column::Int(vec![1, 2]), None)]);
+        assert_eq!(k.window_over("x", "sum", 0, &[], 1.0, "t").map(|c| (*c.data).clone()), Ok(Column::Int(vec![1, 2])));
+        // an int clock beside a float one is matched by value
+        let m = frame(&[("t", Column::Float(vec![1.5, 2.5]), None), ("y", Column::Int(vec![10, 20]), None)]);
+        let n = frame(&[("t", Column::Int(vec![1, 2, 3]), None), ("x", Column::Int(vec![1, 2, 3]), None)]);
+        let j = n.join_keys(&m, &["t"], "asof").expect("joined");
+        assert_eq!(column(&j, "y"), (Column::Int(vec![0, 10, 20]), vec![false, true, true]));
     }
 }
