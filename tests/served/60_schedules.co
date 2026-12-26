@@ -1,0 +1,42 @@
+--- A schedule is a transaction of its own, as a handler is: what it wrote
+--- lands with what it says and the file it hands over; one that stops
+--- lands nothing and says so; what a page's init schedules lands on it.
+--- (Compiled, a stopped one had landed what it wrote before the stop, a
+--- notice or a file was dropped, and init's work landed nowhere.)
+use web, ui
+
+opened = 'no'
+count = 0
+
+fn open_work[]
+    opened = 'yes'
+
+fn start[]
+    later[open_work]
+
+fn works[]
+    count = count + 1
+    notice['counted to `count`']
+    download['n\n`count`\n', 'count.csv']
+
+fn go_works[]
+    later[works]
+
+fn stops[]
+    count = count + 100
+    n = int['no number']
+    count = count + n
+
+fn go_stops[]
+    later[stops]
+
+view render[]
+    return stack[
+        p['opened `opened`, count `count`'],
+        p['said: `notice.text`'],
+        button['Work', click = go_works],
+        button['Stop', click = go_stops]
+    ]
+
+serve[3600]
+page['/', render, init = start]

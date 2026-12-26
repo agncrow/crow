@@ -1,0 +1,10 @@
+[
+  {"expect": "opened yes, count 0"},
+  {"event": "go_works"},
+  {"expect": "opened yes, count 1"},
+  {"expect": "said: counted to 1"},
+  {"downloaded": "count.csv", "holds": "n\n1\n"},
+  {"event": "go_stops"},
+  {"expect": "opened yes, count 1"},
+  {"expect": "stops stopped, and nothing changed"}
+]
