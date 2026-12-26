@@ -12,7 +12,7 @@ use crate::ast::{BinOp, Expr, Stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::schema::Schema;
-use super::sql_facts::{Facts, ParamLit, Rhs, SetVal, SqlCall, SqlKind};
+use super::sql_facts::{Facts, ParamLit, Rhs, SetVal, SqlCall, SqlKind, Term};
 use super::{Hazard, HazardKind};
 
 pub fn analyze(stmts: &[Stmt], facts: &Facts, schema: &Schema, file: &str) -> Vec<Hazard> {
@@ -132,19 +132,10 @@ fn inspect_exprs_in_stmt(stmt: &Stmt, line: usize, scope: &Scope, ctx: &mut Ctx)
 fn check_lost_update(update: &SqlCall, scope: &Scope, ctx: &mut Ctx) {
     let Some(table) = &update.table else { return };
     for (col, sv) in &update.set_cols {
-        if !matches!(sv, SetVal::Placeholder) {
-            continue;
-        }
         // Which param feeds this column's placeholder?
-        let Some(idx) = update
-            .slots
-            .iter()
-            .position(|s| s.as_deref() == Some(col.as_str()))
-        else {
-            continue;
-        };
+        let SetVal::Placeholder(idx) = sv else { continue };
         let Some(ParamLit::Var(Some(param_var))) =
-            update.params.as_ref().and_then(|p| p.get(idx))
+            update.params.as_ref().and_then(|p| p.get(*idx))
         else {
             continue;
         };
@@ -178,15 +169,20 @@ fn check_lost_update(update: &SqlCall, scope: &Scope, ctx: &mut Ctx) {
 
 fn check_assumed_unique(read: &SqlCall, access_line: usize, ctx: &mut Ctx) {
     let Some(table) = &read.table else { return };
-    let (key_cols, partial) = split_filters(read);
-    if key_cols.len() != 1 || !partial.is_empty() {
+    // (a join's rows are not the table's; `count(*)` answers one, and an
+    // ORDER BY says which is first)
+    if read.joined || read.chosen {
+        return;
+    }
+    let (key_cols, partial, whole) = split_filters(read);
+    if key_cols.len() != 1 || !partial.is_empty() || !whole {
         return;
     }
     let col = &key_cols[0];
     let covered = ctx
         .schema
         .table(table)
-        .map(|ts| ts.unique_covers(&[col.clone()], &[]))
+        .map(|ts| ts.view || ts.unique_covers(&[col.clone()], &[]))
         .unwrap_or(true); // unknown table already reported by 1f
     if covered {
         return;
@@ -215,36 +211,31 @@ fn check_guarded_writes(body: &[Stmt], read: &SqlCall, guard_line: usize, ctx: &
         if write.kind != SqlKind::Insert {
             continue; // v1: the classic guarded-INSERT shape only
         }
-        if write.table.as_deref() != Some(read_table.as_str()) {
+        if write.table.as_deref() != Some(read_table.as_str()) || read.joined {
             continue;
         }
-        let (key_cols, partial) = split_filters(read);
+        let (key_cols, partial, whole) = split_filters(read);
         if key_cols.is_empty() {
             continue; // nothing identity-shaped to be unique on
         }
         let covered = ctx
             .schema
             .table(read_table)
-            .map(|ts| ts.unique_covers(&key_cols, &partial))
+            .map(|ts| whole && ts.unique_covers(&key_cols, &partial))
             .unwrap_or(false);
         if covered {
             continue;
         }
 
-        let invariant = if partial.is_empty() {
-            format!("at most one {} row per {}", read_table, key_cols.join(" + "))
-        } else {
-            format!(
-                "at most one {} {} row per {}",
-                partial
-                    .iter()
-                    .map(|(_, v)| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                read_table,
-                key_cols.join(" + ")
-            )
-        };
+        // `status = 'active'` is said as a word, any other condition as the
+        // statement has it
+        let other = |t: &Term| read.where_more.iter().any(|(_, held)| held.as_ref() == Some(t));
+        let words: String = partial.iter().filter(|t| !other(t)).filter_map(|t| t.equal.as_ref()).map(|(_, v)| format!("{} ", v.trim_matches('\''))).collect();
+        let more: Vec<&str> = read.where_more.iter().map(|(text, _)| text.as_str()).collect();
+        let mut invariant = format!("at most one {}{} row per {}", words, read_table, key_cols.join(" + "));
+        if !more.is_empty() {
+            invariant.push_str(&format!(" where {}", more.join(" and ")));
+        }
 
         let key = format!("write_skew:{}:{}:{}", read_table, read.line, write.line);
         if ctx.fired.insert(key) {
@@ -254,6 +245,7 @@ fn check_guarded_writes(body: &[Stmt], read: &SqlCall, guard_line: usize, ctx: &
                     invariant,
                     key_cols: key_cols.clone(),
                     partial: partial.clone(),
+                    whole,
                     read_line: read.line,
                     write_line: write.line,
                 },
@@ -264,39 +256,27 @@ fn check_guarded_writes(body: &[Stmt], read: &SqlCall, guard_line: usize, ctx: &
     }
 }
 
-/// Split a read's equality filters into identity-shaped key columns (bound to
-/// program values) and literal predicate columns. Placeholder filters resolve
-/// through the params array: `status = ?` with `'active'` at that position is
-/// a literal predicate, not a key.
-pub fn split_filters(read: &SqlCall) -> (Vec<String>, Vec<(String, String)>) {
+/// Split a read's filters into identity-shaped key columns (bound to program
+/// values) and the terms beside them that a rule of the table can hold: a
+/// parameter given as a literal is one — `status = ?` with `'active'` at its
+/// place is a predicate, not a key. The third says whether that is all of
+/// them: `at > ?` is a filter no rule can hold.
+pub fn split_filters(read: &SqlCall) -> (Vec<String>, Vec<Term>, bool) {
     let mut key_cols = Vec::new();
     let mut partial = Vec::new();
-    let mut placeholder_idx = 0usize;
     for (col, rhs) in &read.where_eq {
-        match rhs {
-            Rhs::Literal(v) => partial.push((col.clone(), v.clone())),
-            Rhs::Placeholder => {
-                let lit = read
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get(placeholder_idx))
-                    .and_then(|p| match p {
-                        ParamLit::Str(s) => Some(s.to_lowercase()),
-                        ParamLit::Int(n) => Some(n.to_string()),
-                        ParamLit::Float(f) => Some(f.to_string()),
-                        ParamLit::Bool(b) => Some(b.to_string()),
-                        ParamLit::Var(_) => None,
-                    });
-                placeholder_idx += 1;
-                match lit {
-                    Some(v) => partial.push((col.clone(), v)),
-                    None => key_cols.push(col.clone()),
-                }
-            }
-            Rhs::Expr => key_cols.push(col.clone()),
+        let literal = match rhs {
+            Rhs::Literal(v) => Some(v.clone()),
+            Rhs::Placeholder(n) => read.params.as_ref().and_then(|p| p.get(*n)).and_then(|p| p.in_sql()),
+            Rhs::Expr => None,
+        };
+        match literal {
+            Some(v) => partial.push(Term::equal(col, &v)),
+            None => key_cols.push(col.clone()),
         }
     }
-    (key_cols, partial)
+    partial.extend(read.where_more.iter().filter_map(|(_, held)| held.clone()));
+    (key_cols, partial, read.where_more.iter().all(|(_, held)| held.is_some()))
 }
 
 fn collect_write_calls<'a>(

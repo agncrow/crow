@@ -8,6 +8,7 @@ use crate::ast::{Expr, Stmt};
 use sqlparser::ast as sql;
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser as SqlParser;
+use sqlparser::tokenizer::{Location, Token, Tokenizer};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,7 +23,9 @@ pub enum SqlKind {
 /// Right-hand side of an equality filter `col = X` in a WHERE clause.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rhs {
-    Placeholder,
+    /// The parameter of this number, from 0.
+    Placeholder(usize),
+    /// A literal as SQL writes it: `'active'`, `5`, `TRUE`.
     Literal(String),
     Expr,
 }
@@ -30,8 +33,10 @@ pub enum Rhs {
 /// Value written to a column in SET / VALUES.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetVal {
+    /// A literal as SQL writes it.
     Constant(String),
-    Placeholder,
+    /// The parameter of this number, from 0.
+    Placeholder(usize),
     /// col = col + ? / col - ? — already-atomic in-place arithmetic.
     SelfArith,
     Expr,
@@ -50,6 +55,125 @@ pub enum ParamLit {
     Var(Option<String>),
 }
 
+impl ParamLit {
+    /// The literal as SQL writes it; None for a value the program works out.
+    pub fn in_sql(&self) -> Option<String> {
+        match self {
+            ParamLit::Int(n) => Some(n.to_string()),
+            ParamLit::Float(f) => Some(f.to_string()),
+            ParamLit::Str(s) => Some(text_in_sql(s)),
+            ParamLit::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
+            ParamLit::Var(_) => None,
+        }
+    }
+}
+
+fn text_in_sql(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// A condition on one column and literals alone, as a rule of its table can
+/// hold it: `status = 'active'`, `closed_at IS NULL`, `qty > 0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Term {
+    pub text: String,
+    /// The column and the literal, of an equality.
+    pub equal: Option<(String, String)>,
+}
+
+/// A table's or a column's name as a statement holds it: in quotes where it
+/// is a word of SQL's own, or has more in it than letters, digits and `_`.
+pub fn sql_name(name: &str) -> String {
+    use sqlparser::keywords::{RESERVED_FOR_COLUMN_ALIAS, RESERVED_FOR_TABLE_ALIAS};
+    let plain = !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+    let word = name.to_uppercase();
+    let kept = RESERVED_FOR_COLUMN_ALIAS.iter().chain(RESERVED_FOR_TABLE_ALIAS).any(|k| format!("{:?}", k) == word) || matches!(word.as_str(), "TABLE" | "INDEX" | "USER" | "TO" | "CHECK" | "DEFAULT" | "VALUES" | "PRIMARY" | "UNIQUE" | "REFERENCES" | "CASE" | "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "NOT" | "NULL" | "IN" | "IS" | "AS" | "BY");
+    if plain && !kept { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+}
+
+impl Term {
+    pub fn equal(col: &str, literal: &str) -> Term {
+        Term { text: format!("{} = {}", sql_name(col), literal), equal: Some((col.to_string(), literal.to_string())) }
+    }
+
+    /// Whether two say the same: `done = 1` is `done = TRUE`.
+    pub fn same(&self, other: &Term) -> bool {
+        let number = |v: &str| match v {
+            "TRUE" => "1".to_string(),
+            "FALSE" => "0".to_string(),
+            v => v.to_string(),
+        };
+        match (&self.equal, &other.equal) {
+            (Some((a, v)), Some((b, w))) => a == b && number(v) == number(w),
+            _ => self.text == other.text,
+        }
+    }
+}
+
+/// The terms a predicate joins with AND, or None when one is more than a
+/// column and literals.
+pub fn terms(e: &sql::Expr) -> Option<Vec<Term>> {
+    match e {
+        sql::Expr::Nested(inner) => terms(inner),
+        sql::Expr::BinaryOp { left, op: sql::BinaryOperator::And, right } => {
+            let mut all = terms(left)?;
+            all.extend(terms(right)?);
+            Some(all)
+        }
+        _ => Some(vec![term(e)?]),
+    }
+}
+
+/// A condition as a term, however it is wrapped: Postgres shows an index's
+/// as `((status)::text = 'active'::text)`.
+fn term(e: &sql::Expr) -> Option<Term> {
+    use sql::BinaryOperator as Op;
+    let said = |text: String| Some(Term { text, equal: None });
+    let column = |e: &sql::Expr| ident_of(bare(e));
+    let literal = |e: &sql::Expr| literal_text(bare(e));
+    let flag = |c: String, on: bool| Some(Term::equal(&c, if on { "TRUE" } else { "FALSE" }));
+    match bare(e) {
+        sql::Expr::BinaryOp { left, op, right } => {
+            // (`5 < qty` is `qty > 5`)
+            let (c, op, v) = match (column(left), literal(right)) {
+                (Some(c), Some(v)) => (c, op.clone(), v),
+                _ => {
+                    let turned = match op {
+                        Op::Lt => Op::Gt,
+                        Op::LtEq => Op::GtEq,
+                        Op::Gt => Op::Lt,
+                        Op::GtEq => Op::LtEq,
+                        other => other.clone(),
+                    };
+                    (column(right)?, turned, literal(left)?)
+                }
+            };
+            match op {
+                Op::Eq => Some(Term::equal(&c, &v)),
+                Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq => said(format!("{} {} {}", sql_name(&c), op, v)),
+                _ => None,
+            }
+        }
+        sql::Expr::IsNull(x) => said(format!("{} IS NULL", sql_name(&column(x)?))),
+        sql::Expr::IsNotNull(x) => said(format!("{} IS NOT NULL", sql_name(&column(x)?))),
+        sql::Expr::InList { expr, list, negated } => {
+            let held: Option<Vec<String>> = list.iter().map(literal).collect();
+            said(format!("{} {}IN ({})", sql_name(&column(expr)?), if *negated { "NOT " } else { "" }, held?.join(", ")))
+        }
+        // a flag alone: `WHERE done`, `WHERE NOT done`
+        sql::Expr::UnaryOp { op: sql::UnaryOperator::Not, expr } => flag(column(expr)?, false),
+        e => flag(column(e)?, true),
+    }
+}
+
+/// An expression without its parentheses and casts.
+fn bare(e: &sql::Expr) -> &sql::Expr {
+    match e {
+        sql::Expr::Nested(x) | sql::Expr::Cast { expr: x, .. } => bare(x),
+        e => e,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SqlCall {
     pub line: usize,
@@ -58,8 +182,25 @@ pub struct SqlCall {
     pub conn_var: Option<String>,
     /// Enclosing function name; None at top level.
     pub func: Option<String>,
+    /// The branches the call stands in, outermost first: which `if`, and
+    /// whether in its first arm. Two calls in the two arms of one never both
+    /// run.
+    pub arms: Vec<(usize, bool)>,
     pub kind: SqlKind,
+    /// The table the statement is about: the one it writes, or the first it
+    /// reads.
     pub table: Option<String>,
+    /// Every table it names as its source or target; not one the program
+    /// does not declare (`sqlite_master`), nor a `WITH` query.
+    pub tables: Vec<String>,
+    /// Another source stands beside `table`: a condition on `table` alone
+    /// does not say how many rows come back.
+    pub joined: bool,
+    /// One row comes back however many match (`count(*)`), or the statement
+    /// says which comes first (ORDER BY).
+    pub chosen: bool,
+    /// Every column it names, with the tables it may be a column of.
+    pub columns: Vec<(Vec<String>, String)>,
     /// Projected columns for SELECT (empty when `*`).
     pub select_cols: Vec<String>,
     pub star: bool,
@@ -67,10 +208,14 @@ pub struct SqlCall {
     pub set_cols: Vec<(String, SetVal)>,
     /// AND-connected equality filters.
     pub where_eq: Vec<(String, Rhs)>,
-    /// Column associated with each `?` placeholder, in order of appearance.
+    /// Its other filters, as the statement says them, each with the term a
+    /// rule of the table can hold it as, when one can.
+    pub where_more: Vec<(String, Option<Term>)>,
+    /// One for each `?`, in order of appearance: the column of `table` it is
+    /// compared with or written to, when it is one.
     pub slots: Vec<Option<String>>,
-    pub placeholders: usize,
-    /// Literal kinds of the Crow-side params array, when it is an array literal.
+    /// Literal kinds of the Crow-side params array, when it is an array
+    /// literal and the statement's parameters are `?`s.
     pub params: Option<Vec<ParamLit>>,
     /// Variable the result was assigned to (`x = query[...]`).
     pub result_var: Option<String>,
@@ -85,6 +230,11 @@ pub struct Facts {
     pub calls: Vec<SqlCall>,
     /// Names of functions passed to transact[…] — their writes are transactional.
     pub transact_fns: BTreeSet<String>,
+    /// Where the walk stands: the arms around it, how many `if`s it met,
+    /// and how many loops it is in.
+    arms: Vec<(usize, bool)>,
+    ifs: usize,
+    loops: usize,
 }
 
 pub fn collect(stmts: &[Stmt]) -> Facts {
@@ -93,7 +243,13 @@ pub fn collect(stmts: &[Stmt]) -> Facts {
     facts
 }
 
+/// Whether a block hands back what follows it: its last statement returns.
+fn returns(body: &[Stmt]) -> bool {
+    matches!(body.iter().rev().find(|s| !matches!(s, Stmt::Line(_))), Some(Stmt::Return(_)))
+}
+
 fn walk_stmts(stmts: &[Stmt], func: Option<&str>, line: &mut usize, facts: &mut Facts) {
+    let outer = facts.arms.len();
     for stmt in stmts {
         match stmt {
             Stmt::Line(n) => *line = *n,
@@ -107,7 +263,9 @@ fn walk_stmts(stmts: &[Stmt], func: Option<&str>, line: &mut usize, facts: &mut 
             }
             Stmt::FnDecl { name, body, .. } => {
                 let mut fn_line = *line;
+                let around = (std::mem::take(&mut facts.arms), std::mem::take(&mut facts.loops));
                 walk_stmts(body, Some(name), &mut fn_line, facts);
+                (facts.arms, facts.loops) = around;
             }
             Stmt::Return(Some(e)) => walk_expr(e, func, *line, None, facts),
             Stmt::Return(None) => {}
@@ -118,18 +276,44 @@ fn walk_stmts(stmts: &[Stmt], func: Option<&str>, line: &mut usize, facts: &mut 
                 else_body,
             } => {
                 walk_expr(condition, func, *line, None, facts);
+                if facts.loops > 0 {
+                    // (a loop may take one arm and then the other)
+                    walk_stmts(then_body, func, line, facts);
+                    if let Some(eb) = else_body {
+                        walk_stmts(eb, func, line, facts);
+                    }
+                    continue;
+                }
+                facts.ifs += 1;
+                let this = facts.ifs;
+                facts.arms.push((this, true));
                 walk_stmts(then_body, func, line, facts);
+                facts.arms.pop();
+                facts.arms.push((this, false));
                 if let Some(eb) = else_body {
                     walk_stmts(eb, func, line, facts);
+                }
+                // (what follows an arm that returns runs only when the other
+                // was taken)
+                match (returns(then_body), else_body.as_ref().is_some_and(|eb| returns(eb))) {
+                    (true, _) => {}
+                    (false, true) => *facts.arms.last_mut().expect("pushed above") = (this, true),
+                    (false, false) => {
+                        facts.arms.pop();
+                    }
                 }
             }
             Stmt::For { iter, body, .. } => {
                 walk_expr(iter, func, *line, None, facts);
+                facts.loops += 1;
                 walk_stmts(body, func, line, facts);
+                facts.loops -= 1;
             }
             Stmt::While { condition, body } => {
                 walk_expr(condition, func, *line, None, facts);
+                facts.loops += 1;
                 walk_stmts(body, func, line, facts);
+                facts.loops -= 1;
             }
             Stmt::FieldAssign { object, value, .. } => {
                 walk_expr(object, func, *line, None, facts);
@@ -147,6 +331,7 @@ fn walk_stmts(stmts: &[Stmt], func: Option<&str>, line: &mut usize, facts: &mut 
             _ => {}
         }
     }
+    facts.arms.truncate(outer);
 }
 
 fn walk_expr(
@@ -168,6 +353,7 @@ fn walk_expr(
                             func,
                             assign_to,
                         );
+                        call.arms = facts.arms.clone();
                         match args.first() {
                             Some(Expr::Ident(cv)) => call.conn_var = Some(cv.clone()),
                             // another part's connection, as this file spells it
@@ -212,7 +398,9 @@ fn walk_expr(
         Expr::ForExpr { iter, body, .. } => {
             walk_expr(iter, func, line, None, facts);
             let mut l = line;
+            facts.loops += 1;
             walk_stmts(body, func, &mut l, facts);
+            facts.loops -= 1;
         }
         _ => {}
     }
@@ -241,34 +429,43 @@ fn analyze_call(
         line,
         conn_var: None,
         func: func.map(|f| f.to_string()),
+        arms: vec![],
         kind: SqlKind::Other,
         table: None,
+        tables: vec![],
+        joined: false,
+        chosen: false,
+        columns: vec![],
         select_cols: vec![],
         star: false,
         insert_cols: vec![],
         set_cols: vec![],
         where_eq: vec![],
+        where_more: vec![],
         slots: vec![],
-        placeholders: 0,
         params: None,
         result_var: assign_to.map(|s| s.to_string()),
         interpolated: sql_text.contains('`'),
         unparsed: false,
     };
 
-    call.params = params_arg.map(|p| match p {
-        Expr::Array(items) => items
-            .iter()
-            .map(|i| match i {
-                Expr::Int(n) => ParamLit::Int(*n),
-                Expr::Float(f) => ParamLit::Float(*f),
-                Expr::Str(s) => ParamLit::Str(s.clone()),
-                Expr::Bool(b) => ParamLit::Bool(*b),
-                Expr::Ident(v) => ParamLit::Var(Some(v.clone())),
-                _ => ParamLit::Var(None),
-            })
-            .collect(),
-        _ => vec![],
+    // (a list the program worked out is as long as it is: nothing is said
+    // of it)
+    call.params = params_arg.and_then(|p| match p {
+        Expr::Array(items) => Some(
+            items
+                .iter()
+                .map(|i| match i {
+                    Expr::Int(n) => ParamLit::Int(*n),
+                    Expr::Float(f) => ParamLit::Float(*f),
+                    Expr::Str(s) => ParamLit::Str(s.clone()),
+                    Expr::Bool(b) => ParamLit::Bool(*b),
+                    Expr::Ident(v) => ParamLit::Var(Some(v.clone())),
+                    _ => ParamLit::Var(None),
+                })
+                .collect(),
+        ),
+        _ => None,
     });
 
     if call.interpolated {
@@ -278,149 +475,314 @@ fn analyze_call(
     }
 
     let dialect = SQLiteDialect {};
-    let parsed = match SqlParser::parse_sql(&dialect, sql_text) {
+    let Ok(tokens) = Tokenizer::new(&dialect, sql_text).tokenize_with_location() else {
+        call.unparsed = true;
+        return call;
+    };
+    let marks: Vec<(String, Location)> = tokens
+        .iter()
+        .filter_map(|t| match &t.token {
+            Token::Placeholder(p) => Some((p.clone(), t.span.start)),
+            _ => None,
+        })
+        .collect();
+    if marks.iter().any(|(p, _)| p != "?") {
+        // (`?1` twice is one parameter)
+        call.params = None;
+    }
+    call.slots = vec![None; marks.len()];
+    let parsed = match SqlParser::new(&dialect).with_tokens_with_locations(tokens).parse_statements() {
         Ok(stmts) if !stmts.is_empty() => stmts,
         _ => {
             call.unparsed = true;
             return call;
         }
     };
-    analyze_statement(&parsed[0], &mut call);
-    call.placeholders = call.slots.len();
+    let mut reading = Reading { call: &mut call, marks: marks.into_iter().map(|(_, at)| at).collect(), queries: vec![], sources: vec![], aliases: vec![] };
+    reading.statement(&parsed[0]);
     call
 }
 
-fn analyze_statement(stmt: &sql::Statement, call: &mut SqlCall) {
-    match stmt {
-        sql::Statement::Query(q) => {
-            call.kind = SqlKind::Select;
-            if let sql::SetExpr::Select(sel) = q.body.as_ref() {
-                for item in &sel.projection {
-                    match item {
-                        sql::SelectItem::UnnamedExpr(e) => {
-                            if let Some(c) = ident_of(e) {
-                                call.select_cols.push(c);
-                            }
-                        }
-                        sql::SelectItem::ExprWithAlias { expr, .. } => {
-                            if let Some(c) = ident_of(expr) {
-                                call.select_cols.push(c);
-                            }
-                        }
-                        sql::SelectItem::Wildcard(_) | sql::SelectItem::QualifiedWildcard(..) => {
-                            call.star = true;
-                        }
-                        _ => {}
+/// A statement as it is read.
+struct Reading<'a> {
+    call: &'a mut SqlCall,
+    /// Where each `?` stands, in order.
+    marks: Vec<Location>,
+    /// The names its `WITH` gives.
+    queries: Vec<String>,
+    /// What it reads or writes, each by the name the statement calls it, and
+    /// the table it is; None for what is no table of the program's schema.
+    sources: Vec<(String, Option<String>)>,
+    /// The names its select list gives (`count(*) AS n`).
+    aliases: Vec<String>,
+}
+
+impl Reading<'_> {
+    fn statement(&mut self, stmt: &sql::Statement) {
+        match stmt {
+            sql::Statement::Query(q) => {
+                self.queries.extend(q.with.iter().flat_map(|w| w.cte_tables.iter().map(|c| c.alias.name.value.to_lowercase())));
+                match q.body.as_ref() {
+                    // (`WITH … INSERT INTO …`)
+                    sql::SetExpr::Insert(s) | sql::SetExpr::Update(s) | sql::SetExpr::Delete(s) => self.statement(s),
+                    sql::SetExpr::Select(sel) => {
+                        self.call.kind = SqlKind::Select;
+                        self.call.chosen = q.order_by.is_some() || one_row(sel);
+                        self.select(sel);
                     }
-                }
-                if let Some(t) = sel.from.first() {
-                    call.table = table_name(&t.relation);
-                }
-                if let Some(w) = &sel.selection {
-                    collect_where(w, call);
+                    _ => self.call.kind = SqlKind::Select,
                 }
             }
-        }
-        sql::Statement::Insert(ins) => {
-            call.kind = SqlKind::Insert;
-            call.table = object_name_text(ins.table.to_string());
-            call.insert_cols = ins
-                .columns
-                .iter()
-                .filter_map(|c| object_name_text(c.to_string()))
-                .collect();
-            if let Some(src) = &ins.source {
-                if let sql::SetExpr::Values(vals) = src.body.as_ref() {
+            sql::Statement::Insert(ins) => {
+                self.call.kind = SqlKind::Insert;
+                if let sql::TableObject::TableName(name) = &ins.table {
+                    self.sources.push(self.named_table(name, None));
+                }
+                self.sourced();
+                self.call.insert_cols = ins.columns.iter().filter_map(|c| object_name_text(c.to_string())).collect();
+                for col in self.call.insert_cols.clone() {
+                    self.column(None, &col);
+                }
+                if let Some(src) = &ins.source
+                    && let sql::SetExpr::Values(vals) = src.body.as_ref()
+                {
                     for row in &vals.rows {
                         for (i, v) in row.iter().enumerate() {
-                            if is_placeholder(v) {
-                                call.slots.push(call.insert_cols.get(i).cloned());
-                            }
+                            let col = self.call.insert_cols.get(i).cloned();
+                            self.fill(v, col);
                         }
                     }
                 }
             }
-        }
-        sql::Statement::Update(upd) => {
-            let sql::Update {
-                table,
-                assignments,
-                selection,
-                ..
-            } = upd;
-            call.kind = SqlKind::Update;
-            call.table = table_name(&table.relation);
-            for a in assignments {
-                let col = assignment_col(a);
-                let sv = classify_set_value(&a.value, col.as_deref());
-                if is_placeholder(&a.value) || matches!(sv, SetVal::SelfArith) {
-                    if matches!(sv, SetVal::Placeholder) {
-                        call.slots.push(col.clone());
-                    } else if let SetVal::SelfArith = sv {
-                        // self-arith consumes one placeholder on its RHS
-                        if expr_has_placeholder(&a.value) {
-                            call.slots.push(col.clone());
-                        }
+            sql::Statement::Update(upd) => {
+                self.call.kind = SqlKind::Update;
+                self.tables(std::slice::from_ref(&upd.table));
+                if let Some(sql::UpdateTableFromKind::BeforeSet(from) | sql::UpdateTableFromKind::AfterSet(from)) = &upd.from {
+                    self.tables(from);
+                }
+                self.sourced();
+                for a in &upd.assignments {
+                    // (the column set is the table's, whatever else is read)
+                    let Some(col) = assignment_col(a) else { continue };
+                    if let Some(t) = self.call.table.clone() {
+                        self.note(vec![t], &col);
                     }
+                    let set = if let Some(n) = self.number(&a.value) {
+                        self.call.slots[n] = Some(col.clone());
+                        SetVal::Placeholder(n)
+                    } else if let Some(lit) = literal_text(&a.value) {
+                        SetVal::Constant(lit)
+                    } else if let Some(by) = moved_by(&a.value, &col) {
+                        self.fill(by, Some(col.clone()));
+                        SetVal::SelfArith
+                    } else {
+                        SetVal::Expr
+                    };
+                    self.call.set_cols.push((col, set));
                 }
-                if let Some(c) = col {
-                    call.set_cols.push((c, sv));
+                if let Some(w) = &upd.selection {
+                    self.filter(w);
                 }
             }
-            if let Some(w) = selection {
-                collect_where(w, call);
+            sql::Statement::Delete(del) => {
+                self.call.kind = SqlKind::Delete;
+                let (sql::FromTable::WithFromKeyword(tables) | sql::FromTable::WithoutKeyword(tables)) = &del.from;
+                self.tables(tables);
+                if let Some(using) = &del.using {
+                    self.tables(using);
+                }
+                self.sourced();
+                if let Some(w) = &del.selection {
+                    self.filter(w);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn select(&mut self, sel: &sql::Select) {
+        self.tables(&sel.from);
+        self.sourced();
+        for item in &sel.projection {
+            match item {
+                sql::SelectItem::UnnamedExpr(e) => {
+                    let own = self.named(e);
+                    self.call.select_cols.extend(own);
+                }
+                sql::SelectItem::ExprWithAlias { expr, .. } => {
+                    let own = self.named(expr);
+                    self.call.select_cols.extend(own);
+                }
+                sql::SelectItem::Wildcard(_) | sql::SelectItem::QualifiedWildcard(..) => self.call.star = true,
+                _ => {}
             }
         }
-        sql::Statement::Delete(del) => {
-            call.kind = SqlKind::Delete;
-            let (sql::FromTable::WithFromKeyword(tables)
-            | sql::FromTable::WithoutKeyword(tables)) = &del.from;
-            if let Some(t) = tables.first() {
-                call.table = table_name(&t.relation);
-            }
-            if let Some(w) = &del.selection {
-                collect_where(w, call);
+        // (after the list, whose own names it does not see)
+        self.aliases = sel
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                sql::SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        if let Some(w) = &sel.selection {
+            self.filter(w);
+        }
+    }
+
+    /// The tables of a FROM, their joins' with them.
+    fn tables(&mut self, from: &[sql::TableWithJoins]) {
+        for t in from {
+            for relation in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+                let source = match relation {
+                    sql::TableFactor::Table { name, alias, args: None, .. } => self.named_table(name, alias.as_ref()),
+                    // a subquery, or a function's rows
+                    _ => (String::new(), None),
+                };
+                self.sources.push(source);
             }
         }
-        _ => {}
+    }
+
+    /// A name in a FROM: what the statement calls it, and the table it is.
+    /// One of a schema other than the program's own, one the database keeps
+    /// for itself and one of the `WITH`'s are none.
+    fn named_table(&self, name: &sql::ObjectName, alias: Option<&sql::TableAlias>) -> (String, Option<String>) {
+        let parts: Vec<String> = name.0.iter().filter_map(|p| p.as_ident()).map(|i| i.value.to_lowercase()).collect();
+        let table = parts.last().cloned().unwrap_or_default();
+        let ours = match parts.len() {
+            1 => !self.queries.contains(&table) && !table.starts_with("sqlite_") && !table.starts_with("pg_"),
+            2 => parts[0] == "main" || parts[0] == "public",
+            _ => false,
+        };
+        (alias.map(|a| a.name.value.to_lowercase()).unwrap_or_else(|| table.clone()), ours.then_some(table))
+    }
+
+    /// The sources are all known: what the call says of them.
+    fn sourced(&mut self) {
+        self.call.table = self.sources.first().and_then(|(_, t)| t.clone());
+        self.call.joined = self.sources.len() > 1;
+        for t in self.sources.iter().filter_map(|(_, t)| t.as_ref()) {
+            if !self.call.tables.contains(t) {
+                self.call.tables.push(t.clone());
+            }
+        }
+    }
+
+    /// The tables a column may be of, or None when that cannot be told: a
+    /// source that is no table may have it, and so may the select list.
+    fn column_of(&self, qualifier: Option<&str>, col: &str) -> Option<Vec<String>> {
+        if qualifier.is_none() && self.aliases.iter().any(|a| a == col) {
+            return None;
+        }
+        let of: Option<Vec<String>> = self.sources.iter().filter(|(name, _)| qualifier.is_none_or(|q| q == name)).map(|(_, t)| t.clone()).collect();
+        of.filter(|of| !of.is_empty())
+    }
+
+    /// A column the statement names: noted, and its name when it is the
+    /// call's own table's and no other's.
+    fn column(&mut self, qualifier: Option<&str>, col: &str) -> Option<String> {
+        let of = self.column_of(qualifier, col)?;
+        let own = of.len() == 1 && of.first() == self.call.table.as_ref();
+        self.note(of, col);
+        own.then(|| col.to_string())
+    }
+
+    fn note(&mut self, of: Vec<String>, col: &str) {
+        let named = (of, col.to_string());
+        if !self.call.columns.contains(&named) {
+            self.call.columns.push(named);
+        }
+    }
+
+    fn named(&mut self, e: &sql::Expr) -> Option<String> {
+        let col = ident_of(e)?;
+        self.column(qualifier_of(e).as_deref(), &col)
+    }
+
+    /// Which parameter an expression is, when it is a `?`.
+    fn number(&self, e: &sql::Expr) -> Option<usize> {
+        match e {
+            sql::Expr::Value(v) if matches!(&v.value, sql::Value::Placeholder(_)) => self.marks.iter().position(|at| *at == v.span.start),
+            _ => None,
+        }
+    }
+
+    /// The column a `?` stands for.
+    fn fill(&mut self, e: &sql::Expr, col: Option<String>) {
+        if let Some(n) = self.number(e) {
+            self.call.slots[n] = col;
+        }
+    }
+
+    fn filter(&mut self, e: &sql::Expr) {
+        match e {
+            sql::Expr::Nested(inner) => self.filter(inner),
+            sql::Expr::BinaryOp { left, op: sql::BinaryOperator::And, right } => {
+                self.filter(left);
+                self.filter(right);
+            }
+            sql::Expr::BinaryOp { left, op, right } => {
+                // (`? = col` is `col = ?`)
+                let (left, right) = if ident_of(left).is_none() { (right, left) } else { (left, right) };
+                let own = self.named(left);
+                self.fill(right, own.clone());
+                match own {
+                    Some(col) if *op == sql::BinaryOperator::Eq => {
+                        let rhs = match (self.number(right), literal_text(right)) {
+                            (Some(n), _) => Rhs::Placeholder(n),
+                            (None, Some(lit)) => Rhs::Literal(lit),
+                            (None, None) => Rhs::Expr,
+                        };
+                        self.call.where_eq.push((col, rhs));
+                    }
+                    _ => self.more(e),
+                }
+            }
+            _ => self.more(e),
+        }
+    }
+
+    /// A filter that is no equality of the table's own.
+    fn more(&mut self, e: &sql::Expr) {
+        let held = if self.call.joined { None } else { term(e) };
+        self.call.where_more.push((e.to_string(), held));
     }
 }
 
-fn collect_where(e: &sql::Expr, call: &mut SqlCall) {
+/// Whether a SELECT answers one row however many match: aggregates alone,
+/// and no GROUP BY.
+fn one_row(sel: &sql::Select) -> bool {
+    let whole = matches!(&sel.group_by, sql::GroupByExpr::Expressions(by, _) if by.is_empty());
+    let one = |e: &sql::Expr| match e {
+        sql::Expr::Function(f) => f.over.is_none() && matches!(f.name.to_string().to_lowercase().as_str(), "count" | "sum" | "total" | "avg" | "max" | "min" | "group_concat" | "string_agg" | "array_agg" | "json_group_array" | "json_agg" | "jsonb_agg" | "bool_and" | "bool_or"),
+        _ => false,
+    };
+    // (`coalesce(sum(qty), 0)`)
+    let answers = |e: &sql::Expr| {
+        one(e)
+            || matches!(e, sql::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("coalesce")
+                && matches!(&f.args, sql::FunctionArguments::List(l) if matches!(l.args.first(), Some(sql::FunctionArg::Unnamed(sql::FunctionArgExpr::Expr(first))) if one(first))))
+    };
+    whole
+        && !sel.projection.is_empty()
+        && sel.projection.iter().all(|item| match item {
+            sql::SelectItem::UnnamedExpr(e) | sql::SelectItem::ExprWithAlias { expr: e, .. } => answers(bare(e)),
+            _ => false,
+        })
+}
+
+/// What a column is moved by, where it is set to itself and that much more
+/// or less: the `?` of `balance = balance + ?`.
+fn moved_by<'e>(e: &'e sql::Expr, col: &str) -> Option<&'e sql::Expr> {
     match e {
-        sql::Expr::BinaryOp { left, op, right } => match op {
-            sql::BinaryOperator::And => {
-                collect_where(left, call);
-                collect_where(right, call);
-            }
-            sql::BinaryOperator::Eq => {
-                if let Some(col) = ident_of(left) {
-                    let rhs = if is_placeholder(right) {
-                        call.slots.push(Some(col.clone()));
-                        Rhs::Placeholder
-                    } else if let Some(lit) = literal_text(right) {
-                        Rhs::Literal(lit)
-                    } else {
-                        Rhs::Expr
-                    };
-                    call.where_eq.push((col, rhs));
-                } else if is_placeholder(right) {
-                    call.slots.push(None);
-                }
-            }
-            _ => {
-                // Non-equality comparisons still consume placeholders.
-                if expr_has_placeholder(left) || expr_has_placeholder(right) {
-                    call.slots.push(ident_of(left).or_else(|| ident_of(right)));
-                }
-            }
-        },
-        sql::Expr::Nested(inner) => collect_where(inner, call),
-        _ => {
-            if expr_has_placeholder(e) {
-                call.slots.push(None);
-            }
+        sql::Expr::BinaryOp { left, op: sql::BinaryOperator::Plus | sql::BinaryOperator::Minus, right }
+            if ident_of(left).as_deref() == Some(col) && (is_placeholder(right) || literal_text(right).is_some()) =>
+        {
+            Some(right)
         }
+        _ => None,
     }
 }
 
@@ -435,6 +797,15 @@ fn ident_of(e: &sql::Expr) -> Option<String> {
     }
 }
 
+/// The name a column is written after: `n` in `n.title`.
+fn qualifier_of(e: &sql::Expr) -> Option<String> {
+    match e {
+        sql::Expr::CompoundIdentifier(parts) => parts.iter().rev().nth(1).map(|i| i.value.to_lowercase()),
+        sql::Expr::Nested(inner) => qualifier_of(inner),
+        _ => None,
+    }
+}
+
 fn is_placeholder(e: &sql::Expr) -> bool {
     matches!(
         e,
@@ -442,69 +813,28 @@ fn is_placeholder(e: &sql::Expr) -> bool {
     )
 }
 
+/// A literal as SQL writes it. Its case is its own: the rule a fix writes
+/// is held to the rows as they are.
 fn literal_text(e: &sql::Expr) -> Option<String> {
-    if let sql::Expr::Value(v) = e {
-        match &v.value {
-            sql::Value::SingleQuotedString(s) | sql::Value::DoubleQuotedString(s) => {
-                Some(s.to_lowercase())
-            }
-            sql::Value::Number(n, _) => Some(n.clone()),
-            sql::Value::Boolean(b) => Some(b.to_string()),
-            _ => None,
-        }
-    } else {
-        None
-    }
-}
-
-fn expr_has_placeholder(e: &sql::Expr) -> bool {
-    if is_placeholder(e) {
-        return true;
-    }
     match e {
-        sql::Expr::BinaryOp { left, right, .. } => {
-            expr_has_placeholder(left) || expr_has_placeholder(right)
-        }
-        sql::Expr::Nested(inner) => expr_has_placeholder(inner),
-        _ => false,
+        sql::Expr::Value(v) => match &v.value {
+            sql::Value::SingleQuotedString(s) => Some(text_in_sql(s)),
+            sql::Value::Number(n, _) => Some(n.clone()),
+            sql::Value::Boolean(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
+            _ => None,
+        },
+        sql::Expr::UnaryOp { op: sql::UnaryOperator::Minus, expr } => match expr.as_ref() {
+            sql::Expr::Value(v) if matches!(&v.value, sql::Value::Number(..)) => Some(format!("-{}", literal_text(expr)?)),
+            _ => None,
+        },
+        _ => None,
     }
-}
-
-fn classify_set_value(e: &sql::Expr, col: Option<&str>) -> SetVal {
-    if is_placeholder(e) {
-        return SetVal::Placeholder;
-    }
-    if let Some(lit) = literal_text(e) {
-        return SetVal::Constant(lit);
-    }
-    if let sql::Expr::BinaryOp { left, op, right } = e {
-        let arith = matches!(
-            op,
-            sql::BinaryOperator::Plus | sql::BinaryOperator::Minus
-        );
-        if arith {
-            if let (Some(l), Some(c)) = (ident_of(left), col) {
-                if l == c && (is_placeholder(right) || literal_text(right).is_some()) {
-                    return SetVal::SelfArith;
-                }
-            }
-        }
-    }
-    SetVal::Expr
 }
 
 fn assignment_col(a: &sql::Assignment) -> Option<String> {
     match &a.target {
         sql::AssignmentTarget::ColumnName(name) => object_name_text(name.to_string()),
         _ => None,
-    }
-}
-
-fn table_name(tf: &sql::TableFactor) -> Option<String> {
-    if let sql::TableFactor::Table { name, .. } = tf {
-        object_name_text(name.to_string())
-    } else {
-        None
     }
 }
 

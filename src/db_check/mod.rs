@@ -371,7 +371,7 @@ mod tests {
         {
             assert_eq!(table, "trades");
             assert_eq!(key_cols, &vec!["symbol".to_string()]);
-            assert_eq!(partial, &vec![("status".to_string(), "active".to_string())]);
+            assert_eq!(partial, &vec![sql_facts::Term::equal("status", "'active'")]);
             assert_eq!(invariant, "at most one active trades row per symbol");
         }
     }
@@ -472,6 +472,187 @@ mod tests {
             "expected unpaired-writes, got {:?}",
             kinds_of(&hazards)
         );
+    }
+
+    /// What the checks say of a program over a schema: each finding's
+    /// headline, and the index it would write, if it would.
+    fn said(ddl: &str, body: &str) -> Vec<String> {
+        let db = crow_db::connect("sqlite://:memory:", None).unwrap();
+        for stmt in crow_db::migrate::statements(crow_runtime::sql::Dialect::Sqlite, ddl) {
+            db.exec(stmt, &[]).unwrap();
+        }
+        said_of(&schema::introspect(&db).unwrap(), body)
+    }
+
+    fn said_of(sch: &schema::Schema, body: &str) -> Vec<String> {
+        let src = format!("use db\n\nfn run[conn, id, a, b, given]\n{}", body);
+        let stmts = crate::build(&src).unwrap_or_else(|e| panic!("{}:\n{}", e, src));
+        let facts = sql_facts::collect(&stmts);
+        detect(&stmts, &facts, sch, "p.co")
+            .iter()
+            .flat_map(|h| {
+                let index = report::fix_options(&h.kind, &fix::Migrations::for_url(None)).into_iter().find_map(|f| match f.kind {
+                    FixKind::Migration { sql, .. } => Some(sql),
+                    _ => None,
+                });
+                std::iter::once(report::headline(&h.kind)).chain(index)
+            })
+            .collect()
+    }
+
+    const NOTES: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, qty INTEGER, long INTEGER GENERATED ALWAYS AS (length(title)) VIRTUAL); CREATE TABLE people (pid INTEGER PRIMARY KEY, name TEXT); CREATE VIEW big AS SELECT id, title FROM notes WHERE qty > 5;";
+
+    /// Each `?` counts, wherever it stands, and a list the program works
+    /// out is as long as it is: of a statement that runs, nothing is said
+    #[test]
+    fn every_parameter_of_a_statement_is_counted() {
+        for call in [
+            "query[conn, 'SELECT id FROM notes WHERE title LIKE ? LIMIT ?', [a, b]]",
+            "query[conn, 'SELECT id FROM notes WHERE id BETWEEN ? AND ?', [a, b]]",
+            "query[conn, 'SELECT id FROM notes WHERE id IN (?, ?)', [a, b]]",
+            "query[conn, 'SELECT id FROM notes WHERE id = ? OR id = ?', [a, b]]",
+            "query[conn, 'SELECT ? AS tag, id FROM notes WHERE lower(title) = lower(?)', [a, b]]",
+            "query[conn, 'SELECT n.id FROM notes n JOIN people p ON p.pid = ? WHERE n.qty > ?', [a, b]]",
+            "query[conn, 'SELECT \\'what?\\' AS \"why?\", id FROM notes WHERE ? = id AND qty > ? -- why?', [a, b]]",
+            "query[conn, 'INSERT INTO notes (id, title) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET title = ?', [a, b, b]]",
+            "query[conn, 'UPDATE notes SET title = coalesce(?, title) WHERE id = ?', [a, b]]",
+            "query[conn, 'SELECT id FROM notes WHERE id = ? AND qty = ?', given]",
+            "query[conn, 'SELECT id FROM notes WHERE id = ?1 OR qty = ?1', [a]]",
+        ] {
+            assert_eq!(said(NOTES, &format!("    return {}\n", call)), Vec::<String>::new(), "{}", call);
+        }
+        assert_eq!(said(NOTES, "    return query[conn, 'SELECT id FROM notes WHERE id IN (?, ?)', [a]]\n"), vec!["this SQL has 2 placeholders but 1 value given"]);
+        // the parameter a column is held to is the one at its own place
+        assert_eq!(said(NOTES, "    return query[conn, 'SELECT id FROM notes WHERE title LIKE ? AND qty = ?', ['a%', 'many']]\n"), vec!["column 'notes.qty' is INTEGER in the database but used as text"]);
+    }
+
+    /// A column is looked for in every table it may be of, and a name that
+    /// is no table of the program's is not looked for: a `WITH` query, a
+    /// view's columns, what the database keeps for itself
+    #[test]
+    fn a_name_is_looked_for_where_it_may_be() {
+        for call in [
+            "SELECT n.title, p.name FROM notes n JOIN people p ON p.pid = n.id WHERE p.name = \\'x\\' AND qty > 1",
+            "WITH big AS (SELECT id AS k FROM notes) SELECT k FROM big WHERE k > 1",
+            "SELECT s.k FROM (SELECT id AS k FROM notes) s WHERE s.k > 1",
+            "SELECT name FROM sqlite_master WHERE type = \\'table\\'",
+            "SELECT key FROM json_each(\\'[1]\\') WHERE key > 0",
+            "SELECT rowid, long FROM notes WHERE rowid > 1",
+            "SELECT id, title FROM big WHERE title > \\'a\\'",
+            "SELECT id AS k FROM notes WHERE k > 1",
+        ] {
+            assert_eq!(said(NOTES, &format!("    return query[conn, '{}']\n", call)), Vec::<String>::new(), "{}", call);
+        }
+        let wrong = "    return query[conn, 'SELECT n.titel, p.name FROM notes n JOIN people p ON p.pid = n.id WHERE qyt > 1 AND p.nam > 2']\n";
+        assert_eq!(said(NOTES, wrong), vec!["column 'notes.titel' does not exist", "column 'notes.qyt' does not exist", "column 'people.nam' does not exist"]);
+        assert_eq!(said(NOTES, "    return query[conn, 'SELECT n.title FROM notes n JOIN peopel p ON p.pid = n.id']\n").len(), 1);
+        // a type is told by its words, not by letters in it
+        let offline = schema::from_sql("CREATE TABLE s (span INTERVAL, spot POINT, tags INT[], n NUMERIC(10, 2), c CHARACTER VARYING(9));").unwrap();
+        assert_eq!(said_of(&offline, "    return query[conn, 'SELECT span FROM s WHERE span = ? AND spot = ? AND tags = ?', ['1 day', '(1,2)', '{1}']]\n"), Vec::<String>::new());
+        assert_eq!(said_of(&offline, "    return query[conn, 'SELECT span FROM s WHERE n = ? AND c = ?', ['x', 5]]\n").len(), 2);
+    }
+
+    /// One row taken of many is told where nothing chooses it: `count(*)`
+    /// answers one, and an ORDER BY says which is first (an index that would
+    /// keep a second row out had been offered for both)
+    #[test]
+    fn a_row_the_statement_chooses_is_not_assumed_unique() {
+        let taken = |sql: &str| said(NOTES, &format!("    r = query[conn, '{}', [a]]\n    return r.x[0]\n", sql));
+        for sql in [
+            "SELECT count(*) AS x FROM notes WHERE title = ?",
+            "SELECT coalesce(sum(qty), 0) AS x FROM notes WHERE title = ?",
+            "SELECT qty AS x FROM notes WHERE title = ? ORDER BY id DESC LIMIT 1",
+            "SELECT title AS x FROM notes WHERE id = ?",
+            "SELECT title AS x FROM notes WHERE rowid = ?",
+            "SELECT title AS x FROM big WHERE id = ?",
+        ] {
+            assert_eq!(taken(sql), Vec::<String>::new(), "{}", sql);
+        }
+        assert_eq!(taken("SELECT qty AS x FROM notes WHERE title = ?"), vec!["this code assumes one matching row; the schema allows many", "CREATE UNIQUE INDEX unique_notes_title ON notes(title);"]);
+    }
+
+    /// The rule a check implies is the check's own: every filter of it that
+    /// an index can hold is in the index, and with one more there is none
+    /// to write (`UNIQUE (symbol)` had been offered for a check on open
+    /// trades, and would have refused the second trade of a symbol)
+    #[test]
+    fn the_index_offered_holds_the_whole_check() {
+        const TRADES: &str = "CREATE TABLE trades (id INTEGER PRIMARY KEY, symbol TEXT, status TEXT, done INTEGER, closed_at TEXT);";
+        const SKEW: &str = "two programs can pass this check at the same time";
+        let guarded = |index: &str, filter: &str, params: &str| {
+            said(&format!("{} {}", TRADES, index), &format!("    had = query[conn, 'SELECT id FROM trades WHERE symbol = ? AND {}', [{}]]\n    if len[had] eq 0\n        query[conn, 'INSERT INTO trades (symbol) VALUES (?)', [a]]\n", filter.replace('\'', "\\'"), params))
+        };
+        let index = |rest: &str| vec![SKEW.to_string(), format!("CREATE UNIQUE INDEX {};", rest)];
+        assert_eq!(guarded("", "closed_at IS NULL", "a"), index("unique_trades_symbol ON trades(symbol) WHERE closed_at IS NULL"));
+        assert_eq!(guarded("", "status = ?", "a, 'In Progress'"), index("one_in_progress_per_symbol ON trades(symbol) WHERE status = 'In Progress'"));
+        assert_eq!(guarded("", "done = ?", "a, true"), index("one_true_per_symbol ON trades(symbol) WHERE done = TRUE"));
+        assert_eq!(guarded("", "closed_at > ?", "a, b"), vec![SKEW]);
+        // an index that holds it, however it is written; one for other rows,
+        // or for fewer of them, does not
+        for (enough, made) in [
+            (true, "CREATE UNIQUE INDEX i ON trades(symbol)\nWHERE status = 'active';"),
+            (true, "CREATE UNIQUE INDEX i ON trades(symbol COLLATE NOCASE) WHERE (status = 'active');"),
+            (true, "CREATE UNIQUE INDEX i ON trades(symbol, status);"),
+            (true, "CREATE UNIQUE INDEX i ON trades(symbol) WHERE symbol IS NOT NULL;"),
+            (false, "CREATE UNIQUE INDEX i ON trades(symbol)\nWHERE status = 'closed';"),
+            (false, "CREATE UNIQUE INDEX i ON trades(symbol) WHERE status = 'inactive';"),
+            (false, "CREATE UNIQUE INDEX i ON trades(symbol) WHERE status = 'active' AND done = 1;"),
+            (false, "CREATE UNIQUE INDEX i ON trades(lower(symbol), status);"),
+            (false, "CREATE UNIQUE INDEX i ON trades(symbol, closed_at);"),
+        ] {
+            assert_eq!(guarded(made, "status = 'active'", "a").is_empty(), enough, "{}", made);
+            let offline = schema::from_sql(&format!("{} {}", TRADES, made)).unwrap();
+            let had = "    had = query[conn, 'SELECT id FROM trades WHERE symbol = ? AND status = \\'active\\'', [a]]\n    if len[had] eq 0\n        query[conn, 'INSERT INTO trades (symbol) VALUES (?)', [a]]\n";
+            assert_eq!(said_of(&offline, had).is_empty(), enough, "offline: {}", made);
+        }
+    }
+
+    /// Two writes in the two arms of one `if` never both run; two that can
+    /// are told, in a loop's arms too
+    #[test]
+    fn writes_that_never_both_run_are_not_a_pair() {
+        const A: &str = "query[conn, 'UPDATE notes SET qty = 1 WHERE id = ?', [id]]";
+        const B: &str = "query[conn, 'DELETE FROM notes WHERE id = ?', [id]]";
+        const APART: &str = "these writes succeed or fail separately";
+        for (body, told) in [
+            (format!("    if a\n        {A}\n    else\n        {B}\n"), false),
+            (format!("    if a\n        {A}\n        return 1\n    {B}\n"), false),
+            (format!("    if a\n        log[1]\n    else\n        {A}\n        return 1\n    {B}\n"), false),
+            (format!("    if a\n        {A}\n    {B}\n"), true),
+            (format!("    if a\n        {A}\n    if b\n        {B}\n"), true),
+            (format!("    if a\n        return 1\n    {A}\n    {B}\n"), true),
+            (format!("    for k in given\n        if k\n            {A}\n        else\n            {B}\n"), true),
+        ] {
+            assert_eq!(said(NOTES, &body), if told { vec![APART] } else { vec![] }, "{}", body);
+        }
+    }
+
+    /// A schema read from migrations is what they leave: a column a later
+    /// one adds, a table it renames, an index it drops; and what is no table
+    /// of theirs does not stop the check
+    #[test]
+    fn migrations_are_read_to_their_end() {
+        let sch = schema::from_sql(
+            "CREATE TABLE old (id INTEGER PRIMARY KEY, sym TEXT, gone TEXT);
+             DO $$ BEGIN RAISE NOTICE 'hi; there'; END $$;
+             CREATE FUNCTION bump() RETURNS trigger AS $$ BEGIN NEW.id = NEW.id + 1; RETURN NEW; END; $$ LANGUAGE plpgsql;
+             CREATE UNIQUE INDEX by_sym ON old (sym);
+             ALTER TABLE old ADD COLUMN note TEXT;
+             ALTER TABLE old RENAME COLUMN sym TO symbol;
+             ALTER TABLE old DROP COLUMN gone;
+             ALTER TABLE old RENAME TO trades;
+             CREATE TABLE IF NOT EXISTS trades (id INTEGER);
+             CREATE VIEW open_trades AS SELECT id, symbol FROM trades;",
+        )
+        .unwrap();
+        assert_eq!(said_of(&sch, "    return [query[conn, 'SELECT note, symbol FROM trades'], query[conn, 'SELECT symbol FROM open_trades']]\n"), Vec::<String>::new());
+        assert_eq!(said_of(&sch, "    return query[conn, 'SELECT gone FROM trades']\n"), vec!["column 'trades.gone' does not exist"]);
+        assert_eq!(said_of(&sch, "    return query[conn, 'SELECT id FROM old']\n").len(), 1);
+        let one = "    r = query[conn, 'SELECT note FROM trades WHERE symbol = ?', [a]]\n    return r.note[0]\n";
+        assert_eq!(said_of(&sch, one), Vec::<String>::new());
+        let dropped = schema::from_sql("CREATE TABLE trades (id INTEGER PRIMARY KEY, symbol TEXT, note TEXT); CREATE UNIQUE INDEX by_sym ON trades (symbol); DROP INDEX by_sym;").unwrap();
+        assert_eq!(said_of(&dropped, one).len(), 2);
+        assert!(schema::from_sql("CREATE TABLE t (a INTEGER,, b TEXT);").unwrap_err().contains("could not parse migration SQL"));
     }
 
     /// A sqlite file holding the accounts table, for a check that reads a
@@ -630,8 +811,11 @@ pub enum HazardKind {
         invariant: String,
         /// Equality-filter columns bound to program values → the unique key.
         key_cols: Vec<String>,
-        /// (column, literal) equality filters that become the partial-index predicate.
-        partial: Vec<(String, String)>,
+        /// The filters beside them that become the partial-index predicate.
+        partial: Vec<sql_facts::Term>,
+        /// Whether those are all of them: one more, which no index can hold
+        /// (`at > ?`), and a unique index would refuse what the check allows.
+        whole: bool,
         read_line: usize,
         write_line: usize,
     },

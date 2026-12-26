@@ -4,6 +4,7 @@
 /// other way around.
 
 use super::fix::Migrations;
+use super::sql_facts::{sql_name, Term};
 use super::{FixKind, FixOption, Hazard, HazardKind};
 
 /// What a printed fix says of the `crow fix` that applies it, exactly as
@@ -279,10 +280,11 @@ pub fn fix_options(k: &HazardKind, migrations: &Migrations) -> Vec<FixOption> {
             table,
             key_cols,
             partial,
+            whole,
             ..
         } => {
             let (name, sql) = unique_index_sql(table, key_cols, partial);
-            vec![
+            let mut options = vec![
                 FixOption {
                     headline: format!(
                         "let the database enforce it — writes {}:",
@@ -290,7 +292,7 @@ pub fn fix_options(k: &HazardKind, migrations: &Migrations) -> Vec<FixOption> {
                     ),
                     body: vec![
                         format!("  {}", sql),
-                        "the losing write then returns an error (kind = 'conflict') instead of breaking the rule.".into(),
+                        "the losing write then returns an error (kind = 'db') instead of breaking the rule.".into(),
                         "protects every writer — including programs that are not this one.".into(),
                     ],
                     kind: FixKind::Migration { name, sql },
@@ -301,11 +303,20 @@ pub fn fix_options(k: &HazardKind, migrations: &Migrations) -> Vec<FixOption> {
                     kind: FixKind::Fusion,
                 },
                 FixOption {
-                    headline: "run the check and the write in a retrying serializable transaction".into(),
-                    body: vec![],
+                    headline: "run the check and the write in one transact[…] that admits no other".into(),
+                    body: vec![
+                        "sqlite: transact[…] is one already.".into(),
+                        "postgres: begin it with query[tx, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE'], and run it again when it is refused.".into(),
+                    ],
                     kind: FixKind::TransactWrap,
                 },
-            ]
+            ];
+            // (an index without the filter it cannot hold would refuse rows
+            // the check allows)
+            if !whole {
+                options.remove(0);
+            }
+            options
         }
         HazardKind::LostUpdate { column, .. } => vec![
             FixOption {
@@ -314,8 +325,8 @@ pub fn fix_options(k: &HazardKind, migrations: &Migrations) -> Vec<FixOption> {
                 kind: FixKind::Fusion,
             },
             FixOption {
-                headline: "run the read and the write in a retrying serializable transaction".into(),
-                body: vec![],
+                headline: "run the read and the write in one transact[…] that holds the row".into(),
+                body: vec!["sqlite: transact[…] does already.  postgres: read it with SELECT … FOR UPDATE.".into()],
                 kind: FixKind::TransactWrap,
             },
         ],
@@ -366,24 +377,22 @@ pub fn fix_options(k: &HazardKind, migrations: &Migrations) -> Vec<FixOption> {
 fn unique_index_sql(
     table: &str,
     key_cols: &[String],
-    partial: &[(String, String)],
+    partial: &[Term],
 ) -> (String, String) {
-    let name = if partial.len() == 1 {
-        format!("one_{}_per_{}", partial[0].1, key_cols.join("_"))
-    } else {
-        format!("unique_{}_{}", table, key_cols.join("_"))
+    let name = match partial {
+        [Term { equal: Some((_, v)), .. }] => format!("one_{}_per_{}", v.trim_matches('\''), key_cols.join("_")),
+        _ => format!("unique_{}_{}", table, key_cols.join("_")),
     };
+    // (the index's name and its file's: `in progress` is no part of either)
+    let name: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let mut sql = format!(
         "CREATE UNIQUE INDEX {} ON {}({})",
         name,
-        table,
-        key_cols.join(", ")
+        sql_name(table),
+        key_cols.iter().map(|c| sql_name(c)).collect::<Vec<_>>().join(", ")
     );
     if !partial.is_empty() {
-        let preds: Vec<String> = partial
-            .iter()
-            .map(|(c, v)| format!("{} = '{}'", c, v))
-            .collect();
+        let preds: Vec<&str> = partial.iter().map(|t| t.text.as_str()).collect();
         sql.push_str(&format!(" WHERE {}", preds.join(" AND ")));
     }
     sql.push(';');
@@ -433,7 +442,8 @@ if len[open_trades] eq 0
                 table: "trades".into(),
                 invariant: "at most one active trades row per symbol".into(),
                 key_cols: vec!["symbol".into()],
-                partial: vec![("status".into(), "active".into())],
+                partial: vec![Term::equal("status", "'active'")],
+                whole: true,
                 read_line: 13,
                 write_line: 15,
             },
@@ -458,10 +468,12 @@ trading.co:13-15 — two programs can pass this check at the same time
   fixes, safest first:
   [1] let the database enforce it — writes migrations/0001_one_active_per_symbol.sql:
         CREATE UNIQUE INDEX one_active_per_symbol ON trades(symbol) WHERE status = 'active';
-      the losing write then returns an error (kind = 'conflict') instead of breaking the rule.
+      the losing write then returns an error (kind = 'db') instead of breaking the rule.
       protects every writer — including programs that are not this one.
   [2] fuse the check and the write into one atomic statement
-  [3] run the check and the write in a retrying serializable transaction
+  [3] run the check and the write in one transact[…] that admits no other
+      sqlite: transact[…] is one already.
+      postgres: begin it with query[tx, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE'], and run it again when it is refused.
 
   apply: crow fix trading.co --hazard 1 --option 1
   accept as-is: put `--- crow: single-writer` on the line above line 13
@@ -475,6 +487,22 @@ trading.co:13-15 — two programs can pass this check at the same time
         // an offline schema's migration goes in its own directory
         let offline = Fixing { db_flag: Some("migrations://schema".into()), migrations: Migrations::for_url(Some("migrations://schema")) };
         assert!(render_hazard(&hz, 1, TRADING_SRC, &offline).contains("writes schema/0001_one_active_per_symbol.sql:"));
+    }
+
+    /// The index a fix writes holds the rows the check looked at, and no
+    /// others: a literal in its own case and kind, a name in its quotes
+    /// where it is a word of SQL's; and where a filter is one no index can
+    /// hold, there is no index to write
+    #[test]
+    fn the_index_a_fix_writes() {
+        let index = |partial: Vec<Term>| unique_index_sql("order", &["symbol".to_string(), "group".to_string()], &partial);
+        assert_eq!(index(vec![]).1, "CREATE UNIQUE INDEX unique_order_symbol_group ON \"order\"(symbol, \"group\");");
+        let (name, sql) = index(vec![Term::equal("status", "'In Progress'")]);
+        assert_eq!((name.as_str(), sql.as_str()), ("one_in_progress_per_symbol_group", "CREATE UNIQUE INDEX one_in_progress_per_symbol_group ON \"order\"(symbol, \"group\") WHERE status = 'In Progress';"));
+        assert!(index(vec![Term::equal("done", "TRUE"), Term::equal("n", "5")]).1.ends_with("WHERE done = TRUE AND n = 5;"));
+        let skew = |whole| HazardKind::WriteSkew { table: "trades".into(), invariant: String::new(), key_cols: vec!["symbol".into()], partial: vec![], whole, read_line: 1, write_line: 2 };
+        let writes_one = |k: &HazardKind| fix_options(k, &Migrations::for_url(None)).iter().any(|f| matches!(f.kind, FixKind::Migration { .. }));
+        assert!(writes_one(&skew(true)) && !writes_one(&skew(false)));
     }
 
     #[test]
@@ -511,7 +539,8 @@ bank.co:1-3 — concurrent updates to 'balance' can vanish here
   fixes, safest first:
   [1] move the arithmetic into the database — one atomic statement:
         UPDATE … SET balance = balance + ? WHERE …
-  [2] run the read and the write in a retrying serializable transaction
+  [2] run the read and the write in one transact[…] that holds the row
+      sqlite: transact[…] does already.  postgres: read it with SELECT … FOR UPDATE.
 
   apply: crow fix bank.co --hazard 1 --option 1
   accept as-is: put `--- crow: single-writer` on the line above line 1

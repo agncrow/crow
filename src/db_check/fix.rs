@@ -7,7 +7,7 @@ use crate::ast::{BinOp, Expr, Stmt};
 use std::fmt::Write as _;
 
 use super::report;
-use super::sql_facts::{self, SqlKind};
+use super::sql_facts::{self, ParamLit, Rhs, SetVal, SqlCall, SqlKind};
 use super::{FixKind, Hazard, HazardKind};
 
 /// Where `crow fix` writes a constraint migration, and how it lands: the
@@ -42,19 +42,16 @@ impl Migrations {
 
     /// The file the migration named `name` is written as: numbered one past
     /// the directory's highest (`0001_one_active_per_symbol.sql` in an
-    /// empty one), as `crow db apply` runs them in name order.
+    /// empty one), as wide as that one is written, as `crow db apply` runs
+    /// them in name order. A number may be a moment (`20261226120000_…`).
     pub fn next_path(&self, name: &str) -> String {
-        let next = std::fs::read_dir(&self.dir)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| e.file_name().to_string_lossy().split('_').next().and_then(|p| p.parse::<u32>().ok()))
-                    .max()
-                    .unwrap_or(0)
-                    + 1
-            })
-            .unwrap_or(1);
-        format!("{}/{:04}_{}.sql", self.dir.trim_end_matches('/'), next, name)
+        let number = |file: String| -> Option<(u64, usize)> {
+            let digits: String = file.chars().take_while(|c| c.is_ascii_digit()).collect();
+            Some((digits.parse().ok()?, digits.len()))
+        };
+        let highest = std::fs::read_dir(&self.dir).into_iter().flatten().filter_map(|e| number(e.ok()?.file_name().to_string_lossy().to_string())).max();
+        let (next, wide) = highest.map_or((1, 4), |(n, wide)| (n + 1, wide));
+        format!("{}/{:0wide$}_{}.sql", self.dir.trim_end_matches('/'), next, name)
     }
 }
 
@@ -96,8 +93,7 @@ pub fn apply(
         FixKind::Fusion => match &hazard.kind {
             HazardKind::LostUpdate { .. } => {
                 let new_source = fuse_lost_update(source, hazard)?;
-                std::fs::write(file, &new_source)
-                    .map_err(|e| format!("could not write {}: {}", file, e))?;
+                write_program(file, source, &new_source)?;
                 writeln!(log, "rewrote {} — arithmetic moved into the UPDATE", file).ok();
                 reverify(file, &new_source, db_url, hazard, &mut log)?;
             }
@@ -120,15 +116,20 @@ pub fn apply(
         FixKind::TransactWrap => match &hazard.kind {
             HazardKind::UnpairedWrites { write_lines, .. } => {
                 let new_source = wrap_in_transact(source, write_lines)?;
-                std::fs::write(file, &new_source)
-                    .map_err(|e| format!("could not write {}: {}", file, e))?;
+                write_program(file, source, &new_source)?;
                 writeln!(log, "rewrote {} — writes wrapped in transact[…]", file).ok();
                 reverify(file, &new_source, db_url, hazard, &mut log)?;
             }
             _ => {
                 writeln!(
                     log,
-                    "not automated for this shape yet — wrap the read and write in a named fn and run it via transact[conn, fn] (serializable mode)"
+                    "not automated for this shape yet — put the read and the write in a named fn and run it with transact[conn, fn]:"
+                )
+                .ok();
+                writeln!(log, "  {}", option.body.join("\n  ")).ok();
+                writeln!(
+                    log,
+                    "  the function is handed the transaction alone, so it reads no value of the program's"
                 )
                 .ok();
             }
@@ -141,9 +142,21 @@ pub fn apply(
     Ok(log)
 }
 
+/// Write a rewritten program, unless it is one Crow refuses where it did
+/// not refuse the program as it was.
+fn write_program(file: &str, before: &str, after: &str) -> Result<(), String> {
+    if let Some(refused) = crate::refusal_of(file, after)
+        && crate::refusal_of(file, before).is_none()
+    {
+        return Err(format!("the rewritten program would be refused, so {} is left as it was: {}", file, refused.lines().next().unwrap_or("")));
+    }
+    std::fs::write(file, after).map_err(|e| format!("could not write {}: {}", file, e))
+}
+
 /// Write the migration as its numbered file, then apply the directory as
 /// `crow db apply` does: each file the database has not applied yet, in
-/// name order, recorded in `_crow_migrations`.
+/// name order, recorded in `_crow_migrations`. One the database refuses is
+/// taken away again: it would stop every apply after it.
 fn apply_migration(name: &str, sql: &str, migrations: &Migrations, log: &mut String) -> Result<(), String> {
     std::fs::create_dir_all(&migrations.dir).map_err(|e| format!("could not create {}/: {}", migrations.dir, e))?;
     let path = migrations.next_path(name);
@@ -151,7 +164,10 @@ fn apply_migration(name: &str, sql: &str, migrations: &Migrations, log: &mut Str
     writeln!(log, "wrote {}", path).ok();
     match &migrations.apply_to {
         Some(url) => {
-            let said = crate::driver::apply_migrations(&migrations.dir, url)?;
+            let said = crate::driver::apply_migrations(&migrations.dir, url).map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                format!("{}\n  ({} is taken away again)", e, path)
+            })?;
             writeln!(log, "{} (crow db apply {} {})", said, migrations.dir, url).ok();
         }
         None if migrations.offline => {
@@ -205,7 +221,7 @@ fn reverify(
 /// has no other use.
 fn fuse_lost_update(source: &str, hazard: &Hazard) -> Result<String, String> {
     let HazardKind::LostUpdate {
-        column, write_line, ..
+        column, read_line, write_line, ..
     } = &hazard.kind
     else {
         return Err("internal: wrong hazard kind".into());
@@ -214,106 +230,161 @@ fn fuse_lost_update(source: &str, hazard: &Hazard) -> Result<String, String> {
     // Find the UPDATE call and its parameter variable feeding the column.
     let stmts = crate::build(source)?;
     let facts = sql_facts::collect(&stmts);
-    let update = facts
-        .calls
+    let at = |line: usize, kind: SqlKind| facts.calls.iter().find(move |c| c.line == line && c.kind == kind);
+    let update = at(*write_line, SqlKind::Update).ok_or("could not re-locate the UPDATE call")?;
+    let slot = update
+        .set_cols
         .iter()
-        .find(|c| c.line == *write_line && c.kind == SqlKind::Update)
-        .ok_or("could not re-locate the UPDATE call")?;
-    let slot_idx = update
-        .slots
-        .iter()
-        .position(|s| s.as_deref() == Some(column.as_str()))
+        .find_map(|(c, v)| match v {
+            SetVal::Placeholder(n) if c == column => Some(*n),
+            _ => None,
+        })
         .ok_or("could not locate the column's placeholder")?;
-    let Some(sql_facts::ParamLit::Var(Some(param_var))) =
-        update.params.as_ref().and_then(|p| p.get(slot_idx))
-    else {
+    let Some(ParamLit::Var(Some(param_var))) = update.params.as_ref().and_then(|p| p.get(slot)) else {
         return Err("the UPDATE parameter is not a plain variable".into());
     };
+    // (`balance = balance + ?` moves the row written by what was read of
+    // it: one read from another row is not that row's)
+    let read = at(*read_line, SqlKind::Select).ok_or("could not re-locate the query it was read by")?;
+    if row_of(read).is_none() || row_of(read) != row_of(update) {
+        return Err("the row written is not said as the row read is — rewrite it by hand".into());
+    }
 
     // Find `param_var = <read>.col[0] + delta` and extract the delta text.
-    let delta = find_delta_var(&stmts, param_var, column)
+    let (delta, derived) = find_delta_var(&stmts, param_var, column, *read_line, *write_line)
         .ok_or("the derivation is not the canonical read + delta shape")?;
 
     let mut lines: Vec<String> = source.lines().map(|l| l.to_string()).collect();
     let wl = *write_line - 1; // 0-indexed
-    let old = &lines[wl];
-    let needle = format!("SET {} = ?", column);
-    let replacement = format!("SET {c} = {c} + ?", c = column);
-    if !old.contains(&needle) {
-        return Err(format!("expected '{}' on line {}", needle, write_line));
-    }
-    let mut new_line = old.replace(&needle, &replacement);
-    // Swap the derived variable for the delta in the params array.
-    new_line = replace_word(&new_line, param_var, &delta);
-    lines[wl] = new_line;
+    lines[wl] = moved_in_place(&lines[wl], column, slot, param_var, &delta).ok_or_else(|| format!("expected 'SET {} = ?' on line {}, and its parameters in a list beside it", column, write_line))?;
 
     // Remove the derivation line if the variable has no remaining use.
-    let uses: usize = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, l)| *i != wl && contains_word(l, param_var))
-        .map(|(i, _)| i)
-        .count();
-    if uses == 1 {
-        let assign_idx = lines
-            .iter()
-            .position(|l| {
-                contains_word(l, param_var) && l.trim_start().starts_with(&format!("{} =", param_var))
-            })
-            .ok_or("could not locate the derivation line")?;
-        lines.remove(assign_idx);
+    let used = lines.iter().enumerate().any(|(i, l)| i + 1 != derived && contains_word(&code_of(l), param_var));
+    if !used && lines[derived - 1].trim_start().starts_with(&format!("{} =", param_var)) {
+        lines.remove(derived - 1);
     }
 
     Ok(lines.join("\n") + "\n")
 }
 
-/// Find `var = <expr>.col[0] + delta` (either operand order) and return the
-/// delta expression's source text (identifier only, v1).
-fn find_delta_var(stmts: &[Stmt], var: &str, col: &str) -> Option<String> {
-    fn search(stmts: &[Stmt], var: &str, col: &str) -> Option<String> {
+/// The row a call's WHERE says, by what it holds each column to; None when
+/// it asks more than that, or a value has no name to tell it by.
+fn row_of(call: &SqlCall) -> Option<std::collections::BTreeSet<String>> {
+    if call.joined || !call.where_more.is_empty() || call.where_eq.is_empty() {
+        return None;
+    }
+    let held = |rhs: &Rhs| match rhs {
+        Rhs::Literal(v) => Some(v.clone()),
+        Rhs::Placeholder(n) => match call.params.as_ref()?.get(*n)? {
+            ParamLit::Var(name) => name.clone(),
+            literal => literal.in_sql(),
+        },
+        Rhs::Expr => None,
+    };
+    call.where_eq.iter().map(|(col, rhs)| Some(format!("{} = {}", col, held(rhs)?))).collect()
+}
+
+/// An UPDATE's line with `col = ?` made `col = col + ?`, and the parameter
+/// numbered `slot`, the variable `var`, made `delta`: in the list of
+/// parameters alone, as the statement's text may hold the same word (a
+/// variable is often named as its column is).
+fn moved_in_place(line: &str, col: &str, slot: usize, var: &str, delta: &str) -> Option<String> {
+    let set = [format!("SET {} = ?", col), format!(", {} = ?", col)].into_iter().find(|s| line.contains(s.as_str()))?;
+    let at = line.find(&set)?;
+    // the statement ends at the quote that is not escaped, and its
+    // parameters are the list after it
+    let b = line.as_bytes();
+    let end = (at..b.len()).find(|&i| b[i] == b'\'' && b[i - 1] != b'\\')?;
+    let open = end + line[end..].find('[')?;
+    let (mut depth, mut quoted, mut from, mut items) = (0usize, false, open + 1, Vec::new());
+    for i in open..b.len() {
+        match b[i] {
+            b'\'' if b[i - 1] != b'\\' => quoted = !quoted,
+            _ if quoted => {}
+            b'[' => depth += 1,
+            b',' if depth == 1 => {
+                items.push((from, i));
+                from = i + 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    items.push((from, i));
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (from, to) = *items.get(slot)?;
+    let item = &line[from..to];
+    if item.trim() != var {
+        return None;
+    }
+    let moved = set.replace("= ?", &format!("= {} + ?", col));
+    Some(format!("{}{}{}{}{}", &line[..at], moved, &line[at + set.len()..from], item.replace(var, delta), &line[to..]))
+}
+
+/// A line's code: without the text of its strings, but with what their
+/// backticks hold, and without its comment.
+fn code_of(line: &str) -> String {
+    let mut out = String::new();
+    let (mut quoted, mut held) = (false, false);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '\'' if !held => quoted = !quoted,
+            '`' if quoted => held = !held,
+            '-' if !quoted && chars.peek() == Some(&'-') => break,
+            _ if quoted && !held => {}
+            c => {
+                out.push(c);
+                continue;
+            }
+        }
+        out.push(' ');
+    }
+    out
+}
+
+/// Find `var = <expr>.col[0] + delta` (either operand order), the last that
+/// is set between the read's line and the write's: the delta's name, and
+/// the line. Another function may work out one of the same name.
+fn find_delta_var(stmts: &[Stmt], var: &str, col: &str, read_line: usize, write_line: usize) -> Option<(String, usize)> {
+    fn search(stmts: &[Stmt], line: &mut usize, var: &str, found: &mut dyn FnMut(usize, &Expr)) {
         for stmt in stmts {
             match stmt {
-                Stmt::Assign { name, value } if name == var => {
-                    if let Expr::BinOp { left, op, right } = value {
-                        if matches!(op, BinOp::Add) {
-                            if is_col_zero_index(left, col) {
-                                if let Expr::Ident(d) = right.as_ref() {
-                                    return Some(d.clone());
-                                }
-                            }
-                            if is_col_zero_index(right, col) {
-                                if let Expr::Ident(d) = left.as_ref() {
-                                    return Some(d.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                Stmt::FnDecl { body, .. } => {
-                    if let Some(d) = search(body, var, col) {
-                        return Some(d);
-                    }
-                }
-                Stmt::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    if let Some(d) = search(then_body, var, col) {
-                        return Some(d);
-                    }
+                Stmt::Line(n) => *line = *n,
+                Stmt::Assign { name, value } if name == var => found(*line, value),
+                Stmt::FnDecl { body, .. } | Stmt::For { body, .. } | Stmt::While { body, .. } => search(body, line, var, found),
+                Stmt::If { then_body, else_body, .. } => {
+                    search(then_body, line, var, found);
                     if let Some(eb) = else_body {
-                        if let Some(d) = search(eb, var, col) {
-                            return Some(d);
-                        }
+                        search(eb, line, var, found);
                     }
                 }
                 _ => {}
             }
         }
-        None
     }
-    search(stmts, var, col)
+    let mut last = None;
+    search(stmts, &mut 0, var, &mut |line, value| {
+        if read_line < line && line < write_line {
+            let delta = match value {
+                Expr::BinOp { left, op: BinOp::Add, right } => match (left.as_ref(), right.as_ref()) {
+                    (l, Expr::Ident(d)) if is_col_zero_index(l, col) => Some(d.clone()),
+                    (Expr::Ident(d), r) if is_col_zero_index(r, col) => Some(d.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            last = Some((delta, line));
+        }
+    });
+    last.and_then(|(delta, line)| Some((delta?, line)))
 }
 
 fn is_col_zero_index(e: &Expr, col: &str) -> bool {
@@ -327,7 +398,10 @@ fn is_col_zero_index(e: &Expr, col: &str) -> bool {
     false
 }
 
-/// Wrap contiguous write lines in a generated fn + transact call.
+/// Wrap contiguous write lines in a generated fn + transact call. The
+/// function stands at the top of the file, where functions are declared, and
+/// is handed the transaction alone: a write that reads a value of the
+/// program's cannot go in it.
 fn wrap_in_transact(source: &str, write_lines: &[usize]) -> Result<String, String> {
     let min = *write_lines.iter().min().unwrap();
     let max = *write_lines.iter().max().unwrap();
@@ -337,16 +411,36 @@ fn wrap_in_transact(source: &str, write_lines: &[usize]) -> Result<String, Strin
                 .into(),
         );
     }
+    let facts = sql_facts::collect(&crate::build(source)?);
+    let mut read: Vec<String> = Vec::new();
+    for call in facts.calls.iter().filter(|c| write_lines.contains(&c.line)) {
+        let values = call.params.as_deref().unwrap_or(if call.slots.is_empty() { &[] } else { &[ParamLit::Var(None)] });
+        for v in values {
+            if let ParamLit::Var(name) = v {
+                let name = name.as_ref().map_or("values it works out".to_string(), |n| format!("'{}'", n));
+                if !read.contains(&name) {
+                    read.push(name);
+                }
+            }
+        }
+    }
+    if !read.is_empty() {
+        return Err(format!(
+            "the writes read {}, and the function transact[…] runs is handed the transaction alone — make them one statement, or run them in a handler, whose writes are one transaction",
+            read.join(", ")
+        ));
+    }
     let lines: Vec<&str> = source.lines().collect();
     let block: Vec<&str> = lines[min - 1..max].to_vec();
 
     // Connection variable: first arg of the first exec.
     let conn = block[0]
-        .split('[')
-        .nth(1)
+        .trim_start()
+        .strip_prefix("query[")
         .and_then(|rest| rest.split(',').next())
         .map(|s| s.trim().to_string())
-        .ok_or("could not identify the connection variable")?;
+        .filter(|c| block.iter().all(|l| l.trim_start().starts_with(&format!("query[{},", c))))
+        .ok_or("the writes are not each a query[…] on one connection — wrap them in a fn + transact[…] manually")?;
 
     let indent: String = block[0].chars().take_while(|c| c.is_whitespace()).collect();
     let mut fn_name = "run_together".to_string();
@@ -356,16 +450,24 @@ fn wrap_in_transact(source: &str, write_lines: &[usize]) -> Result<String, Strin
         fn_name = format!("run_together{}", n);
     }
 
-    let mut replacement = Vec::new();
-    replacement.push(format!("{}fn {}[t]", indent, fn_name));
-    for l in &block {
-        let body_line = l.trim_start().replacen(&format!("[{},", conn), "[t,", 1);
-        replacement.push(format!("{}    {}", indent, body_line));
+    // above the statement of the file's own that holds the writes, and the
+    // comment on it
+    let mut top = min - 1;
+    while top > 0 && (lines[top].trim().is_empty() || lines[top].starts_with(char::is_whitespace)) {
+        top -= 1;
     }
-    replacement.push(format!("{}transact[{}, {}]", indent, conn, fn_name));
+    while top > 0 && top < min - 1 && lines[top - 1].starts_with("--") {
+        top -= 1;
+    }
 
-    let mut out: Vec<String> = lines[..min - 1].iter().map(|l| l.to_string()).collect();
-    out.extend(replacement);
+    let mut out: Vec<String> = lines[..top].iter().map(|l| l.to_string()).collect();
+    out.push(format!("fn {}[t]", fn_name));
+    for l in &block {
+        out.push(format!("    {}", l.trim_start().replacen(&format!("[{},", conn), "[t,", 1)));
+    }
+    out.push(String::new());
+    out.extend(lines[top..min - 1].iter().map(|l| l.to_string()));
+    out.push(format!("{}transact[{}, {}]", indent, conn, fn_name));
     out.extend(lines[max..].iter().map(|l| l.to_string()));
     Ok(out.join("\n") + "\n")
 }
@@ -394,6 +496,35 @@ mod tests {
         crate::build(&fused).expect("fused source must still parse");
     }
 
+    /// The variable replaced is the parameter, not the column of its name
+    /// in the statement (`SET amount = amount + ?` had been written, over
+    /// another column), and what it is replaced by is what its own function
+    /// adds; one read from another row is not moved
+    #[test]
+    fn a_fusion_keeps_the_statement_and_its_own_functions_delta() {
+        let one = |name: &str, delta: &str, row: &str| {
+            format!("fn {name}[conn, acct, other, {delta}]\n    row = query[conn, 'SELECT balance FROM accounts WHERE id = ?', [acct]]\n    balance = row.balance[0] + {delta}\n    query[conn, 'UPDATE accounts SET balance = ? WHERE id = ?', [balance, {row}]]\n\n")
+        };
+        let src = format!("use db\n\n{}{}", one("deposit", "amount", "acct"), one("charge", "fee", "acct"));
+        let hazard = |read_line: usize| Hazard { kind: HazardKind::LostUpdate { table: "accounts".into(), column: "balance".into(), read_line, write_line: read_line + 2 }, file: "bank.co".into(), span: (read_line, read_line + 2) };
+        let fused = fuse_lost_update(&src, &hazard(9)).unwrap();
+        assert!(fused.contains("query[conn, 'UPDATE accounts SET balance = balance + ? WHERE id = ?', [fee, acct]]"), "{}", fused);
+        assert!(fused.contains(&one("deposit", "amount", "acct")), "the other function is as it was: {}", fused);
+        // alone, the derived variable goes too: the column's name in the
+        // statements is no use of it
+        let alone = fuse_lost_update(&format!("use db\n\n{}", one("deposit", "amount", "acct")), &hazard(4)).unwrap();
+        assert!(!alone.contains("balance = row"), "{}", alone);
+        let said = fuse_lost_update(&format!("use db\n\n{}", one("deposit", "amount", "other")), &hazard(4)).unwrap_err();
+        assert!(said.contains("the row written is not said as the row read is"), "{}", said);
+    }
+
+    #[test]
+    fn a_lines_code_is_without_its_text() {
+        assert_eq!(code_of("x = 'it\\'s bal' -- bal").trim_end(), "x =");
+        assert!(contains_word(&code_of("log['now `bal`']"), "bal"));
+        assert!(!contains_word(&code_of("log['now bal']"), "bal"));
+    }
+
     /// A constraint migration lands as `crow db apply` lands one: written as
     /// the next numbered file and recorded in `_crow_migrations`, so the
     /// next `crow db apply` of the directory has nothing to run (the fix had
@@ -412,12 +543,27 @@ mod tests {
         std::fs::write(dir.join("migrations/0001_init_notes.sql"), "CREATE TABLE notes (body TEXT)\n").unwrap();
         let migrations = Migrations { dir: dir.join("migrations").display().to_string(), apply_to: Some(url.clone()), offline: false };
         assert!(migrations.next_path("one_active_per_symbol").ends_with("migrations/0002_one_active_per_symbol.sql"));
+        // numbered as the directory's are, a moment's too: one past the
+        // highest, or it ran first, before its table was made
+        for (last, next) in [("7_b.sql", "8_x.sql"), ("012_c.sql", "013_x.sql"), ("20261226120000_d.sql", "20261226120001_x.sql")] {
+            let numbered = dir.join(format!("numbered_{}", last));
+            std::fs::create_dir_all(&numbered).unwrap();
+            std::fs::write(numbered.join("0001_a.sql"), "").unwrap();
+            std::fs::write(numbered.join(last), "").unwrap();
+            let m = Migrations { dir: numbered.display().to_string(), apply_to: None, offline: false };
+            assert_eq!(m.next_path("x"), format!("{}/{}", numbered.display(), next));
+        }
         let mut log = String::new();
         apply_migration("one_active_per_symbol", "CREATE UNIQUE INDEX one_active_per_symbol ON trades(symbol) WHERE status = 'active';", &migrations, &mut log).unwrap();
         assert!(log.contains("0002_one_active_per_symbol.sql") && log.contains("applied 2 migrations"), "{}", log);
         let applied = db.query("SELECT name FROM _crow_migrations ORDER BY name", &[]).unwrap();
         assert_eq!(applied.nrows(), 2, "both recorded");
         assert_eq!(crate::driver::apply_migrations(&migrations.dir, &url).unwrap(), format!("applied 0 migrations from {} on {}", migrations.dir, url));
+        // one the database refuses is not left behind, where it would stop
+        // every apply after it
+        let said = apply_migration("nowhere", "CREATE UNIQUE INDEX nowhere ON missing(a);", &migrations, &mut log).unwrap_err();
+        assert!(said.contains("no such table") && !dir.join("migrations/0003_nowhere.sql").exists(), "{}", said);
+        assert!(crate::driver::apply_migrations(&migrations.dir, &url).unwrap().contains("applied 0 migrations"));
         // offline: the directory is the schema, and nothing is connected to
         let offline = Migrations::for_url(Some(&format!("migrations://{}", dir.join("schema").display())));
         assert!(offline.offline && offline.apply_to.is_none());
@@ -427,14 +573,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The function transact[…] runs stands at the top of the file, and the
+    /// program with it is one Crow takes; writes that read the program's
+    /// values cannot go in one, and the file is left as it was
     #[test]
     fn transact_wrap_rewrites_contiguous_writes() {
+        let src = "use db\n\nconn = connect['sqlite://:memory:']\n\n--- both or neither\nfn close[conn]\n    log['closing']\n    query[conn, 'UPDATE accounts SET balance = 0 WHERE id = 1']\n    query[conn, 'DELETE FROM accounts WHERE id = 2']\n\nclose[conn]\n";
+        let wrapped = wrap_in_transact(src, &[8, 9]).unwrap();
+        assert_eq!(
+            wrapped,
+            "use db\n\nconn = connect['sqlite://:memory:']\n\nfn run_together[t]\n    query[t, 'UPDATE accounts SET balance = 0 WHERE id = 1']\n    query[t, 'DELETE FROM accounts WHERE id = 2']\n\n--- both or neither\nfn close[conn]\n    log['closing']\n    transact[conn, run_together]\n\nclose[conn]\n"
+        );
+        assert_eq!(crate::refusal_of("wrapped.co", &wrapped), None);
         let src = std::fs::read_to_string("tests/db_check/unpaired.co").unwrap();
-        let wrapped = wrap_in_transact(&src, &[9, 10]).unwrap();
-        assert!(wrapped.contains("fn run_together[t]"));
-        assert!(wrapped.contains("query[t, 'UPDATE accounts SET balance = balance - ?"));
-        assert!(wrapped.contains("transact[conn, run_together]"));
-        crate::build(&wrapped).expect("wrapped source must still parse");
+        let said = wrap_in_transact(&src, &[9, 10]).unwrap_err();
+        assert!(said.starts_with("the writes read 'amt', 'from_id', 'to_id', and the function transact[…] runs is handed the transaction alone"), "{}", said);
+    }
+
+    /// A rewrite Crow would refuse is not written
+    #[test]
+    fn a_rewrite_that_is_no_program_is_not_written() {
+        let path = std::env::temp_dir().join(format!("crow_fix_refused_{}.co", std::process::id()));
+        std::fs::write(&path, "x = 1\nlog[x]\n").unwrap();
+        let file = path.display().to_string();
+        let said = write_program(&file, "x = 1\nlog[x]\n", "x = 1\nlog[y]\n").unwrap_err();
+        assert!(said.contains("is left as it was: ") && said.contains("undefined variable 'y'"), "{}", said);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x = 1\nlog[x]\n");
+        write_program(&file, "x = 1\nlog[x]\n", "x = 2\nlog[x]\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x = 2\nlog[x]\n");
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -442,28 +609,4 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     haystack
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .any(|t| t == word)
-}
-
-fn replace_word(haystack: &str, word: &str, with: &str) -> String {
-    let mut out = String::new();
-    let mut token = String::new();
-    for c in haystack.chars() {
-        if c.is_alphanumeric() || c == '_' {
-            token.push(c);
-        } else {
-            if token == word {
-                out.push_str(with);
-            } else {
-                out.push_str(&token);
-            }
-            token.clear();
-            out.push(c);
-        }
-    }
-    if token == word {
-        out.push_str(with);
-    } else {
-        out.push_str(&token);
-    }
-    out
 }

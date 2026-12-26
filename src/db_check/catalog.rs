@@ -21,57 +21,69 @@ pub fn verify(facts: &Facts, schema: &Schema, file: &str) -> Vec<Hazard> {
         if call.unparsed {
             continue;
         }
-        let Some(table) = &call.table else { continue };
-        let Some(ts) = schema.table(table) else {
+        let missing: Vec<&String> = call.tables.iter().filter(|t| schema.table(t).is_none()).collect();
+        for table in &missing {
             out.push(Hazard {
                 kind: HazardKind::UnknownTable {
-                    table: table.clone(),
+                    table: table.to_string(),
                     suggestion: closest(table, schema.tables.keys()),
                 },
                 file: file.into(),
                 span: (call.line, call.line),
             });
+        }
+        if !missing.is_empty() {
             continue;
-        };
+        }
 
-        let mentioned: Vec<&String> = call
-            .select_cols
-            .iter()
-            .chain(call.insert_cols.iter())
-            .chain(call.set_cols.iter().map(|(c, _)| c))
-            .chain(call.where_eq.iter().map(|(c, _)| c))
-            .collect();
-        for col in mentioned {
-            if !ts.has_column(col) {
-                out.push(Hazard {
-                    kind: HazardKind::UnknownColumn {
-                        table: table.clone(),
-                        column: col.clone(),
-                        suggestion: closest(col, ts.columns.keys()),
-                    },
-                    file: file.into(),
-                    span: (call.line, call.line),
-                });
+        // a column is one of the tables it may be of
+        for (of, col) in &call.columns {
+            let of: Vec<(&String, &super::schema::TableSchema)> = of.iter().filter_map(|t| Some((t, schema.table(t)?))).collect();
+            if of.iter().any(|(_, ts)| ts.has_column(col)) {
+                continue;
             }
+            let Some((table, _)) = of.first() else { continue };
+            out.push(Hazard {
+                kind: HazardKind::UnknownColumn {
+                    table: table.to_string(),
+                    column: col.clone(),
+                    suggestion: closest(col, of.iter().flat_map(|(_, ts)| ts.columns.keys())),
+                },
+                file: file.into(),
+                span: (call.line, call.line),
+            });
         }
 
         if let Some(params) = &call.params {
-            if call.placeholders != params.len() {
+            if call.slots.len() != params.len() {
                 out.push(Hazard {
                     kind: HazardKind::ParamCountMismatch {
-                        placeholders: call.placeholders,
+                        placeholders: call.slots.len(),
                         given: params.len(),
                     },
                     file: file.into(),
                     span: (call.line, call.line),
                 });
-            } else {
+            } else if let Some(table) = &call.table
+                && let Some(ts) = schema.table(table)
+            {
                 out.extend(param_type_mismatches(call, params, ts, table, file));
             }
         }
     }
     out
 }
+
+/// Whether a declared type is one of a kind, by its words (`BIGINT`,
+/// `NUMERIC(10, 2)`, `CHARACTER VARYING(20)`): not by letters found in it,
+/// which `INTERVAL` and `POINT` share with `INT`. An array is of no kind.
+fn type_is(db_type: &str, kind: &[&str]) -> bool {
+    let name = db_type.split('(').next().unwrap_or("");
+    !db_type.contains('[') && name.split_whitespace().any(|w| kind.contains(&w.trim_end_matches(|c: char| c.is_ascii_digit())))
+}
+
+const NUMBERS: &[&str] = &["INT", "INTEGER", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT", "SERIAL", "SMALLSERIAL", "BIGSERIAL", "REAL", "FLOAT", "DOUBLE", "NUMERIC", "NUMBER", "DEC", "DECIMAL"];
+const TEXTS: &[&str] = &["TEXT", "CHAR", "CHARACTER", "VARCHAR", "NCHAR", "NVARCHAR", "BPCHAR", "CLOB"];
 
 fn param_type_mismatches(
     call: &SqlCall,
@@ -88,11 +100,8 @@ fn param_type_mismatches(
         let Some(db_type) = ts.columns.get(col) else {
             continue;
         };
-        let numeric_col = db_type.contains("INT") || db_type.contains("REAL")
-            || db_type.contains("FLOA") || db_type.contains("DOUB")
-            || db_type.contains("NUM") || db_type.contains("DEC");
-        let text_col = db_type.contains("TEXT") || db_type.contains("CHAR")
-            || db_type.contains("CLOB");
+        let numeric_col = type_is(db_type, NUMBERS);
+        let text_col = type_is(db_type, TEXTS);
         let used_as = match lit {
             ParamLit::Str(s) if numeric_col && s.parse::<f64>().is_err() => Some("text"),
             ParamLit::Int(_) | ParamLit::Float(_) if text_col => Some("a number"),
@@ -184,8 +193,11 @@ pub fn unpaired_writes(facts: &Facts, file: &str) -> Vec<Hazard> {
     }
 
     let mut out = Vec::new();
+    // two that stand in the two arms of one `if` never both run
+    let both_run = |a: &SqlCall, b: &SqlCall| !a.arms.iter().any(|(at, arm)| b.arms.iter().any(|(also, other)| at == also && arm != other));
     for (scope, writes) in by_scope {
-        if writes.len() < 2 {
+        let writes: Vec<&SqlCall> = writes.iter().enumerate().filter(|(i, w)| writes.iter().enumerate().any(|(j, other)| *i != j && both_run(w, other))).map(|(_, w)| *w).collect();
+        if writes.is_empty() {
             continue;
         }
         if let Some(fn_name) = &scope {
