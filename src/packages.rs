@@ -271,44 +271,55 @@ fn git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     }
 }
 
-/// A package's files, copied from a checkout (its `.git` left behind).
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| format!("{}: {}", to.display(), e))?;
-    for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {}", from.display(), e))?.flatten() {
-        let name = entry.file_name();
-        if name == ".git" {
-            continue;
-        }
-        let (src, dst) = (entry.path(), to.join(&name));
-        if src.is_dir() {
-            copy_tree(&src, &dst)?;
-        } else {
-            std::fs::copy(&src, &dst).map_err(|e| format!("{}: {}", src.display(), e))?;
-        }
-    }
-    Ok(())
+/// A package's files copied into its place under crow_modules: all but its
+/// `.git` and every `crow_modules/` in it — the links its repository keeps
+/// to the packages it is written over, and its examples to it, while they
+/// are worked on — since `crow install` puts its dependencies beside it,
+/// flat. Copied with them, kg's link to magpie had become a second magpie
+/// inside kg, whose files took the prefixes of the magpie beside it:
+/// "declared twice", for every name; and an example's link back to its
+/// package had been followed round until the path was too long.
+///
+/// Any other link is the file or the folder it names, where that lies in
+/// the checkout (`within`). One that leaves it is refused, naming it:
+/// followed, the install had copied the reader's own files into the
+/// package (`data -> /Users/me/notes`).
+fn copy_package(from: &Path, to: &Path, within: &Path) -> Result<(), String> {
+    let within = std::fs::canonicalize(within).map_err(|e| format!("{}: {}", within.display(), e))?;
+    copy_folder(from, to, from, &within, &mut Vec::new())
 }
 
-/// A package's files copied into its place under crow_modules: all but its
-/// own `crow_modules/` — the links its repository keeps to the packages it
-/// is written over, while it is worked on — since `crow install` puts its
-/// dependencies beside it, flat. Copied with them, kg's link to magpie had
-/// become a second magpie inside kg, whose files took the prefixes of the
-/// magpie beside it: "declared twice", for every name.
-fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
+/// One folder of `copy_package`'s; `open` holds the folders being copied,
+/// as they lie, the outermost first.
+fn copy_folder(from: &Path, to: &Path, package: &Path, within: &Path, open: &mut Vec<PathBuf>) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("{}: {}", to.display(), e))?;
+    open.push(std::fs::canonicalize(from).map_err(|e| format!("{}: {}", from.display(), e))?);
     for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {}", from.display(), e))?.flatten() {
         let name = entry.file_name();
         if name == ".git" || name == "crow_modules" {
             continue;
         }
         let (src, dst) = (entry.path(), to.join(&name));
+        if src.is_symlink() {
+            let shown = src.strip_prefix(package).unwrap_or(&src).display().to_string();
+            let names = std::fs::read_link(&src).map(|p| p.display().to_string()).unwrap_or_default();
+            let wrong = match std::fs::canonicalize(&src) {
+                Ok(real) if !real.starts_with(within) => Some("which is outside its repository"),
+                Ok(real) if open.contains(&real) => Some("a folder it lies in"),
+                Ok(_) => None,
+                Err(_) => Some("and nothing is there"),
+            };
+            if let Some(wrong) = wrong {
+                return Err(format!("its '{}' is a link to '{}', {}: a package is the files of its own repository", shown, names, wrong));
+            }
+        }
         if src.is_dir() {
-            copy_tree(&src, &dst)?;
+            copy_folder(&src, &dst, package, within, open)?;
         } else {
             std::fs::copy(&src, &dst).map_err(|e| format!("{}: {}", src.display(), e))?;
         }
     }
+    open.pop();
     Ok(())
 }
 
@@ -438,7 +449,7 @@ fn install_one(
             #[cfg(unix)]
             std::os::unix::fs::symlink(&abs, &dest).map_err(|e| format!("{}: {}", name, e))?;
             #[cfg(not(unix))]
-            copy_package(&abs, &dest)?;
+            copy_package(&abs, &dest, &abs).map_err(|e| format!("{}: {}", name, e))?;
             Ok((dest, Some(format!("{}: linked to {}", name, abs.display()))))
         }
         Source::Git { url, subdir, reference } => {
@@ -492,7 +503,12 @@ fn install_one(
             if dest.exists() || dest.is_symlink() {
                 let _ = std::fs::remove_file(&dest).or_else(|_| std::fs::remove_dir_all(&dest));
             }
-            copy_package(&package, &dest)?;
+            // (nothing half-copied is kept: the next install starts over)
+            copy_package(&package, &dest, &fetch).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&fetch);
+                let _ = std::fs::remove_dir_all(&dest);
+                format!("{}: {}", name, e)
+            })?;
             let hash = tree_hash(&dest)?;
             std::fs::write(dest.join(MARKER), format!("{}\n{}\n{}\n", spec, commit, hash)).map_err(|e| format!("{}: {}", name, e))?;
             let _ = std::fs::remove_dir_all(&fetch);
@@ -723,6 +739,55 @@ mod tests {
         assert!(project.join("crow_modules/pk/main.co").is_file());
         assert!(project.join("crow_modules/dep/main.co").is_file(), "the dependency, beside it");
         assert!(!project.join("crow_modules/pk/crow_modules").exists(), "no copy of it inside");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link in a package is the file it names, inside its repository
+    /// alone. An example's own `crow_modules/pk -> ../../..` had been
+    /// followed round and round until the path was too long; a link out of
+    /// the repository had copied the reader's files into the package.
+    #[cfg(unix)]
+    #[test]
+    fn a_packages_links_are_followed_inside_its_repository_alone() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("crow_pkg_follow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (work, project, notes) = (base.join("work"), base.join("app"), base.join("notes"));
+        for d in [&work.join("pk/examples/x/crow_modules"), &work.join("shared/css"), &project, &notes] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(notes.join("mine.txt"), "the reader's own").unwrap();
+        let g = |args: &[&str], dir: &Path| git(&[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat(), Some(dir)).unwrap();
+        g(&["init", "--quiet"], &work);
+        std::fs::write(work.join("pk/main.co"), "fn one[]\n    return 1\n").unwrap();
+        std::fs::write(work.join("pk/examples/x/main.co"), "use pk\nlog[pk.one[]]\n").unwrap();
+        std::fs::write(work.join("shared/css/a.css"), "p {}\n").unwrap();
+        symlink("../../..", work.join("pk/examples/x/crow_modules/pk")).unwrap();
+        symlink("../shared/css", work.join("pk/css")).unwrap();
+        let tagged = |tag: &str| {
+            g(&["add", "."], &work);
+            g(&["commit", "--quiet", "-m", tag], &work);
+            g(&["tag", tag], &work);
+            vec![("pk".to_string(), format!("file://{}//pk@{}", work.display(), tag))]
+        };
+        install(&project, &tagged("v0.1.0"), &[], false, &none).unwrap();
+        let pk = project.join("crow_modules/pk");
+        assert!(pk.join("examples/x/main.co").is_file());
+        assert!(!pk.join("examples/x/crow_modules").exists(), "an example's link back to its package");
+        assert_eq!(std::fs::read_to_string(pk.join("css/a.css")).unwrap(), "p {}\n", "a link inside the repository is what it names");
+        assert!(verify(&project).is_ok());
+        for (tag, to, why) in [
+            ("v0.2.0", notes.display().to_string(), "which is outside its repository"),
+            ("v0.3.0", "..".to_string(), "a folder it lies in"),
+            ("v0.4.0", "nowhere".to_string(), "and nothing is there"),
+        ] {
+            let link = work.join("pk/examples/data");
+            let _ = std::fs::remove_file(&link);
+            symlink(&to, &link).unwrap();
+            let err = install(&project, &tagged(tag), &[], false, &none).unwrap_err();
+            assert_eq!(err, format!("pk: its 'examples/data' is a link to '{}', {}: a package is the files of its own repository", to, why));
+            assert!(!pk.exists() && !project.join("crow_modules/.fetch-pk").exists(), "nothing half-copied is left");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
