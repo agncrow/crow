@@ -40,3 +40,28 @@ fn two_files_functions_of_one_name_never_meet() {
     assert!(said.contains("_fresh behavior changed: _fresh[1] was 1, now 5"), "{}", said);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Two functions whose names differ in their capitals alone are one file's
+/// name to a Mac's disk: `Total`'s answers had been written over by
+/// `total`'s at every check, and a change in it was "all good".
+#[test]
+fn a_function_named_as_another_but_for_its_capitals_keeps_its_own_answers() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("crow_check_snapshots_capitals");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let program = |add: u32, times: u32| format!("fn total[x]\n    return x + {add}\n\nfn Total[x]\n    return x * {times}\n\nlog[total[1], Total[1]]\n");
+    let check = |text: String| {
+        std::fs::write(root.join("cases.co"), text).unwrap();
+        crow(&root, &["check", "cases.co"])
+    };
+    let changed = |said: &str| ["total", "Total"].map(|f| said.contains(&format!("{} behavior changed", f)));
+    for _ in 0..2 {
+        let said = check(program(1, 100));
+        assert_eq!(changed(&said), [false, false], "{}", said);
+    }
+    let said = check(program(1, 200));
+    assert_eq!(changed(&said), [false, true], "{}", said);
+    let said = check(program(5, 200));
+    assert_eq!(changed(&said), [true, false], "{}", said);
+    let _ = std::fs::remove_dir_all(&root);
+}

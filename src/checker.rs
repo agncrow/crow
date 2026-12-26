@@ -2238,8 +2238,22 @@ fn snap_unescaped(s: &str) -> String {
 /// each file's `_fresh` had been compared with the one checked last in
 /// the directory, and Lory's main.co, gui.co and plot.co, checked in
 /// turn, had each reported "_fresh behavior changed".
+///
+/// Two functions of one file whose names differ in their capitals alone
+/// are one file's name to a Mac's disk: `total` and `Total` had written
+/// over each other, and a change in the one written first was never told.
+/// A file that holds another's answers is left to it, and a number after
+/// the name makes the next.
 fn snapshot_path(store: &std::path::Path, file: &str, name: &str) -> std::path::PathBuf {
-    store.join(crate::baseline::store_key(file)).join(format!("{}.snap", name))
+    let dir = store.join(crate::baseline::store_key(file));
+    let called = format!("{}[", name);
+    let mut path = dir.join(format!("{}.snap", name));
+    let mut n = 1;
+    while std::fs::read_to_string(&path).is_ok_and(|held| !held.starts_with(&called)) {
+        n += 1;
+        path = dir.join(format!("{}-{}.snap", name, n));
+    }
+    path
 }
 
 /// The snapshots kept of these functions, each by the file declaring it.
