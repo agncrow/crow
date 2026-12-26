@@ -59,38 +59,63 @@ use lexer::Lexer;
 use parser::Parser;
 use std::process;
 
-/// Load `.env` file from the current directory if it exists.
-/// Each line should be `KEY=VALUE`. Lines starting with `#` are comments.
-/// Empty lines and lines without `=` are skipped.
+/// Load `.env` file from the current directory if it exists (`dotenv_line`
+/// reads each line). Real environment variables take priority.
 fn load_dotenv() {
-    let path = std::path::Path::new(".env");
-    if !path.exists() {
-        return;
-    }
-    if let Ok(contents) = std::fs::read_to_string(path) {
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some(pos) = trimmed.find('=') {
-                let key = trimmed[..pos].trim();
-                let val = trimmed[pos + 1..].trim();
-                // Strip surrounding quotes if present
-                let val = if (val.starts_with('\'') && val.ends_with('\''))
-                    || (val.starts_with('"') && val.ends_with('"'))
-                {
-                    &val[1..val.len() - 1]
-                } else {
-                    val
-                };
-                // Only set if not already set (real env vars take priority)
-                if std::env::var(key).is_err() {
-                    // SAFETY: load_dotenv runs once at startup before any threads are spawned.
-                    unsafe { std::env::set_var(key, val); }
-                }
-            }
+    let Ok(contents) = std::fs::read_to_string(".env") else { return };
+    for (key, val) in contents.lines().filter_map(dotenv_line) {
+        if std::env::var(key).is_err() {
+            // SAFETY: load_dotenv runs once at startup before any threads are spawned.
+            unsafe { std::env::set_var(key, val); }
         }
+    }
+}
+
+/// A `.env` line's name and value: `KEY=VALUE`, the value's surrounding
+/// quotes taken off. None for a blank line, a comment (`#`), and a line
+/// that names no variable — `=====`, a rule drawn between two parts of the
+/// file, had stopped every command with Rust's own panic, and so had a
+/// value of one quote (`KEY='`), which is that quote.
+fn dotenv_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    let (key, val) = line.split_once('=')?;
+    let (key, val) = (key.trim(), val.trim());
+    // (no variable is named by nothing, and none holds a NUL)
+    if key.is_empty() || line.contains('\0') {
+        return None;
+    }
+    let unquoted = ['\'', '"'].iter().find_map(|q| val.strip_prefix(*q)?.strip_suffix(*q));
+    Some((key, unquoted.unwrap_or(val)))
+}
+
+#[cfg(test)]
+mod dotenv_tests {
+    use super::dotenv_line;
+
+    #[test]
+    fn a_dotenv_line_is_a_name_and_a_value() {
+        assert_eq!(dotenv_line("KEY=value"), Some(("KEY", "value")));
+        assert_eq!(dotenv_line("  KEY = 'a value'  "), Some(("KEY", "a value")));
+        assert_eq!(dotenv_line("KEY=\"a=b\""), Some(("KEY", "a=b")));
+        assert_eq!(dotenv_line("KEY="), Some(("KEY", "")));
+        assert_eq!(dotenv_line("KEY=''"), Some(("KEY", "")));
+        for skipped in ["", "   ", "# KEY=value", "no equals"] {
+            assert_eq!(dotenv_line(skipped), None, "{:?}", skipped);
+        }
+    }
+
+    /// Every command reads `.env` first, so a line that names nothing is
+    /// passed over: these had stopped `crow` itself, whatever the command
+    #[test]
+    fn a_dotenv_line_that_names_nothing_stops_no_command() {
+        assert_eq!(dotenv_line("=========="), None);
+        assert_eq!(dotenv_line("=value"), None);
+        assert_eq!(dotenv_line("KEY='"), Some(("KEY", "'")));
+        assert_eq!(dotenv_line("KEY=\""), Some(("KEY", "\"")));
+        assert_eq!(dotenv_line("KEY=a\0b"), None);
     }
 }
 
