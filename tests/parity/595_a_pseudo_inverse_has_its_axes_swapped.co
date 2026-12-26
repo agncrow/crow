@@ -3,12 +3,14 @@
 --- to have the matrix's own shape and the second k numbers, and refused
 --- the products and sums their shapes meet in.)
 use math
+fn tidy[t]
+    return round[t * 1000.0] / 1000.0 + 0.0
 a = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 p = pinv[a]
 log[p.shape, (a * p).shape, (p * a).shape]
-log[round[a * p, 6]]
-log[round[p * [[1.0], [2.0]], 6]]
-log[round[p + zeros[3, 2], 6]]
+log[tidy[a * p]]
+log[tidy[p * [[1.0], [2.0]]]]
+log[tidy[p + zeros[3, 2]]]
 wide = pinv[transpose[a]]
 log[wide.shape, (wide * transpose[a]).shape]
 log[topk[[1.0, 3.0, 2.0], 2] + [1.0, 1.0]]
