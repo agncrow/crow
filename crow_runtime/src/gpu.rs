@@ -1092,10 +1092,24 @@ fn rounded(x: f32) -> f32 {
 }
 
 // tanh held to ±1 where it is that in f32 (computed through exponentials,
-// tanh of a large number is infinity over infinity)
+// tanh of a large number is infinity over infinity); near 0, where the
+// exponentials cancel, it and sinh from arithmetic, as Cephes's single
+// precision writes them
 fn tanh_of(x: f32) -> f32 {
     if abs(x) > 9.0 { return sign_of(x); }
+    if abs(x) < 0.625 {
+        let z = x * x;
+        return ((((-5.70498872745e-3 * z + 2.06390887954e-2) * z - 5.37397155531e-2) * z + 1.33314422036e-1) * z - 3.33332819422e-1) * z * x + x;
+    }
     return tanh(x);
+}
+
+fn sinh_of(x: f32) -> f32 {
+    if abs(x) < 1.0 {
+        let z = x * x;
+        return ((2.03721912945e-4 * z + 8.33028376239e-3) * z + 1.66667160211e-1) * z * x + x;
+    }
+    return sinh(x);
 }
 
 // ln(1 + x) and exp(x) − 1 by their series near 0, where 1 + x loses x
@@ -1329,7 +1343,7 @@ fn one(op: u32, x: f32) -> f32 {
         case 6u: { return cos_of(x); }
         case 7u: { return tan_of(x); }
         case 8u: { return tanh_of(x); }
-        case 9u: { return sinh(x); }
+        case 9u: { return sinh_of(x); }
         case 10u: { return cosh(x); }
         case 11u: { return asin_of(x); }
         case 12u: { return acos_of(x); }
@@ -2099,6 +2113,20 @@ mod tests {
         for (name, f) in [("sin", CrowTensor::sin as fn(&CrowTensor) -> CrowTensor), ("cos", CrowTensor::cos), ("tan", CrowTensor::tan)] {
             for ((g, w), x) in f(&t.to_gpu()).to_vec().iter().zip(f(&t).to_vec()).zip(&xs) {
                 assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0), "{name} of {x}: {g} on the GPU, {w} on the CPU");
+            }
+        }
+    }
+
+    /// `tanh` and `sinh` hold f32's digits near 0 too: the driver's are
+    /// differences of exponentials, with none left at 1e-7.
+    #[test]
+    fn tanh_and_sinh_hold_their_digits_near_zero() {
+        let Some(_ctx) = skip_if_no_gpu() else { return };
+        let xs: Vec<f64> = (-1000..=1000).map(|i| f64::from((f64::from(i) / 500.0) as f32)).chain((1..200).flat_map(|k| [1.0, -1.0].map(|s| f64::from((s * 2f64.powf(-f64::from(k) / 8.0)) as f32)))).collect();
+        let t = CrowTensor::from_vec(xs.clone(), vec![xs.len()]);
+        for (name, f) in [("tanh", CrowTensor::tanh as fn(&CrowTensor) -> CrowTensor), ("sinh", CrowTensor::sinh)] {
+            for ((g, w), x) in f(&t.to_gpu()).to_vec().iter().zip(f(&t).to_vec()).zip(&xs) {
+                assert!((g - w).abs() <= 1e-6 * w.abs(), "{name} of {x}: {g} on the GPU, {w} on the CPU");
             }
         }
     }
