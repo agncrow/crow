@@ -104,3 +104,27 @@ fn a_stale_pidfile_naming_another_process_is_not_signalled() {
     assert!(!here.join(".crow").join("app.pid").exists(), "the stale pidfile is let go");
     let _ = std::fs::remove_dir_all(&here);
 }
+
+/// `crow stop book` asks the same of the number its pidfile holds: a book
+/// ended with Ctrl-C leaves the file, and the process that has the number
+/// since had been stopped in its place, whatever it was.
+#[test]
+fn a_stale_book_pidfile_naming_another_process_is_not_signalled() {
+    let here = project("stale_book", 3445);
+    let mut other = Kept(Command::new("sleep").arg("30").current_dir(std::env::temp_dir()).spawn().unwrap());
+    std::fs::create_dir_all(here.join(".crow")).unwrap();
+    std::fs::write(here.join(".crow").join("book.pid"), other.0.id().to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_crow")).args(["stop", "book"]).current_dir(&here).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("no book is serving from this project"), "{}", said);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!ended(&mut other), "the other process was not signalled");
+    assert!(!here.join(".crow").join("book.pid").exists(), "the stale pidfile is let go");
+    // a book of this project's own is still found
+    let book = Kept(Command::new("sleep").arg("30").current_dir(&here).spawn().unwrap());
+    std::fs::write(here.join(".crow").join("book.pid"), book.0.id().to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_crow")).args(["stop", "book"]).current_dir(&here).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains(&format!("stopped the book (pid {})", book.0.id())), "{}", said);
+    let _ = std::fs::remove_dir_all(&here);
+}

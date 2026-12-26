@@ -3032,8 +3032,9 @@ fn serve_port_of(source: &str) -> Option<u16> {
 fn cmd_stop_book() {
     if let Ok(pid_s) = std::fs::read_to_string(".crow/book.pid") {
         if let Ok(pid) = pid_s.trim().parse::<i32>() {
-            let alive = unsafe { libc_kill(pid, 0) } == 0;
-            if alive {
+            // (a book ended with Ctrl-C leaves its pidfile, and the number
+            // may be another program's by now)
+            if serving_here(pid) {
                 unsafe { libc_kill(pid, 15) };
                 let _ = std::fs::remove_file(".crow/book.pid");
                 println!("stopped the book (pid {})", pid);
@@ -3063,18 +3064,24 @@ fn runs_in(pid: i32, here: &str) -> bool {
         .any(|l| l.strip_prefix('n') == Some(here))
 }
 
+/// Whether the process a pidfile of this project names is this project's
+/// still: alive, and working in this directory (`runs_in`).
+fn serving_here(pid: i32) -> bool {
+    let here = std::env::current_dir().unwrap_or_default();
+    pid > 0 && unsafe { libc_kill(pid, 0) } == 0 && runs_in(pid, &here.to_string_lossy())
+}
+
 fn cmd_stop() {
     let here = std::env::current_dir().unwrap_or_default();
     let here_s = here.to_string_lossy().to_string();
     if let Ok(pid_s) = std::fs::read_to_string(".crow/app.pid") {
         if let Ok(pid) = pid_s.trim().parse::<i32>() {
-            let alive = unsafe { libc_kill(pid, 0) } == 0 && runs_in(pid, &here_s);
-            if alive {
+            if serving_here(pid) {
                 unsafe { libc_kill(pid, 15) };
                 let _ = std::fs::remove_file(".crow/app.pid");
                 println!("stopped (pid {})", pid);
                 if let Ok(b) = std::fs::read_to_string(".crow/book.pid") {
-                    if b.trim().parse::<i32>().map(|p| unsafe { libc_kill(p, 0) } == 0).unwrap_or(false) {
+                    if b.trim().parse::<i32>().map(serving_here).unwrap_or(false) {
                         println!("the book is still serving — `crow stop book` stops it");
                     }
                 }
