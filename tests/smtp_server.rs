@@ -38,7 +38,7 @@ fn serve(starttls: bool) -> (u16, Seen) {
                     let _ = out.write_all(b"220 go ahead\r\n");
                     break;
                 } else if upper.starts_with("AUTH PLAIN") {
-                    b"235 ok\r\n"
+                    b"235\r\n" // (a code alone is a reply: RFC 5321, 4.2)
                 } else if upper.starts_with("MAIL FROM") {
                     b"250 ok\r\n"
                 } else if upper.starts_with("RCPT TO:<NOBODY@") {

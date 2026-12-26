@@ -22,8 +22,8 @@ fn _addressed[candidate]
     return len[parts[0]] gt 0 and len[parts[1]] gt 0
 
 --- a reply read whole: its lines until the one that ends it (a space
---- after the code); the code is the answer's status, the last line's
---- text its phrase, every line's text its body
+--- after the code, or the code alone); the code is the answer's status,
+--- the last line's text its phrase, every line's text its body
 fn _reply_of[s, patience]
     buffer = bytes['']
     deadline = now[] + patience
@@ -32,11 +32,11 @@ fn _reply_of[s, patience]
         if ends[spelled, '\r\n']
             lines = split[spelled, '\r\n']
             last = lines[len[lines] - 2]
-            if len[last] gte 4 and slice[last, 3, 4] eq ' '
+            if len[last] eq 3 or starts[slice[last, 3, len[last]], ' ']
                 code = int[slice[last, 0, 3]]
                 if not code.ok
                     return error['the server\'s reply has no code: \'`last`\'', 'mail']
-                return answer[code, slice[last, 4, len[last]], map[], buffer]
+                return answer[code, trim[slice[last, 3, len[last]]], map[], buffer]
         wait = deadline - now[]
         if wait lt 0.01
             wait = 0.01
