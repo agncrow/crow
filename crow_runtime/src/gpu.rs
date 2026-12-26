@@ -1215,6 +1215,36 @@ fn power(x: f32, y: f32) -> f32 {
     return pow(a, y);
 }
 
+// x % y worked out from their bits, by long division as fmodf does it:
+// exact, where the language's own is x less y times a rounded quotient
+// (97 % 97 was 97, 16577000 % 7 was -1)
+fn remainder_of(x: f32, y: f32) -> f32 {
+    let sign = bitcast<u32>(x) & 0x80000000u;
+    let a = bitcast<u32>(x) & 0x7fffffffu;
+    let b = bitcast<u32>(y) & 0x7fffffffu;
+    if a >= 0x7f800000u || b > 0x7f800000u || b == 0u { return nan(); }
+    if a < b { return x; }
+    // each a whole number of 24 bits times 2^(its exponent - 150)
+    let ea = max(a >> 23u, 1u);
+    let eb = max(b >> 23u, 1u);
+    let by = select(b & 0x7fffffu, (b & 0x7fffffu) | 0x800000u, b >= 0x800000u);
+    var left = select(a & 0x7fffffu, (a & 0x7fffffu) | 0x800000u, a >= 0x800000u) % by;
+    var more = ea - eb;
+    loop {
+        if more == 0u || left == 0u { break; }
+        let step = min(more, 8u);
+        left = (left << step) % by;
+        more = more - step;
+    }
+    if left == 0u { return bitcast<f32>(sign); }
+    // back to a float: its first bit where a float's goes
+    let up = countLeadingZeros(left) - 8u;
+    if up < eb {
+        return bitcast<f32>(sign | ((eb - up) << 23u) | ((left << up) & 0x7fffffu));
+    }
+    return bitcast<f32>(sign | (left << (eb - 1u)));
+}
+
 fn one(op: u32, x: f32) -> f32 {
     switch op {
         case 0u: { return -x; }
@@ -1251,7 +1281,7 @@ fn two(op: u32, x: f32, y: f32) -> f32 {
         case 34u: { return x * y; }
         case 35u: { return x / y; }
         case 36u: { return power(x, y); }
-        case 37u: { return x % y; }
+        case 37u: { return remainder_of(x, y); }
         case 38u: { return atan2_of(x, y); }
         case 39u: { return select(0.0, 1.0, x > y); }
         case 40u: { return select(0.0, 1.0, x < y); }
@@ -1959,6 +1989,27 @@ mod tests {
         // a number on either side
         near(&m.to_gpu().pow_scalar(2.0).to_vec(), &m.pow_scalar(2.0).to_vec(), 2e-6);
         near(&m.to_gpu().scalar_div(1.0).to_vec(), &m.scalar_div(1.0).to_vec(), 2e-6);
+    }
+
+    /// A remainder is exact on the GPU, the CPU's of the same two numbers:
+    /// whole numbers to the last an f32 counts, fractions, a quotient far
+    /// past f32's digits, either sign and the infinities.
+    #[test]
+    fn a_remainder_on_the_gpu_is_the_cpus() {
+        let Some(_ctx) = skip_if_no_gpu() else { return };
+        let single = |x: f64| f64::from(x as f32);
+        let xs: Vec<f64> = (0..3000).chain(16_774_216..16_777_216).map(f64::from).flat_map(|x| [x, -x]).chain([1e10, 3e38, 1e-40, 0.75, f64::INFINITY].map(single)).collect();
+        let t = CrowTensor::from_vec(xs.clone(), vec![xs.len()]);
+        for by in [97.0, 7.0, 3.0, 1000.0, 65_537.0, 0.1, 0.25, 1e-20, 3e30, -7.0, f64::INFINITY].map(single) {
+            let got = t.to_gpu().modulo_scalar(by);
+            assert!(got.is_gpu() || by.is_infinite());
+            for ((g, w), x) in got.to_vec().iter().zip(t.modulo_scalar(by).to_vec()).zip(&xs) {
+                assert!(*g == w || (g.is_nan() && w.is_nan()) || w.abs() < 1.2e-38, "{x} % {by}: {g} on the GPU, {w} on the CPU");
+            }
+        }
+        let by = CrowTensor::from_vec((0..xs.len()).map(|i| f64::from((i % 90) as u32) - 40.0).collect(), vec![xs.len()]);
+        let (got, want) = (t.to_gpu().modulo(&by.to_gpu()).to_vec(), t.modulo(&by).to_vec());
+        assert!(got.iter().zip(&want).all(|(g, w)| g == w || (g.is_nan() && w.is_nan()) || w.abs() < 1.2e-38));
     }
 
     /// The inverse functions answer f32's digits across their domains, at
