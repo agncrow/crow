@@ -1,0 +1,42 @@
+--- A record made inside a condition: `if d eq Day[2002, 7, 3]`, a loop's
+--- `while`, a loop that keeps some items. Interpreted each ran; compiled the
+--- record was printed bare before the block, `if d == Day { … } {`, where
+--- Rust reads its brace as the block's, and nothing was built (Finch's
+--- market package, whose holidays are compared with days).
+struct Day[year, month, day]
+struct Span[from, to]
+
+fn is_holiday[d]
+    if d eq Day[2002, 7, 3] or d eq Day[2002, 7, 5]
+        return true
+    if d ne Day[2002, 7, 4]
+        return false
+    return true
+
+fn after[d]
+    while d ne Day[2002, 7, 6]
+        d = Day[d.year, d.month, d.day + 1]
+    return d
+
+log[is_holiday[Day[2002, 7, 3]], is_holiday[Day[2002, 7, 4]], is_holiday[Day[2002, 7, 6]]]
+log[after[Day[2002, 7, 1]]]
+
+days = for n in range[1, 7]
+    Day[2002, 7, n]
+kept = for d in days
+    if d ne Day[2002, 7, 4]
+        d.day
+log[kept]
+
+--- (a record that holds records, and one made by the other side)
+s = Span[from = Day[2002, 7, 3], to = Day[2002, 7, 5]]
+if s eq Span[from = Day[2002, 7, 3], to = Day[2002, 7, 5]]
+    log['the same span']
+else if s.from eq Day[2002, 7, 3]
+    log['the same start']
+if Day[2002, 7, 3] eq s.from
+    log['the same start']
+n = 0
+while Day[2002, 7, n] ne s.to and n lt 9
+    n = n + 1
+log[n]

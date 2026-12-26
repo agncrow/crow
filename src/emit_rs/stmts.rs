@@ -637,10 +637,11 @@ impl Emitter {
         )
     }
 
-    /// A condition that is a result: an error refuses, a value decides.
+    /// A condition, printed to stand before its block. One that is a
+    /// result: an error refuses, a value decides.
     pub(crate) fn guard_condition(&mut self, cond: &Expr, cond_str: String) -> String {
         if !matches!(self.tt(cond), Ty::Result(_)) {
-            return cond_str;
+            return before_brace(cond_str);
         }
         let on_error = self.refuse("_c·");
         format!("{{ let _c· = &({}); if !_c·.ok {{ {} }} _c·.value }}", cond_str, on_error)
@@ -2023,7 +2024,7 @@ impl Emitter {
         } else {
             let param = if is_copy { format!("&{}", var) } else { var.to_string() };
             let each = if text { ".cloned()" } else { "" };
-            self.line(&format!("for {} in {}.iter(){} {{", param, actual, each));
+            self.line(&format!("for {} in {}.iter(){} {{", param, before_brace(actual), each));
             self.indent += 1;
             if is_copy || text || written {
                 rebound(self, is_copy || text);
@@ -2037,6 +2038,15 @@ impl Emitter {
         }
         self.pop_scope();
     }
+}
+
+/// A printed value that stands before a block (`if … {`, `while … {`, `for
+/// x in … {`): where it holds a brace of its own it goes in parentheses,
+/// since Rust ends the value at a record written down and takes the
+/// record's fields for the block. (`if d eq Day[2002, 7, 3]` had not built:
+/// Finch's market package; parity 636.)
+fn before_brace(text: String) -> String {
+    if text.contains('{') { format!("({})", text) } else { text }
 }
 
 /// A plain value as a value that can fail and did not: what a place
