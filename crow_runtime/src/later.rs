@@ -51,7 +51,10 @@ pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
         reg.insert(name.to_string(), None);
     }
     let guard_name = name.to_string();
-    let handle = std::thread::spawn(move || {
+    // (its stack as deep as the program's own: a recursion the program holds
+    // had overflown it, and ended the program)
+    let thread = std::thread::Builder::new().name("crow-later".to_string()).stack_size(crate::stops::STACK);
+    let started = thread.spawn(move || {
         let _guard = InFlight(guard_name.clone());
         let mut next: Work = Box::new(work);
         loop {
@@ -77,7 +80,13 @@ pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
             }
         }
     });
-    crate::lock(handles()).push(handle);
+    match started {
+        Ok(handle) => crate::lock(handles()).push(handle),
+        Err(e) => {
+            crate::lock(registry()).remove(name);
+            eprintln!("runtime error: later[{}] could not start: {}", name, e);
+        }
+    }
     true
 }
 
@@ -153,6 +162,25 @@ mod tests {
         }));
         wait_all();
         assert_eq!(RAN.load(Ordering::SeqCst), 1011);
+    }
+
+    /// A schedule holds as deep a recursion as the program's own code: past
+    /// two megabytes of stack the whole program had ended.
+    #[test]
+    fn work_recurses_as_deep_as_the_program() {
+        let _g = serial();
+        #[inline(never)]
+        fn down(k: u64, pad: [u64; 64]) -> u64 {
+            let next = std::hint::black_box(pad.map(|x| x ^ k));
+            if k == 0 { next[0] } else { down(k - 1, next) + next[1] % 2 }
+        }
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        assert!(spawn("t4", || {
+            let _ = std::hint::black_box(down(crate::stops::DEPTH as u64, [1; 64]));
+            RAN.fetch_add(1, Ordering::SeqCst);
+        }));
+        wait_all();
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
     }
 
     #[test]

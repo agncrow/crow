@@ -3057,8 +3057,9 @@ impl CrowLiveState {
         self.run_later(key, name.to_string(), f);
     }
 
-    /// One run of a schedule, on a thread of its own: one event and one
-    /// transaction, on a working copy, as a handler is. Its copy is sent before its key leaves the registry, so a
+    /// One run of a schedule, on a thread of its own, its stack as deep as a
+    /// handler's: one event and one transaction, on a working copy, as a
+    /// handler is. Its copy is sent before its key leaves the registry, so a
     /// reader that sees it no longer running has its writes (the harness's
     /// settle); a run asked for again meanwhile stays in flight and asks the
     /// loop for the next one.
@@ -3079,7 +3080,7 @@ impl CrowLiveState {
         // (its derivations are its own: the page renders meanwhile)
         copy.derived = std::sync::Arc::new(std::sync::RwLock::new(self.derived.read().unwrap_or_else(|p| p.into_inner()).clone()));
         let tx = self.later_tx.clone();
-        let thread = std::thread::Builder::new().name("crow-later".to_string());
+        let thread = std::thread::Builder::new().name("crow-later".to_string()).stack_size(crow_runtime::stops::STACK);
         let started = thread.spawn(move || {
             let run = || as_one_event(copy, &name, crow_runtime::moments::clock(), f);
             let mut ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
@@ -5941,6 +5942,30 @@ mod tests {
             assert!(told.starts_with(&format!("{} stopped, and nothing changed", name)), "{}", told);
             assert_eq!(state.get_i64("n", -1), 1, "{} landed nothing", name);
         }
+    }
+
+    /// A schedule's thread holds as deep a recursion as a handler's: the
+    /// whole program had ended, its stack overflown.
+    #[test]
+    fn a_schedule_recurses_as_deep_as_a_handler() {
+        #[inline(never)]
+        fn down(k: u64, pad: [u64; 64]) -> u64 {
+            let next = std::hint::black_box(pad.map(|x| x ^ k));
+            if k == 0 { next[0] } else { down(k - 1, next) + next[1] % 2 }
+        }
+        fn dive(s: &mut CrowLiveState) {
+            let _ = std::hint::black_box(down(crow_runtime::stops::DEPTH as u64, [1; 64]));
+            s.set("deep", serde_json::json!(true));
+        }
+        let mut state = CrowLiveState::new();
+        state.session_id = next_session_id();
+        state.set("deep", serde_json::json!(false));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LaterDone>();
+        state.later_tx = Some(tx);
+        assert!(state.spawn_later("dive", dive));
+        let done = rx.blocking_recv().expect("the run lands");
+        state.land(done, &mut Vec::new());
+        assert_eq!(state.get("deep"), Some(serde_json::json!(true)));
     }
 
     /// A handler that fails outright rolls its transaction back before its
