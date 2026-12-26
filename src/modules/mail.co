@@ -65,10 +65,21 @@ fn _ask[s, command, codes, step, patience]
 fn _offers_starttls[hello]
     return len[split[upper[text[hello.body, '�']], 'STARTTLS']] gt 1
 
---- a message's lines as SMTP sends them: `\r\n` between lines, a line that
---- begins with a dot given another, and the final dot alone
+--- whether a body travels as written: ASCII, and no line longer than SMTP
+--- carries (998 characters, RFC 5322)
+fn _as_written[body]
+    if len[bytes[body]] ne len[body]
+        return false
+    for line in split[replace[body, '\r', '\n'], '\n']
+        if len[line] gt 998
+            return false
+    return true
+
+--- a message's lines as SMTP sends them: `\r\n` between lines (a `\r`
+--- alone ends one too, never sent by itself), a line that begins with a dot
+--- given another, and the final dot alone
 fn _stuffed[body]
-    unified = replace[replace[body, '\r\n', '\n'], '\n', '\r\n']
+    unified = replace[replace[replace[body, '\r\n', '\n'], '\r', '\n'], '\n', '\r\n']
     dotted = replace[unified, '\r\n.', '\r\n..']
     if starts[dotted, '.']
         dotted = '.`dotted`'
@@ -91,13 +102,22 @@ fn _wrapped[b]
         at = stop
     return out
 
---- a subject as a header holds it: as written when ASCII, else as RFC
---- 2047's encoded word
+--- a subject as a header holds it: as written when ASCII and no longer
+--- than a line, else as RFC 2047's encoded words, each short enough for its
+--- line (76 characters, `Subject: ` included)
 fn _subject_line[subject]
-    if len[bytes[subject]] eq len[subject]
+    if len[bytes[subject]] eq len[subject] and len[subject] lt 900
         return subject
-    encoded = base64[bytes[subject]]
-    return '=?utf-8?B?`encoded`?='
+    words = []
+    at = 0
+    while at lt len[subject]
+        stop = at + 1
+        while stop lt len[subject] and len[bytes[slice[subject, at, stop + 1]]] lte 39
+            stop = stop + 1
+        encoded = base64[bytes[slice[subject, at, stop]]]
+        words = push[words, '=?utf-8?B?`encoded`?=']
+        at = stop
+    return join[words, '\r\n ']
 
 --- a number as two digits
 fn _two[n]
@@ -187,7 +207,7 @@ fn mail[mailer, to, subject, body]
     date = _dated[int[now[]]]
     head = 'From: <`user`>\r\nTo: <`to`>\r\nSubject: `heading`\r\nDate: `date`\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n'
     content = ''
-    if len[bytes[body]] eq len[body]
+    if _as_written[body]
         content = '`head`Content-Transfer-Encoding: 7bit\r\n\r\n`_stuffed[body]`'
     else
         encoded = _wrapped[bytes[body]]
@@ -211,8 +231,15 @@ test a_message_is_written_as_smtp_wants_it[]
     assert[not _addressed['ada@x>\r\nDATA'] and not _addressed['ada@x\n'] and not _addressed['<ada@x>'] and not _addressed['ada\t@x']]
     assert[_stuffed['one\n.two\n\nthree'] eq 'one\r\n..two\r\n\r\nthree\r\n.']
     assert[_stuffed['.first'] eq '..first\r\n.']
+    assert[_stuffed['one\r.\rtwo'] eq 'one\r\n..\r\ntwo\r\n.']
+    assert[_as_written['one\ntwo'] and not _as_written['é'] and _as_written[repeat['a', 998]] and not _as_written[repeat['a', 999]]]
     assert[_subject_line['Hello'] eq 'Hello']
     assert[_subject_line['Héllo'] eq '=?utf-8?B?SMOpbGxv?=']
+    --- (13 of three bytes each a word, 26 in two)
+    three = '=?utf-8?B?4oKs4oKs4oKs4oKs4oKs4oKs4oKs4oKs4oKs4oKs4oKs4oKs4oKs?='
+    assert[_subject_line[repeat['€', 26]] eq '`three`\r\n `three`']
+    for line in split[_subject_line[repeat['a', 2000]], '\r\n']
+        assert[len[line] lte 67]
     assert[_wrapped[bytes[repeat['a', 60]]] eq 'YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\r\nYWFh']
     assert[_dated[0] eq 'Thu, 01 Jan 1970 00:00:00 +0000']
     assert[_dated[1369353600] eq 'Fri, 24 May 2013 00:00:00 +0000']
