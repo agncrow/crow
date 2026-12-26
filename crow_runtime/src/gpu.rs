@@ -2144,6 +2144,25 @@ mod tests {
         }
     }
 
+    /// A power's slopes on the GPU are the CPU's at a base of 0, a power of
+    /// 0 and a negative base.
+    #[test]
+    fn a_power_has_the_cpus_slopes_on_the_gpu() {
+        use crate::autograd;
+        let Some(_ctx) = skip_if_no_gpu() else { return };
+        let base: Vec<f64> = (0..300).map(|i| f64::from(i % 7) - 2.0).collect();
+        let power: Vec<f64> = (0..300).map(|i| f64::from(i % 5)).collect();
+        let (a, b) = (CrowTensor::from_vec(base, vec![300]), CrowTensor::from_vec(power, vec![300]));
+        let slopes = |x: &[CrowTensor]| autograd::gradient(x, |v| Ok(autograd::sum(&autograd::pow(&v[0], &v[1])?))).expect("a gradient");
+        let want = slopes(&[a.clone(), b.clone()]);
+        let got = slopes(&[a.to_gpu(), b.to_gpu()]);
+        for (g, w) in got.iter().zip(&want) {
+            assert!(g.is_gpu(), "the gradient left the GPU");
+            near(&g.to_vec(), &w.to_vec(), 1e-5);
+        }
+        assert!(want[0].to_vec().iter().all(|x| x.is_finite()));
+    }
+
     /// Gradients that read places — an extreme's along an axis (ties and a
     /// NaN first among them), a gather's with a place read twice, a
     /// number's beside a tensor — are found and laid on the GPU, and are

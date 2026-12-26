@@ -338,13 +338,32 @@ pub fn pow(a: &Traced, b: &Traced) -> Result<Traced, String> {
     let (av, bv) = (a.value.clone(), b.value.clone());
     let value = a.value.pow(&b.value);
     let out = value.clone();
+    let (ta, tb) = (a.node.is_some(), b.node.is_some());
     let node = record(vec![a.node, b.node], move |g| {
-        // d/da = b a^(b-1); d/db = a^b ln a
-        let da = g.mul(&bv).mul(&av.pow(&bv.sub_scalar(1.0)));
-        let db = g.mul(&out).mul(&local(&av, f64::ln, CrowTensor::log));
-        vec![unbroadcast(&da, &sa), unbroadcast(&db, &sb)]
+        // d/da = b a^(b-1), 0 for a power of 0; d/db = a^b ln a, 0 for a
+        // base of 0 to a power of 0 or more (each had been 0 times an
+        // infinity there, which is no number)
+        let da = if ta {
+            let less = bv.sub_scalar(1.0).add(&zeros_of(&bv));
+            unbroadcast(&g.mul(&bv).mul(&av.pow(&less)), &sa)
+        } else {
+            unread()
+        };
+        let db = if tb {
+            let flat = zeros_of(&av).mul(&bv.compared(crate::tensor::Compare::Ge, 0.0));
+            unbroadcast(&g.mul(&out).mul(&av.add(&flat).log()), &sb)
+        } else {
+            unread()
+        };
+        vec![da, db]
     });
     Ok(Traced::from(value, node))
+}
+
+/// 1 where a number of `t` is 0, 0 elsewhere.
+fn zeros_of(t: &CrowTensor) -> CrowTensor {
+    use crate::tensor::Compare;
+    t.compared(Compare::Ge, 0.0).mul(&t.compared(Compare::Le, 0.0))
 }
 
 pub fn neg(a: &Traced) -> Traced {
@@ -1022,6 +1041,31 @@ mod tests {
             let cond = a.map(|v| if v > 0.3 { 1.0 } else { 0.0 });
             check("where", &[a.clone(), b.clone()], |x| Ok(sum(&mul(&where_(&cond, &x[0], &x[1])?, &x[0])?)));
         }
+    }
+
+    /// The slope of a power at a base of 0 and at a power of 0, against
+    /// PyTorch's: 0 where it had been NaN, 0 times an infinity.
+    #[test]
+    fn a_power_has_a_slope_at_zero() {
+        let v = |x: &[f64]| CrowTensor::from_vec(x.to_vec(), vec![x.len()]);
+        let slopes = |a: &[f64], b: &[f64]| {
+            let g = gradient(&[v(a), v(b)], |x| Ok(sum(&pow(&x[0], &x[1])?))).expect("a gradient");
+            (g[0].to_vec(), g[1].to_vec())
+        };
+        let ln2 = std::f64::consts::LN_2;
+        assert_eq!(slopes(&[0.0, 0.0, 2.0], &[0.0, 2.0, 0.0]), (vec![0.0, 0.0, 0.0], vec![0.0, 0.0, ln2]));
+        assert_eq!(slopes(&[0.0, 0.0], &[1.0, 0.5]), (vec![1.0, f64::INFINITY], vec![0.0, 0.0]));
+        assert_eq!(slopes(&[-0.0], &[3.0]), (vec![0.0], vec![0.0]));
+        assert_eq!(slopes(&[0.0], &[-1.0]).1, vec![f64::NEG_INFINITY]);
+        // a negative base keeps its slope, and has none for its power
+        let (da, db) = slopes(&[-2.0, -2.0], &[3.0, 2.0]);
+        assert_eq!(da, vec![12.0, -4.0]);
+        assert!(db.iter().all(|x| x.is_nan()), "{:?}", db);
+        // one number beside a tensor, and a number raised to itself
+        let g = gradient(&[v(&[0.0, 2.0]), CrowTensor::scalar(0.0)], |x| Ok(sum(&pow(&x[0], &x[1])?))).expect("a gradient");
+        assert_eq!((g[0].to_vec(), g[1].shape().to_vec(), g[1].to_vec()), (vec![0.0, 0.0], vec![], vec![ln2]));
+        let g = gradient(&[CrowTensor::scalar(0.0)], |x| pow(&x[0], &x[0])).expect("a gradient");
+        assert_eq!(g[0].to_vec(), vec![0.0]);
     }
 
     /// The reads a layer makes of one vector of parameters: a gather's
