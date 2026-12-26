@@ -1956,6 +1956,10 @@ fn scaffold(dir: &std::path::Path, name: &str, flavour: Flavour) -> Result<Vec<S
         Ok(())
     };
 
+    // (written in a program's strings: `crow new "it's"` had made a project
+    // no command could read, "error in crowfile: unterminated string")
+    let folder = name;
+    let name: String = name.chars().flat_map(|c| matches!(c, '\'' | '`' | '\\').then_some('\\').into_iter().chain([c])).collect();
     let mut crowfile = format!("name = '{}'\n", name);
     if flavour.ml {
         crowfile.push_str("\njobs = map[train = 'jobs/train.co']\n");
@@ -1994,7 +1998,7 @@ fn scaffold(dir: &std::path::Path, name: &str, flavour: Flavour) -> Result<Vec<S
     // database a run makes is the machine's
     let mut ignored = String::from("crow_modules/\n.crow_build/\n");
     if flavour.db {
-        ignored.push_str(&format!("{}.db\n", name));
+        ignored.push_str(&format!("{}.db\n", folder));
     }
     write(".gitignore", &ignored)?;
 

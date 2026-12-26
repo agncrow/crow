@@ -100,3 +100,20 @@ fn a_programs_own_db_folder_is_imported_by_its_dot_path() {
     assert!(!ok && said.contains("the driver's own"), "{}", said);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A project named as a person names a folder: its name is written in the
+/// crowfile and in main.co as a string holds it. `crow new "it's"` had made
+/// a project every command refused, "unterminated string".
+#[test]
+fn a_name_with_a_quote_is_a_projects_name() {
+    let base = std::env::temp_dir().join(format!("crow_new_quoted_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for name in ["it's", "a `b` c", "back\\slash"] {
+        let (ok, said) = crow(&base, &["new", name]);
+        assert!(ok, "{}: {}", name, said);
+        let (ok, said) = crow(&base.join(name), &["run", "-i"]);
+        assert!(ok && said.contains(&format!("hello, {}", name)), "{}: {}", name, said);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
