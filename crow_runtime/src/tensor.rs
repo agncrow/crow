@@ -57,6 +57,17 @@ pub fn nan_min(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) }
 }
 
+/// Whether `x` takes the place of `best`, the largest so far: a larger
+/// number, or the first NaN, which is what `nan_max` answers.
+pub(crate) fn larger(x: f64, best: f64) -> bool {
+    x > best || (x.is_nan() && !best.is_nan())
+}
+
+/// The same for the smallest so far.
+pub(crate) fn smaller(x: f64, best: f64) -> bool {
+    x < best || (x.is_nan() && !best.is_nan())
+}
+
 fn chunked_reduce(data: &[f64], init: f64, f: impl Fn(f64, f64) -> f64) -> f64 {
     let chunks = data.chunks_exact(4);
     let remainder = chunks.remainder();
@@ -1549,36 +1560,24 @@ impl CrowTensor {
 
     /// Index of maximum element (flat index).
     pub fn argmax(&self) -> usize {
-        let data = self.to_vec();
-        if data.is_empty() {
-            return 0;
-        }
-        let mut max_idx = 0;
-        let mut max_val = data[0];
-        for (i, &v) in data.iter().enumerate().skip(1) {
-            if v > max_val {
-                max_val = v;
-                max_idx = i;
-            }
-        }
-        max_idx
+        self.place(larger)
     }
 
     /// Index of minimum element (flat index).
     pub fn argmin(&self) -> usize {
+        self.place(smaller)
+    }
+
+    /// The flat index of the first of the numbers nothing after it betters.
+    fn place(&self, better: impl Fn(f64, f64) -> bool) -> usize {
         let data = self.to_vec();
-        if data.is_empty() {
-            return 0;
-        }
-        let mut min_idx = 0;
-        let mut min_val = data[0];
+        let mut at = 0;
         for (i, &v) in data.iter().enumerate().skip(1) {
-            if v < min_val {
-                min_val = v;
-                min_idx = i;
+            if better(v, data[at]) {
+                at = i;
             }
         }
-        min_idx
+        at
     }
 
     /// Sum along a given axis, reducing that dimension.
@@ -1686,8 +1685,7 @@ impl CrowTensor {
 
     /// Sort elements in ascending order (flattened).
     pub fn sort(&self) -> CrowTensor {
-        let mut data = self.to_vec();
-        data.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let data = crate::core::sort_floats(self.to_vec());
         let len = data.len();
         Self::from_vec(data, vec![len])
     }
@@ -1696,24 +1694,24 @@ impl CrowTensor {
     pub fn argsort(&self) -> CrowTensor {
         let data = self.to_vec();
         let mut indices: Vec<usize> = (0..data.len()).collect();
-        indices.sort_by(|&a, &b| data[a].partial_cmp(&data[b]).unwrap_or(std::cmp::Ordering::Equal));
+        indices.sort_by(|&a, &b| crate::core::order_floats(&data[a], &data[b]));
         let len = indices.len();
         Self::from_vec(indices.into_iter().map(|i| i as f64).collect(), vec![len])
     }
 
-    /// Return the top-k largest values (sorted descending).
+    /// Return the top-k largest values (sorted descending; a NaN is the
+    /// largest, as `max` answers it).
     pub fn topk(&self, k: usize) -> CrowTensor {
         let mut data = self.to_vec();
-        data.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        data.sort_by(|a, b| crate::core::order_floats(b, a));
         let k = k.min(data.len());
         Self::from_vec(data[..k].to_vec(), vec![k])
     }
 
-    /// Return unique values (sorted).
+    /// Return unique values (sorted, one NaN last where any is held).
     pub fn unique(&self) -> CrowTensor {
-        let mut data = self.to_vec();
-        data.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        data.dedup();
+        let mut data = crate::core::sort_floats(self.to_vec());
+        data.dedup_by(|a, b| a == b || (a.is_nan() && b.is_nan()));
         let len = data.len();
         Self::from_vec(data, vec![len])
     }
@@ -3148,6 +3146,36 @@ pub(crate) mod tests {
         let no_cols = CrowTensor::from_vec(vec![], vec![2, 0]);
         assert!(crate::math::max_axis(&no_cols, 1).is_err());
         assert_eq!(crate::math::max(&CrowTensor::from_vec(vec![4.0, 2.0], vec![2])), Ok(4.0));
+    }
+
+    /// Numbers in order put a NaN last, as the core `sort` and numpy do, and
+    /// the largest of numbers one of which is NaN is that NaN, where it
+    /// lies: `argmax` had answered another's place (`max` answers NaN), and
+    /// `argsort`, `topk` and `unique` an order that depended on where the
+    /// NaN stood, or a stop in Rust's words past twenty numbers.
+    #[test]
+    fn a_nan_has_one_place_in_every_order() {
+        let nan = f64::NAN;
+        let t = |v: &[f64]| CrowTensor::from_vec(v.to_vec(), vec![v.len()]);
+        let same = |a: Vec<f64>, b: &[f64]| assert!(a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || (x.is_nan() && y.is_nan())), "{:?} against {:?}", a, b);
+        for v in [[1.0, nan, 2.0], [nan, 1.0, 2.0], [2.0, 1.0, nan]] {
+            let at = v.iter().position(|x| x.is_nan()).expect("one");
+            assert_eq!((t(&v).argmax(), t(&v).argmin()), (at, at), "{:?}", v);
+        }
+        assert_eq!((t(&[1.0, 3.0, 3.0, 0.0, 0.0]).argmax(), t(&[1.0, 3.0, 3.0, 0.0, 0.0]).argmin()), (1, 3));
+        same(t(&[3.0, nan, 1.0, 2.0]).argsort().to_vec(), &[2.0, 3.0, 0.0, 1.0]);
+        same(t(&[3.0, nan, 1.0, 2.0]).sort().to_vec(), &[1.0, 2.0, 3.0, nan]);
+        same(t(&[3.0, nan, 1.0, 2.0]).topk(2).to_vec(), &[nan, 3.0]);
+        same(t(&[3.0, nan, 1.0, nan, 2.0, 1.0]).unique().to_vec(), &[1.0, 2.0, 3.0, nan]);
+        // enough of them that Rust's sort checks the order it is given
+        let many: Vec<f64> = (0..200).map(|i| if i % 3 == 0 { nan } else { ((i * 37) % 101) as f64 }).collect();
+        let order = t(&many).argsort().to_vec();
+        let sorted: Vec<f64> = order.iter().map(|&i| many[i as usize]).collect();
+        let whole = sorted.iter().take_while(|x| !x.is_nan()).count();
+        assert_eq!(whole, many.iter().filter(|x| !x.is_nan()).count());
+        assert!(sorted[..whole].windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(t(&many).topk(200).to_vec().iter().filter(|x| x.is_nan()).count(), 200 - whole);
+        assert_eq!(t(&many).unique().to_vec().iter().filter(|x| x.is_nan()).count(), 1);
     }
 
     // ── gamma_dist ──────────────────────────────────────────────────────
