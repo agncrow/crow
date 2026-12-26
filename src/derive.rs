@@ -44,6 +44,12 @@ pub struct ReadSet {
     /// names it assigns, which are its own and not the program's facts or
     /// derivations (a part's `fills` beside the entry's `derive fills`)
     own: BTreeSet<String>,
+    /// how many times the body being walked gives each name a value
+    /// (`bindings`, a called function's parameters counted too): a name is
+    /// one fact for a query's parameter only where no other value can be in
+    /// it — the fact itself where nothing in the body takes its name, and a
+    /// local given its one value from it
+    bound: BTreeMap<String, usize>,
     /// whether a function handed as a value (`any[rows, big]`) is read as
     /// one called is: a derivation's is, what it is handed to calls it; a
     /// view's or a handler's may be a control's (`click = add`), whose
@@ -346,7 +352,7 @@ fn read_set_of(
     owned_tables: &BTreeSet<String>,
     handed: bool,
 ) -> ReadSet {
-    let mut rs = ReadSet { params: params.clone(), handed, ..ReadSet::default() };
+    let mut rs = ReadSet { params: params.clone(), bound: bindings(body), handed, ..ReadSet::default() };
     let mut visited: BTreeSet<String> = BTreeSet::new();
     walk_stmts(body, facts, derives, fns, &mut visited, &mut rs);
     // (the files are the program's own: what it reads of them moves when
@@ -355,32 +361,46 @@ fn read_set_of(
     rs.aliases.clear();
     rs.params.clear();
     rs.own.clear();
+    rs.bound.clear();
     rs.handed = false;
     rs
 }
 
-/// The names a body binds: what it assigns and what its loops walk with.
-fn bound_names(stmts: &[Stmt], out: &mut BTreeSet<String>) {
-    for st in stmts {
-        match st {
-            Stmt::Assign { name, .. } => {
-                out.insert(name.clone());
+/// The names a body binds, each with how many times: what it assigns and
+/// what its loops walk with, a collecting loop's among them.
+fn bindings(stmts: &[Stmt]) -> BTreeMap<String, usize> {
+    fn walk(stmts: &[Stmt], out: &mut BTreeMap<String, usize>) {
+        let mut bind = |n: &String| *out.entry(n.clone()).or_insert(0) += 1;
+        for st in stmts {
+            match st {
+                Stmt::Assign { name, .. } => bind(name),
+                Stmt::MultiAssign { names, .. } => names.iter().for_each(&mut bind),
+                Stmt::For { var, .. } => bind(var),
+                _ => {}
             }
-            Stmt::MultiAssign { names, .. } => out.extend(names.iter().cloned()),
-            Stmt::If { then_body, else_body, .. } => {
-                bound_names(then_body, out);
-                if let Some(eb) = else_body {
-                    bound_names(eb, out);
+        }
+        for st in stmts {
+            match st {
+                Stmt::If { then_body, else_body, .. } => {
+                    walk(then_body, out);
+                    if let Some(eb) = else_body {
+                        walk(eb, out);
+                    }
                 }
+                Stmt::For { body, .. } | Stmt::While { body, .. } => walk(body, out),
+                _ => {}
             }
-            Stmt::For { var, body, .. } => {
-                out.insert(var.clone());
-                bound_names(body, out);
-            }
-            Stmt::While { body, .. } => bound_names(body, out),
-            _ => {}
         }
     }
+    let mut out = BTreeMap::new();
+    walk(stmts, &mut out);
+    crate::type_infer::each_expr(stmts, None, &mut |e, _| {
+        if let Expr::ForExpr { var, body, .. } = e {
+            *out.entry(var.clone()).or_insert(0) += 1;
+            walk(body, &mut out);
+        }
+    });
+    out
 }
 
 /// The fact a value is exactly: the fact itself, or a string that is only
@@ -403,16 +423,27 @@ fn one_fact(e: &Expr, facts: &BTreeSet<String>) -> Option<String> {
     }
 }
 
+/// Whether a fact's name is the fact in the body being walked: neither the
+/// function's own (a parameter `board` beside the program's `board`) nor
+/// given another value there.
+fn steady(fact: &str, rs: &ReadSet) -> bool {
+    !rs.own.contains(fact) && !rs.bound.contains_key(fact)
+}
+
 fn walk_stmts(stmts: &[Stmt], facts: &BTreeSet<String>, derives: &BTreeSet<String>, fns: &BTreeMap<String, Vec<Stmt>>, visited: &mut BTreeSet<String>, rs: &mut ReadSet) {
     for st in stmts {
         match st {
             Stmt::Assign { name, value } => {
                 walk_expr(value, facts, derives, fns, visited, rs);
+                // (one given a second value, in a branch or a loop's next
+                // round, may hold either: a query by it reads the table, and
+                // keyed by one of them its page had stayed as it was after a
+                // write to the other's rows)
                 match one_fact(value, facts) {
-                    Some(f) => {
+                    Some(f) if rs.bound.get(name) == Some(&1) && steady(&f, rs) => {
                         rs.aliases.insert(name.clone(), f);
                     }
-                    None => {
+                    _ => {
                         rs.aliases.remove(name);
                     }
                 }
@@ -484,12 +515,14 @@ fn read_name(n: &str, called: bool, facts: &BTreeSet<String>, derives: &BTreeSet
         // are not the program's names — but a fact it assigns is written,
         // not bound
         let mut own: BTreeSet<String> = rs.params.get(n).map(|ps| ps.iter().cloned().collect()).unwrap_or_default();
-        let mut bound = BTreeSet::new();
-        bound_names(body, &mut bound);
-        own.extend(bound.into_iter().filter(|b| !facts.contains(b)));
-        let outer = (std::mem::take(&mut rs.aliases), std::mem::replace(&mut rs.own, own));
+        let mut bound = bindings(body);
+        own.extend(bound.keys().filter(|b| !facts.contains(*b)).cloned());
+        for p in rs.params.get(n).into_iter().flatten() {
+            *bound.entry(p.clone()).or_insert(0) += 1;
+        }
+        let outer = (std::mem::take(&mut rs.aliases), std::mem::replace(&mut rs.own, own), std::mem::replace(&mut rs.bound, bound));
         walk_stmts(body, facts, derives, fns, visited, rs);
-        (rs.aliases, rs.own) = outer;
+        (rs.aliases, rs.own, rs.bound) = outer;
     }
 }
 
@@ -523,7 +556,7 @@ fn walk_expr(e: &Expr, facts: &BTreeSet<String>, derives: &BTreeSet<String>, fns
                         };
                         let keyed = crow_runtime::sql::read_keys(sql).and_then(|(t, ks)| {
                             ks.iter().find_map(|(col, i)| match params.get(*i) {
-                                Some(Expr::Ident(f)) if facts.contains(f) => Some((t.clone(), (col.clone(), f.clone()))),
+                                Some(Expr::Ident(f)) if facts.contains(f) && steady(f, rs) => Some((t.clone(), (col.clone(), f.clone()))),
                                 Some(Expr::Ident(local)) => rs.aliases.get(local).map(|f| (t.clone(), (col.clone(), f.clone()))),
                                 _ => None,
                             })
@@ -1760,6 +1793,41 @@ mod tests {
         let body = parse("rows = query[book, 'SELECT id FROM cards WHERE board = ?', [3]]\nreturn rows\n");
         let rs = read_set(&body, &facts, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
         assert!(rs.keys.is_empty());
+    }
+
+    /// A name that may hold another value than the fact is no key: a
+    /// function's own parameter named as the fact is (`cards[book, other]`
+    /// had been keyed by the program's `board`), a local given another value
+    /// in a branch or in a loop's next round, what a loop walks with. Keyed
+    /// by the fact, a page stayed as it was after a write to the rows it
+    /// really read, the writer's own page too.
+    #[test]
+    fn a_name_that_may_not_be_the_fact_is_no_key() {
+        let facts: BTreeSet<String> = ["board".to_string(), "other".to_string(), "wide".to_string()].into_iter().collect();
+        let program = crate::build("fn cards[book, board]\n    return query[book, 'SELECT id FROM cards WHERE board = ?', [board]]\nfn renamed[book, b]\n    b = board\n    return query[book, 'SELECT id FROM cards WHERE board = ?', [b]]\n").unwrap();
+        let (mut fns, mut params) = (BTreeMap::new(), BTreeMap::new());
+        for s in &program {
+            if let Stmt::FnDecl { name, params: ps, body, .. } = s {
+                fns.insert(name.clone(), body.clone());
+                params.insert(name.clone(), ps.clone());
+            }
+        }
+        const ROWS: &str = "query[book, 'SELECT id FROM cards WHERE board = ?', [b]]";
+        for body in [
+            "return cards[book, other]\n".to_string(),
+            "return renamed[book, other]\n".to_string(),
+            format!("b = board\nif wide\n    b = other\nreturn {ROWS}\n"),
+            format!("b = board\nn = 0\nfor i in range[0, 2]\n    n = n + len[{ROWS}]\n    b = other\nreturn n\n"),
+            format!("b = board\nfor b in [1, 2]\n    log[{ROWS}]\nreturn 1\n"),
+            format!("found = for b in [board, other]\n    {ROWS}\nreturn found\n"),
+            "found = for board in [1, 2]\n    query[book, 'SELECT id FROM cards WHERE board = ?', [board]]\nreturn found\n".to_string(),
+        ] {
+            let rs = read_set(&body_of(&body), &facts, &BTreeSet::new(), &fns, &params, &BTreeSet::new());
+            assert!(rs.keys.is_empty() && rs.whole.contains("cards"), "{}: {:?}", body, rs.keys);
+        }
+        // one given its one value from the fact is still its key
+        let rs = read_set(&body_of(&format!("b = board\nreturn {ROWS}\n")), &facts, &BTreeSet::new(), &fns, &params, &BTreeSet::new());
+        assert_eq!(rs.keys.get("cards"), Some(&("board".to_string(), "board".to_string())));
     }
 
     /// `prices['a']` is written as a call is, and reads `prices`; so does an
