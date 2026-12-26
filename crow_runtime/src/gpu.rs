@@ -1300,12 +1300,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     } else if op == 64u {
         out[i] = select(operand(i, 2u), operand(i, 1u), operand(i, 0u) != 0.0);
     } else {
-        // clip: as the CPU's x.max(lo).min(hi)
+        // clip: as the CPU's, a NaN (told by its bits) kept
         let x = operand(i, 0u);
         let lo = operand(i, 1u);
         let hi = operand(i, 2u);
         let y = select(lo, x, x > lo);
-        out[i] = select(hi, y, y < hi);
+        out[i] = select(select(hi, y, y < hi), x, (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u);
     }
 }
 "#;
@@ -2122,6 +2122,25 @@ mod tests {
             let got = CrowTensor::gpu_scattered(&on, &at, &[2, 5]);
             assert!(got.as_ref().is_some_and(|t| t.is_gpu() && t.shape() == [2, 5]));
             near(&got.map(|t| t.to_vec()).unwrap_or_default(), &want, 1e-6);
+        }
+    }
+
+    /// `clip` keeps a NaN on the GPU as on the CPU (it had answered the
+    /// lower bound), of a number between the bounds and past them the same.
+    #[test]
+    fn clip_keeps_a_nan_on_the_gpu() {
+        let Some(_ctx) = skip_if_no_gpu() else { return };
+        let mut data: Vec<f64> = (0..600).map(|i| f64::from(i % 13) - 6.0).collect();
+        for at in [0, 257, 599] {
+            data[at] = f64::NAN;
+        }
+        let t = CrowTensor::from_vec(data, vec![20, 30]);
+        for (lo, hi) in [(0.0, f64::INFINITY), (-2.0, 3.0)] {
+            let got = t.to_gpu().transpose().clip(lo, hi);
+            assert!(got.is_gpu(), "the clip left the GPU");
+            let (got, want) = (got.to_vec(), t.transpose().clip(lo, hi).to_vec());
+            assert!(want.iter().filter(|x| x.is_nan()).count() == 3);
+            assert!(got.iter().zip(&want).all(|(g, w)| g == w || (g.is_nan() && w.is_nan())), "clip to {lo}..{hi}");
         }
     }
 

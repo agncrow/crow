@@ -1344,7 +1344,8 @@ impl CrowTensor {
                 return t;
             }
         }
-        self.map(|x| x.max(lo).min(hi))
+        // (a NaN stays one: f64's own max and min answer the bound)
+        self.map(|x| if x.is_nan() { x } else { x.max(lo).min(hi) })
     }
 
     pub fn modulo(&self, other: &CrowTensor) -> CrowTensor {
@@ -3176,6 +3177,18 @@ pub(crate) mod tests {
         assert!(sorted[..whole].windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(t(&many).topk(200).to_vec().iter().filter(|x| x.is_nan()).count(), 200 - whole);
         assert_eq!(t(&many).unique().to_vec().iter().filter(|x| x.is_nan()).count(), 1);
+    }
+
+    /// `clip` keeps a NaN, as numpy's and PyTorch's do: it had answered the
+    /// lower bound, a number the data never held.
+    #[test]
+    fn clip_keeps_a_nan() {
+        let t = CrowTensor::from_vec(vec![-1.0, f64::NAN, 0.5, 2.0, f64::INFINITY], vec![5]);
+        for (lo, hi, want) in [(0.0, 1.0, [0.0, 0.5, 1.0, 1.0]), (0.0, f64::INFINITY, [0.0, 0.5, 2.0, f64::INFINITY]), (f64::NEG_INFINITY, 1.0, [-1.0, 0.5, 1.0, 1.0])] {
+            let c = t.clip(lo, hi).to_vec();
+            assert!(c[1].is_nan(), "clip to {lo}..{hi}: {:?}", c);
+            assert_eq!([c[0], c[2], c[3], c[4]], want);
+        }
     }
 
     // ── gamma_dist ──────────────────────────────────────────────────────
