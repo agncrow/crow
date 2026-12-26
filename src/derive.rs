@@ -674,7 +674,7 @@ pub fn owned_tables(stmts: &[Stmt], fns: &BTreeMap<String, Vec<Stmt>>) -> BTreeS
                 if let Expr::Ident(n) = callee.as_ref() {
                     if n == "insert" || n == "query" {
                         if let Some(Expr::Str(sql)) = args.get(1) { for t in tables_of_sql(sql).1 { out.insert(t); } }
-                        if n == "insert" { if let Some(Expr::Str(t)) = args.get(1) { out.insert(t.clone()); } }
+                        if n == "insert" { if let Some(Expr::Str(t)) = args.get(1) { out.insert(crow_runtime::sql::table_key(t)); } }
                     }
                 }
                 walk_e(callee, out);

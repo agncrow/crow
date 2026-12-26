@@ -3,42 +3,256 @@
 //! read set, a handler's writes); the database layer reads the statements
 //! it runs with it (the interpreter's handlers, whose writes wake readers).
 
-/// The tables a SQL literal reads and writes: (reads, writes). A regex
-/// over FROM / JOIN / INSERT INTO / UPDATE / DELETE FROM — every dialect
-/// Crow talks to agrees on those words.
+/// Whose SQL a statement is, for what each database writes its own way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+    Clickhouse,
+    /// Not known, as where the compiler reads a literal: what they share.
+    Any,
+}
+
+impl Dialect {
+    /// The dialect of a connection's backend, by the name it shows.
+    pub fn of(backend: &str) -> Dialect {
+        match backend {
+            "sqlite" => Dialect::Sqlite,
+            "postgres" => Dialect::Postgres,
+            "clickhouse" => Dialect::Clickhouse,
+            _ => Dialect::Any,
+        }
+    }
+}
+
+/// What a piece of a statement is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piece {
+    /// White space, or a comment whole.
+    Space,
+    /// A string whole: `'…'`, or what a pair of dollar tags holds.
+    Text,
+    /// A name in its quotes, or in SQLite's brackets.
+    Quoted,
+    /// A word: a keyword, a bare name, a number.
+    Word,
+    /// Any other character, alone.
+    Mark,
+}
+
+/// A statement's pieces in order, which joined again are the statement: the
+/// one reader of where a string, a quoted name and a comment end. What is
+/// inside one of those — a quote, a `?`, a keyword — is its own text.
+pub fn pieces(sql: &str, dialect: Dialect) -> Pieces<'_> {
+    Pieces { sql, at: 0, dialect, escaped: false }
+}
+
+pub struct Pieces<'a> {
+    sql: &'a str,
+    at: usize,
+    dialect: Dialect,
+    /// The piece before is Postgres's `E`, whose string reads backslashes.
+    escaped: bool,
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = (Piece, &'a str);
+
+    fn next(&mut self) -> Option<(Piece, &'a str)> {
+        let b = self.sql.as_bytes();
+        let i = self.at;
+        let c = *b.get(i)?;
+        let after = b.get(i + 1).copied().unwrap_or(0);
+        let clickhouse = self.dialect == Dialect::Clickhouse;
+        let (piece, end) = match c {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => (Piece::Space, i + 1),
+            b'-' if after == b'-' => (Piece::Space, past_first(b, i, b"\n")),
+            b'#' if clickhouse && matches!(after, b' ' | b'!') => (Piece::Space, past_first(b, i, b"\n")),
+            b'/' if after == b'*' => (Piece::Space, past_comment(b, i, self.dialect == Dialect::Postgres)),
+            b'\'' => (Piece::Text, past_quote(b, i, clickhouse || self.escaped)),
+            b'"' => (Piece::Quoted, past_quote(b, i, clickhouse)),
+            b'`' if self.dialect != Dialect::Postgres => (Piece::Quoted, past_quote(b, i, clickhouse)),
+            b'[' if self.dialect == Dialect::Sqlite => (Piece::Quoted, past_first(b, i, b"]")),
+            b'$' if self.dialect != Dialect::Sqlite => past_dollars(b, i),
+            c if in_name(c) => (Piece::Word, b[i..].iter().position(|c| !in_name(*c) && *c != b'$').map_or(b.len(), |n| i + n)),
+            _ => (Piece::Mark, i + 1),
+        };
+        self.at = end;
+        let text = &self.sql[i..end];
+        self.escaped = self.dialect == Dialect::Postgres && piece == Piece::Word && text.eq_ignore_ascii_case("e");
+        Some((piece, text))
+    }
+}
+
+/// Whether a byte is one of a name's: a letter, a digit, `_`, or part of a
+/// letter past ASCII.
+fn in_name(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 128
+}
+
+/// Where the first of some bytes after a place ends, or the statement.
+fn past_first(b: &[u8], i: usize, bytes: &[u8]) -> usize {
+    b[i..].windows(bytes.len()).position(|w| w == bytes).map_or(b.len(), |n| i + n + bytes.len())
+}
+
+/// Where the string or the quoted name that begins at a byte ends: at its
+/// closing quote, a doubled one (and one after a backslash, where those
+/// escape) being the quote itself.
+fn past_quote(b: &[u8], i: usize, escapes: bool) -> usize {
+    let quote = b[i];
+    let mut j = i + 1;
+    while j < b.len() {
+        if escapes && b[j] == b'\\' {
+            j += 2;
+        } else if b[j] != quote {
+            j += 1;
+        } else if b.get(j + 1) == Some(&quote) {
+            j += 2;
+        } else {
+            return j + 1;
+        }
+    }
+    b.len()
+}
+
+/// Where a `/* … */` ends; Postgres's hold others.
+fn past_comment(b: &[u8], i: usize, nested: bool) -> usize {
+    let mut depth = 0usize;
+    let mut j = i;
+    while j < b.len() {
+        if b[j..].starts_with(b"/*") && (nested || depth == 0) {
+            depth += 1;
+            j += 2;
+        } else if b[j..].starts_with(b"*/") {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                return j;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    b.len()
+}
+
+/// The text between dollar tags that begins at a byte (`$$ … $$`,
+/// `$fn$ … $fn$`), or the `$` alone where no tag does.
+fn past_dollars(b: &[u8], i: usize) -> (Piece, usize) {
+    let tag = b[i + 1..].iter().position(|c| !in_name(*c)).map_or(b.len(), |n| i + 1 + n);
+    if b.get(tag) != Some(&b'$') || b[i + 1].is_ascii_digit() {
+        return (Piece::Mark, i + 1);
+    }
+    (Piece::Text, past_first(b, tag + 1, &b[i..=tag]))
+}
+
+/// A table by the name its readers and its writers agree on: the name alone,
+/// as a statement may write its schema before it or not, in small letters,
+/// as a name out of quotes is the same one in any. Two tables read as one
+/// wake a reader for nothing; one read as two had left a page as it was.
+pub fn table_key(name: &str) -> String {
+    let last = pieces(name, Dialect::Any).filter(|(p, _)| matches!(p, Piece::Word | Piece::Quoted)).last();
+    last.map_or(name, |(_, n)| n).trim_matches(['`', '"']).to_lowercase()
+}
+
+/// The tables a SQL literal reads and writes: (reads, writes), each by its
+/// `table_key`. What follows FROM, JOIN, INTO, UPDATE and their like is
+/// read — every dialect Crow talks to agrees on those words.
 pub fn tables_of_sql(sql: &str) -> (Vec<String>, Vec<String>) {
     let mut reads = Vec::new();
     let mut writes = Vec::new();
-    let words: Vec<&str> = sql.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',' || c == ';').filter(|w| !w.is_empty()).collect();
-    let clean = |w: &str| w.trim_matches(|c: char| c == '`' || c == '"' || c == '\'').to_string();
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i].to_ascii_uppercase();
-        match w.as_str() {
-            "FROM" | "JOIN" => {
-                if let Some(t) = words.get(i + 1) {
-                    let t = clean(t);
-                    // FROM (SELECT …) is a subquery, not a table
-                    let keyword = matches!(t.to_ascii_uppercase().as_str(), "SELECT" | "VALUES" | "WITH");
-                    if !keyword && !t.is_empty() && !t.starts_with('?') && !t.starts_with('\'') && t.chars().next().map_or(false, |c| c.is_alphabetic()) {
-                        // DELETE FROM t writes; a FROM after DELETE is the target
-                        if i > 0 && words[i - 1].eq_ignore_ascii_case("DELETE") { writes.push(t); } else { reads.push(t); }
-                    }
-                }
+    let toks: Vec<(Piece, &str)> = pieces(sql, Dialect::Any).filter(|(p, _)| *p != Piece::Space).collect();
+    let word = |i: usize| match toks.get(i) {
+        Some((Piece::Word, w)) => w.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    let mark = |i: usize, m: &str| matches!(toks.get(i), Some((Piece::Mark, t)) if *t == m);
+    // the table named at a place, past the words that may stand before its
+    // name (`UPDATE OR IGNORE t`, `TRUNCATE TABLE IF EXISTS t`), and the
+    // place after it; a subquery names none
+    let named = |mut i: usize| -> Option<(String, usize)> {
+        loop {
+            match word(i).as_str() {
+                "OR" => i += 2,
+                "ONLY" | "TABLE" | "LATERAL" => i += 1,
+                "IF" if word(i + 1) == "EXISTS" => i += 2,
+                "SELECT" | "VALUES" | "WITH" | "SET" => return None,
+                _ => break,
             }
-            "INTO" => {
-                if i > 0 && words[i - 1].eq_ignore_ascii_case("INSERT") {
-                    if let Some(t) = words.get(i + 1) { let t = clean(t); if !t.is_empty() { writes.push(t); } }
+        }
+        let mut name = match toks.get(i)? {
+            (Piece::Quoted, t) => *t,
+            (Piece::Word, t) if !t.starts_with(|c: char| c.is_ascii_digit()) => *t,
+            _ => return None,
+        };
+        i += 1;
+        while mark(i, ".") && matches!(toks.get(i + 1), Some((Piece::Word | Piece::Quoted, _))) {
+            name = toks[i + 1].1;
+            i += 2;
+        }
+        Some((table_key(name), i))
+    };
+    let one = |i: usize| named(i).map(|(t, _)| t);
+    // the tables a list names (`FROM a, b x, (c JOIN d ON …)`), up to the
+    // clause after it
+    let listed = |mut i: usize| -> Vec<String> {
+        let mut out = Vec::new();
+        // the brackets open, each whether it holds tables (a subquery's, a
+        // function's and a condition's hold none of this list's)
+        let mut open: Vec<bool> = Vec::new();
+        let mut awaited = true;
+        while i < toks.len() {
+            let lists = !open.contains(&false);
+            if mark(i, "(") {
+                open.push(lists && awaited && !matches!(word(i + 1).as_str(), "SELECT" | "VALUES" | "WITH"));
+            } else if mark(i, ")") {
+                if open.pop().is_none() {
+                    break;
                 }
+                awaited = false;
+            } else if lists {
+                if std::mem::take(&mut awaited) {
+                    out.extend(one(i));
+                }
+                let ends = matches!(word(i).as_str(), "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "UNION" | "INTERSECT" | "EXCEPT" | "WINDOW" | "RETURNING" | "SELECT" | "SET");
+                if open.is_empty() && (ends || mark(i, ";")) {
+                    break;
+                }
+                awaited = mark(i, ",") || word(i) == "JOIN";
             }
-            "UPDATE" => {
-                if let Some(t) = words.get(i + 1) { let t = clean(t); if !t.is_empty() { writes.push(t); } }
+            i += 1;
+        }
+        out
+    };
+    for i in 0..toks.len() {
+        let before = if i > 0 { word(i - 1) } else { String::new() };
+        match word(i).as_str() {
+            // `DELETE FROM t` writes; any other FROM reads
+            "FROM" if before == "DELETE" => writes.extend(one(i + 1)),
+            "FROM" => reads.extend(listed(i + 1)),
+            "JOIN" => reads.extend(one(i + 1)),
+            // (`INSERT INTO`, `INSERT OR IGNORE INTO`, `REPLACE INTO`,
+            // `MERGE INTO`; a SELECT's INTO makes the table it names)
+            "INTO" => writes.extend(one(i + 1)),
+            // (not `FOR UPDATE`, `DO UPDATE SET`, `THEN UPDATE SET`, `ON
+            // UPDATE CASCADE`)
+            "UPDATE" if !matches!(before.as_str(), "FOR" | "KEY" | "DO" | "ON" | "THEN") => writes.extend(one(i + 1)),
+            "TRUNCATE" if i == 0 => writes.extend(listed(i + 1)),
+            // ClickHouse changes rows so: `ALTER TABLE t DELETE WHERE …`
+            "ALTER" if i == 0 && word(i + 1) == "TABLE" => {
+                if let Some((t, after)) = named(i + 2)
+                    && matches!(word(after).as_str(), "DELETE" | "UPDATE")
+                {
+                    writes.push(t);
+                }
             }
             _ => {}
         }
-        i += 1;
     }
-    reads.sort(); reads.dedup(); writes.sort(); writes.dedup();
+    reads.sort();
+    reads.dedup();
+    writes.sort();
+    writes.dedup();
     (reads, writes)
 }
 
@@ -71,7 +285,7 @@ pub fn write_keys(sql: &str, params: &[serde_json::Value]) -> Option<WriteKeys> 
     match at(0) {
         "INSERT" | "REPLACE" => {
             let into = upper.iter().position(|t| t == "INTO")?;
-            let table = clean(toks.get(into + 1)?);
+            let table = table_key(toks.get(into + 1)?);
             let upsert = at(0) == "REPLACE" || at(1) == "OR" || upper.iter().any(|t| t == "CONFLICT" || t == "DUPLICATE");
             // the column list, then each row of VALUES
             let open = toks.iter().skip(into + 2).position(|t| t == "(")? + into + 2;
@@ -107,7 +321,7 @@ pub fn write_keys(sql: &str, params: &[serde_json::Value]) -> Option<WriteKeys> 
             Some(WriteKeys { table, known, changed, exact })
         }
         "UPDATE" | "DELETE" => {
-            let (table, from) = if at(0) == "UPDATE" { (clean(toks.get(1)?), 2) } else { (clean(toks.get(upper.iter().position(|t| t == "FROM")? + 1)?), 0) };
+            let (table, from) = if at(0) == "UPDATE" { (table_key(toks.get(1)?), 2) } else { (table_key(toks.get(upper.iter().position(|t| t == "FROM")? + 1)?), 0) };
             let where_at = upper.iter().position(|t| t == "WHERE");
             // UPDATE's SET columns come first, and its ? before the WHERE's
             let mut changed = Vec::new();
@@ -115,14 +329,22 @@ pub fn write_keys(sql: &str, params: &[serde_json::Value]) -> Option<WriteKeys> 
                 let set = upper.iter().skip(from).position(|t| t == "SET")? + from;
                 let end = where_at.unwrap_or(toks.len());
                 let mut j = set + 1;
+                // (`SET (a, b) = (?, ?)`: what it sets is not read)
+                if toks.get(j).is_some_and(|t| t == "(") {
+                    return Some(WriteKeys { table, known: vec![], changed: vec![], exact: false });
+                }
                 while j < end {
                     if toks.get(j + 1).map(|t| t.as_str()) == Some("=") {
                         changed.push(clean(&toks[j]));
                         // the value's own parameters are counted, not kept
                         let mut k = j + 2;
-                        while k < end && toks[k] != "," {
-                            if toks[k] == "?" {
-                                next_param += 1;
+                        let mut depth = 0;
+                        while k < end && (depth > 0 || toks[k] != ",") {
+                            match toks[k].as_str() {
+                                "?" => next_param += 1,
+                                "(" => depth += 1,
+                                ")" => depth -= 1,
+                                _ => {}
                             }
                             k += 1;
                         }
@@ -173,10 +395,7 @@ pub fn read_keys(sql: &str) -> Option<(String, Vec<(String, usize)>)> {
         return None;
     }
     let from = upper.iter().position(|t| t == "FROM")?;
-    let table = toks.get(from + 1)?.trim_matches(|c: char| c == '`' || c == '"').to_string();
-    if table.is_empty() || table == "(" {
-        return None;
-    }
+    let table = toks.get(from + 1).filter(|t| *t != "(").map(|t| table_key(t)).filter(|t| !t.is_empty())?;
     let where_at = upper.iter().position(|t| t == "WHERE")?;
     // a second table named after a comma is a join too
     if toks[from + 1..where_at].iter().any(|t| t == ",") {
@@ -228,40 +447,29 @@ fn value_at(tok: &str, params: &[serde_json::Value], next: &mut usize) -> Option
     None
 }
 
-/// SQL's words, strings, `?`, and its punctuation as tokens of their own.
+/// SQL's words, strings, `?`, and its punctuation as tokens of their own; a
+/// column named through its table (`t.id`) is one, and so is a number with
+/// its sign.
 fn tokens(sql: &str) -> Vec<String> {
+    let ps: Vec<(Piece, &str)> = pieces(sql, Dialect::Any).collect();
+    let name = |i: usize| matches!(ps.get(i), Some((Piece::Word | Piece::Quoted, _)));
+    let mark = |i: usize, m: &str| matches!(ps.get(i), Some((Piece::Mark, t)) if *t == m);
+    let number = |i: usize| matches!(ps.get(i), Some((Piece::Word, t)) if t.starts_with(|c: char| c.is_ascii_digit()));
     let mut out = Vec::new();
-    let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-        } else if c == '\'' {
-            let mut j = i + 1;
-            while j < chars.len() {
-                if chars[j] == '\'' {
-                    if chars.get(j + 1) == Some(&'\'') {
-                        j += 2;
-                        continue;
-                    }
-                    break;
-                }
-                j += 1;
-            }
-            out.push(chars[i..(j + 1).min(chars.len())].iter().collect());
-            i = j + 1;
-        } else if matches!(c, '(' | ')' | ',' | '=' | ';' | '?') {
-            out.push(c.to_string());
-            i += 1;
-        } else {
-            let mut j = i;
-            while j < chars.len() && !chars[j].is_whitespace() && !matches!(chars[j], '(' | ')' | ',' | '=' | ';' | '?' | '\'') {
-                j += 1;
-            }
-            out.push(chars[i..j].iter().collect());
-            i = j;
+    while i < ps.len() {
+        let from = i;
+        i += 1;
+        if ps[from].0 == Piece::Space {
+            continue;
         }
+        if mark(from, "-") && number(i) && !(from > 0 && name(from - 1)) {
+            i += 1;
+        }
+        while name(i - 1) && mark(i, ".") && name(i + 1) {
+            i += 2;
+        }
+        out.push(ps[from..i].iter().map(|(_, t)| *t).collect());
     }
     out
 }
@@ -270,6 +478,88 @@ fn tokens(sql: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A statement's pieces are its text, and what a string, a quoted name
+    /// or a comment holds is its own: a quote there opens nothing, a `?` is
+    /// no parameter, as each database reads them
+    #[test]
+    fn a_statement_is_read_piece_by_piece() {
+        let marks = |sql: &str, d: Dialect| {
+            assert_eq!(pieces(sql, d).map(|(_, t)| t).collect::<String>(), sql);
+            pieces(sql, d).filter(|(p, t)| *p == Piece::Mark && *t == "?").count()
+        };
+        for d in [Dialect::Sqlite, Dialect::Postgres, Dialect::Clickhouse, Dialect::Any] {
+            assert_eq!(marks("SELECT ? -- it's the first?\n, ?", d), 2, "{:?}", d);
+            assert_eq!(marks("SELECT /* it's? */ ?, \"it's?\", 'it''s?', '?' -- ?", d), 1, "{:?}", d);
+            assert_eq!(marks("SELECT 'é?', é FROM t WHERE x=?", d), 1, "{:?}", d);
+            assert_eq!(marks("SELECT 'not closed ?", d), 0, "{:?}", d);
+        }
+        assert_eq!(marks("SELECT 'it\\'s?', ?", Dialect::Clickhouse), 1);
+        assert_eq!(marks("SELECT ? # one's?\n", Dialect::Clickhouse), 1);
+        assert_eq!(marks("SELECT 'C:\\', ?", Dialect::Postgres), 1);
+        assert_eq!(marks("SELECT E'it\\'s?', ?", Dialect::Postgres), 1);
+        assert_eq!(marks("SELECT /* a /* it's? */ ? */ ?", Dialect::Postgres), 1);
+        assert_eq!(marks("SELECT /* a /* it's? */ ?", Dialect::Sqlite), 1);
+        assert_eq!(marks("SELECT $$it's?$$, $fn$ $$?$$ $fn$, ?, a$b$ + ?", Dialect::Postgres), 2);
+        assert_eq!(marks("SELECT [it's?], `it's?`, $name, ?", Dialect::Sqlite), 1);
+    }
+
+    /// Every way a statement names the tables it writes and reads, each by
+    /// the one name its readers and writers agree on (`INSERT OR REPLACE`,
+    /// `REPLACE INTO`, another case, a schema before the name and the second
+    /// table of a list had each left a page as it was)
+    #[test]
+    fn the_tables_a_statement_reads_and_writes() {
+        let w = |sql: &str| {
+            let (r, w) = tables_of_sql(sql);
+            (r.join(" "), w.join(" "))
+        };
+        let says = |r: &str, t: &str| (r.to_string(), t.to_string());
+        for sql in [
+            "INSERT INTO trades (a) VALUES (?)",
+            "INSERT OR REPLACE INTO trades (a) VALUES (?)",
+            "insert or ignore into Trades (a) values (?)",
+            "REPLACE INTO trades (a) VALUES (?)",
+            "INSERT INTO main.trades (a) VALUES (?)",
+            "INSERT INTO \"public\".\"trades\"(a) VALUES (?)",
+            "INSERT INTO trades (a) VALUES (?) ON CONFLICT (a) DO UPDATE SET b = ?",
+            "-- from the desk, into the book\nUPDATE trades SET a = 'taken from orders'",
+            "UPDATE OR REPLACE trades SET a = 1",
+            "UPDATE ONLY trades SET a = 1",
+            "DELETE FROM ONLY trades",
+            "TRUNCATE TABLE trades",
+            "TRUNCATE TABLE IF EXISTS trades",
+            "ALTER TABLE trades DELETE WHERE a = 1",
+            "MERGE INTO trades USING (VALUES (1)) v(x) ON x = a WHEN MATCHED THEN UPDATE SET a = 2",
+        ] {
+            assert_eq!(w(sql), says("", "trades"), "{}", sql);
+        }
+        assert_eq!(w("WITH gone AS (DELETE FROM trades RETURNING a) SELECT a FROM gone"), says("gone", "trades"));
+        assert_eq!(w("TRUNCATE trades, orders"), says("", "orders trades"));
+        assert_eq!(w("ALTER TABLE trades ADD COLUMN b TEXT"), says("", ""));
+        assert_eq!(w("SELECT a FROM trades t, public.orders AS o, notes WHERE t.a = o.a"), says("notes orders trades", ""));
+        assert_eq!(w("SELECT a FROM trades, (SELECT b FROM notes, marks) x, orders ORDER BY a, b"), says("marks notes orders trades", ""));
+        assert_eq!(w("SELECT a FROM trades t JOIN orders o ON o.a = t.a, notes FOR UPDATE SKIP LOCKED"), says("notes orders trades", ""));
+        assert_eq!(w("SELECT a FROM (trades t JOIN orders o ON (o.a = t.a)), notes"), says("notes orders trades", ""));
+        assert_eq!(w("SELECT a FROM ((trades), marks JOIN (orders, notes) ON true) WHERE a IN (1, b)"), says("marks notes orders trades", ""));
+        assert_eq!(w("SELECT a FROM generate_series(1, n) g, trades"), says("generate_series trades", ""));
+        assert_eq!(w("SELECT a FROM trades WHERE a = 'x from y' UNION SELECT a, b FROM orders"), says("orders trades", ""));
+        assert_eq!(table_key("\"Public\".\"Trades\""), "trades");
+        assert_eq!(table_key("trades"), "trades");
+    }
+
+    /// The parameters of a value's calls are counted, so the WHERE's are its
+    /// own, and `>=` is no equality, written with spaces or without
+    #[test]
+    fn a_writes_keys_count_every_parameter() {
+        let k = write_keys("UPDATE cards SET note = coalesce(?, ?), stars = -1 WHERE board = ?", &[json!("a"), json!("b"), json!(2)]).unwrap();
+        assert_eq!((k.known, k.changed, k.exact), (vec![("board".to_string(), json!(2))], vec!["note".to_string(), "stars".to_string()], true));
+        assert!(!write_keys("UPDATE cards SET (board, pos) = (?, ?) WHERE board = ?", &[json!(1), json!(2), json!(3)]).unwrap().exact);
+        assert!(!write_keys("DELETE FROM trades WHERE qty>=?", &[json!(5)]).unwrap().exact);
+        assert_eq!(read_keys("SELECT * FROM trades WHERE qty>=?"), None);
+        let k = write_keys("INSERT INTO Main.Trades (a, b) VALUES (-1, 'it''s') -- the first", &[]).unwrap();
+        assert_eq!((k.table.as_str(), k.known, k.exact), ("trades", vec![("a".to_string(), json!(-1)), ("b".to_string(), json!("it's"))], true));
+    }
 
     #[test]
     fn a_writes_keys() {
