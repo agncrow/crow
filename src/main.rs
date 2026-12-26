@@ -3653,11 +3653,7 @@ fn leading_comment(path: &str) -> String {
 /// return the site directory to serve.
 fn build_app_book(entry: &str) -> Result<std::path::PathBuf, String> {
     let (artifacts, rules, changes, summary, lowered, parts) = derive_app(entry)?;
-    let crowfile = std::fs::read_to_string("crowfile").unwrap_or_default();
-    let name = crowfile.lines().find_map(|l| {
-        let l = l.trim();
-        l.strip_prefix("name").map(|r| r.trim().trim_start_matches('=').trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-    }).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+    let name = crowfile_name(std::path::Path::new(".")).unwrap_or_else(|| {
         std::env::current_dir().ok().and_then(|d| d.file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_else(|| "the app".into())
     });
     let mut descriptions: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
@@ -6970,17 +6966,21 @@ fn rewrite_qualified_refs_expr(
     }
 }
 
-/// The directory a project's module paths are rooted at: the nearest
-/// ancestor holding a crowfile, else the entry file's own directory.
-/// The project's name, as its crowfile's `name = '…'` line gives it.
+/// The project's name, as its crowfile's `name = '…'` line gives it: the
+/// line read as Crow reads it, since a comment after the name had been part
+/// of it, and a line before it that sets `names` had been the name.
 fn crowfile_name(root: &std::path::Path) -> Option<String> {
     let crowfile = std::fs::read_to_string(root.join("crowfile")).ok()?;
-    crowfile.lines().find_map(|l| {
-        let l = l.trim();
-        l.strip_prefix("name").map(|r| r.trim().trim_start_matches('=').trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-    }).filter(|n| !n.is_empty())
+    crowfile.lines().filter(|l| l.starts_with("name")).find_map(|l| {
+        build(l).ok()?.into_iter().find_map(|s| match s {
+            ast::Stmt::Assign { name, value: ast::Expr::Str(value) } if name == "name" && !value.is_empty() => Some(value),
+            _ => None,
+        })
+    })
 }
 
+/// The directory a project's module paths are rooted at: the nearest
+/// ancestor holding a crowfile, else the entry file's own directory.
 pub(crate) fn project_root(source_dir: &std::path::Path) -> std::path::PathBuf {
     let start = if source_dir.as_os_str().is_empty() { std::path::Path::new(".") } else { source_dir };
     // an installed package is rooted at itself: its files reach each other
@@ -7213,6 +7213,26 @@ mod module_parts_tests {
         for given in [Some("two"), Some("0"), Some("-1"), None] {
             assert!(read(given).is_err_and(|e| e.starts_with("--option takes a number")), "{:?}", given);
         }
+    }
+
+    /// A package is imported by its own name from inside itself: its name
+    /// with a comment after it had been read with the comment, and a
+    /// crowfile that sets `names` first as that line's text, so its example
+    /// was told there is no such module.
+    #[test]
+    fn a_crowfiles_name_is_its_string_alone() {
+        let dir = std::env::temp_dir().join(format!("crow_crowfile_name_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = |text: &str| {
+            std::fs::write(dir.join("crowfile"), text).unwrap();
+            crowfile_name(&dir)
+        };
+        for text in ["name = 'greet'\n", "name = 'greet'  --- the package\n", "names = ['a']\nname = 'greet'\n"] {
+            assert_eq!(named(text).as_deref(), Some("greet"), "{:?}", text);
+        }
+        assert_eq!(named("deps = ['x']\n"), None);
+        assert_eq!(named("name = ''\n"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A part's names are reserved as its file is: a derivation named for
