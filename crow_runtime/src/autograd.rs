@@ -919,6 +919,13 @@ pub fn stack(ts: &[Traced], axis: i64) -> Result<Traced, String> {
     Ok(Traced::from(value, node))
 }
 
+/// `stack[t, axis = k]` of a traced tensor: its rows restacked (a literal
+/// list of tensors is a tensor already), each row's gradient its slice.
+pub fn stack_rows(t: &Traced, axis: usize) -> Result<Traced, String> {
+    let rows = (0..crate::core::len_tensor(&t.value)).map(|i| at(t, i)).collect::<Result<Vec<_>, _>>()?;
+    stack(&rows, axis as i64)
+}
+
 /// A list of traced numbers or tensors handed where a tensor is taken
 /// (`tensor[items]`): the tensor of its items along a first axis, as
 /// `CrowTensor::from_elements` makes one of plain items (its words where

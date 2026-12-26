@@ -1,0 +1,15 @@
+--- `stack` of a list written where it is called carries a gradient to
+--- each of its tensors, along either axis, as `stack` of a list built
+--- with push does (grad had refused it, naming `stack` among the
+--- functions it takes).
+use math
+fn over[x]
+    return sum[stack[[x, x .* x]] .* [[1.0, 2.0], [3.0, 4.0]]]
+fn side[x]
+    return sum[stack[[x, x * 2.0], axis = 1] .* [[1.0, 10.0], [100.0, 1000.0]]]
+fn turned[m]
+    return sum[stack[m, axis = 1] .* [[1.0, 2.0], [3.0, 4.0]]]
+x = tensor[[1.0, 2.0]]
+log[over[x], grad[over][x]]
+log[side[x], grad[side][x]]
+log[grad[turned][tensor[[[1.0, 1.0], [1.0, 1.0]]]]]
