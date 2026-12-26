@@ -12,6 +12,15 @@ use std::cmp::Ordering;
 /// it was given more.
 pub const DEFAULT_DIGITS: u32 = 28;
 
+/// The most digits or places a decimal is given: as many as a whole number
+/// of 2^32 bits has, the most `shift` and a power make.
+pub const MOST_DIGITS: u32 = 1_292_913_986;
+
+/// The most zeros a text's exponent may write beside its digits: `1e9999999`
+/// is a few characters and ten million digits, and the text may come from
+/// outside the program.
+pub const MOST_ZEROS: i128 = 1_000_000;
+
 #[derive(Clone, Debug)]
 pub struct Dec {
     /// The value is `digits × 10^-scale`.
@@ -79,9 +88,15 @@ impl Dec {
         if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
             return None;
         }
+        // the places the number has: past its digits, or below none, they
+        // are zeros, as many as the exponent says
+        let written = (int.len() + frac.len()) as i128;
+        let scale = frac.len() as i128 - i128::from(exp);
+        if (scale - written).max(-scale) > MOST_ZEROS {
+            return None;
+        }
         let digits: IBig = format!("0{}{}", int, frac).parse().ok()?;
-        let scale = frac.len() as i64 - exp;
-        let (digits, scale) = if scale < 0 { (digits * ten((-scale) as u32), 0) } else { (digits, scale) };
+        let (digits, scale) = if scale < 0 { (digits * ten(u32::try_from(-scale).ok()?), 0) } else { (digits, scale) };
         let scale = u32::try_from(scale).ok()?;
         Some(Dec { digits: if neg { -digits } else { digits }, scale, prec: 0 })
     }
@@ -220,7 +235,8 @@ impl Dec {
         let digits = crate::int::power(&self.digits, k, || format!("{} ^ {}", self, e))?;
         // (exact below 0, where the quotient rounds: the one rounding)
         let prec = if n < 0 { 0 } else { self.prec };
-        let up = Dec::new(digits, self.scale.checked_mul(k).ok_or_else(|| format!("{} ^ {}: too many places", self, e))?, prec);
+        let places = self.scale.checked_mul(k).filter(|s| *s <= MOST_DIGITS).ok_or_else(|| format!("{} ^ {}: too many places", self, e))?;
+        let up = Dec::new(digits, places, prec);
         if n >= 0 {
             Ok(up)
         } else {
@@ -246,10 +262,12 @@ impl Dec {
     pub fn round_places(&self, places: i64) -> Result<Dec, String> {
         if places >= self.scale as i64 {
             // places it does not have are zeros written out: as many as a
-            // value may hold (the count had wrapped past 2^32, and a count
+            // number holds (the count had wrapped past 2^32, and a count
             // near 2^63 grew until the memory ran out — crow check --self)
-            let more = crate::stops::size("round", places - self.scale as i64)?;
-            let more = u32::try_from(more).map_err(|_| crate::stops::too_large("round", more as u128))?;
+            let more = places - self.scale as i64;
+            let Some(more) = u32::try_from(more).ok().filter(|_| places <= i64::from(MOST_DIGITS)) else {
+                return Err(format!("round: a size too large to hold ({} places more; at most {})", more, MOST_DIGITS));
+            };
             return Ok(Dec { digits: &self.digits * ten(more), scale: self.scale + more, prec: self.prec });
         }
         // every digit rounded away: zero, with no power of ten made for it
@@ -314,18 +332,19 @@ impl Dec {
         if self.prec == 0 { DEFAULT_DIGITS } else { self.prec }
     }
 
-    fn of_dbig(x: &dashu_float::DBig, p: u32, prec: u32) -> Dec {
+    /// The decimal of an answer worked out to `p` digits, or the reason it
+    /// is none: more places, or zeros before the point, than a number holds.
+    fn of_dbig(x: &dashu_float::DBig, p: u32, prec: u32) -> Result<Dec, String> {
         let repr = x.repr();
         let (digits, exp) = (repr.significand().clone(), repr.exponent());
-        let d = if exp >= 0 {
-            Dec { digits: digits * ten(exp as u32), scale: 0, prec }
-        } else {
-            Dec { digits, scale: (-exp) as u32, prec }
+        let Some(k) = u32::try_from(exp.unsigned_abs()).ok().filter(|k| *k <= MOST_DIGITS) else {
+            return Err(format!("the answer has {} {}, more than a number holds (at most {})", exp.unsigned_abs(), if exp > 0 { "digits" } else { "places" }, MOST_DIGITS));
         };
+        let d = if exp >= 0 { Dec { digits: digits * ten(k), scale: 0, prec } } else { Dec { digits, scale: k, prec } };
         let r = d.rounded(p);
         // (a rounded answer keeps no zeros past its last digit)
         let (digits, scale) = r.normal();
-        Dec { digits, scale, prec }
+        Ok(Dec { digits, scale, prec })
     }
 
     /// `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `atan` of a decimal, to its
@@ -353,8 +372,7 @@ impl Dec {
             "atan" => to.atan(&x, None),
             other => return Err(format!("{} of a decimal is not computed: float[d] reads it as a float", other)),
         };
-        let y = y.map_err(|e| format!("{} of a decimal: {}", f, e))?.value();
-        Ok(Dec::of_dbig(&y, p, self.prec))
+        y.map_err(|e| e.to_string()).and_then(|y| Dec::of_dbig(&y.value(), p, self.prec)).map_err(|e| format!("{} of a decimal: {}", f, e))
     }
 }
 
@@ -387,6 +405,9 @@ pub fn same(d: &Dec) -> Dec {
 
 /// `decimal[x, digits = n]`.
 pub fn with_digits(d: &Dec, n: i64) -> Result<Dec, String> {
+    if n > i64::from(MOST_DIGITS) {
+        return Err(format!("decimal[…, digits = {}]: more digits than a number holds (at most {})", n, MOST_DIGITS));
+    }
     let n = u32::try_from(n).map_err(|_| format!("decimal[…, digits = {}]: digits is a count from 1", n))?;
     d.with_digits(n)
 }
@@ -618,6 +639,39 @@ mod tests {
         let q = d(&format!("0.{}", "9".repeat(29))).div(&d("1")).expect("a quotient");
         assert_eq!(q.to_string(), format!("1.{}", "0".repeat(27)));
         assert_eq!(d(&"9".repeat(29)).div(&d("1")).expect("a quotient").to_string(), format!("1{}", "0".repeat(29)));
+    }
+
+    /// An exponent past what a text may write is no decimal, whatever its
+    /// size (one past 32 bits had been cut: `1e4294967297` was 10), and a
+    /// long number is read whole.
+    #[test]
+    fn a_text_writes_a_million_zeros_at_most() {
+        for s in ["1e4294967297", "1e-4294967297", "1e-9223372036854775808", "-2.5e1000002", "1e-1000002", "0.1e99999999999999999999"] {
+            assert!(Dec::parse(s).is_none(), "{s}");
+        }
+        assert_eq!(of_text("1e4294967297").map(|_| ()), Err("cannot convert '1e4294967297' to decimal".to_string()));
+        assert_eq!(d("1e1000000").to_string().len(), 1_000_001);
+        assert_eq!(d("1e-1000000").to_string().len(), 1_000_002);
+        // (digits written are no zeros of an exponent's)
+        let long = format!("0.{}1", "0".repeat(1_500_000));
+        assert_eq!(d(&long).scale, 1_500_001);
+        assert_eq!((d("1.25e2").to_string(), d("1.25e+1").to_string(), d("125E-4").to_string()), ("125".into(), "12.5".into(), "0.0125".into()));
+    }
+
+    /// The digits a decimal is given, the places it is rounded to and the
+    /// digits `exp` answers are refused past what 2^32 bits hold.
+    #[test]
+    fn a_decimals_digits_are_bounded() {
+        let past = "at most 1292913986";
+        assert_eq!(with_digits(&d("1"), 5_000_000_000).map(|_| ()), Err(format!("decimal[…, digits = 5000000000]: more digits than a number holds ({past})")));
+        assert_eq!(with_digits(&d("1"), 4_294_967_295).map(|_| ()), Err(format!("decimal[…, digits = 4294967295]: more digits than a number holds ({past})")));
+        assert_eq!(with_digits(&d("1"), 0).map(|_| ()), Err("a decimal has at least one digit: digits = 1 or more".to_string()));
+        assert!(with_digits(&d("1"), -1).is_err_and(|e| e.ends_with("digits is a count from 1")));
+        assert_eq!(d("1.5").round_places(5_000_000_000).map(|_| ()), Err(format!("round: a size too large to hold (4999999999 places more; {past})")));
+        for x in ["9889527770.6", "-9889527770.6", "1000000000000000000000000000000", "-1000000000000000000000000000000"] {
+            assert!(d(x).math("exp").is_err_and(|e| e.starts_with("exp of a decimal: ")), "exp of {x}");
+        }
+        assert_eq!(d("0.1").pow(&Int::Small(4_000_000_000)).map(|_| ()), Err("0.1 ^ 4000000000: too many places".to_string()));
     }
 
     /// 0, 1 and -1 written with no places are exact to any power
