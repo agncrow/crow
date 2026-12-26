@@ -451,10 +451,24 @@ impl CrowFrame {
             }
             AggFn::First | AggFn::Last => {
                 let mut picks: Vec<Option<usize>> = vec![None; nrows];
+                let present = |row: usize| valid[row];
                 for (rows, st) in members.iter().zip(starts) {
+                    // the partition's present cell a window's answer is: the
+                    // first at or after its start, or the latest so far
+                    // (each found as the windows move on: a column mostly
+                    // missing had been walked back over at every row)
+                    let mut first = 0;
+                    let mut last = None;
                     for (k, &row) in rows.iter().enumerate() {
-                        let window = &rows[st[k]..=k];
-                        picks[row] = if agg == AggFn::First { window.iter().copied().find(|&r| valid[r]) } else { window.iter().rev().copied().find(|&r| valid[r]) };
+                        if present(row) {
+                            last = Some(k);
+                        }
+                        first = first.max(st[k]);
+                        while first < k && !present(rows[first]) {
+                            first += 1;
+                        }
+                        let at = if agg == AggFn::First { Some(first).filter(|&p| present(rows[p])) } else { last.filter(|&p| p >= st[k]) };
+                        picks[row] = at.map(|p| rows[p]);
                     }
                 }
                 let (data, ok) = take_some_rows(column, &picks);
@@ -1776,5 +1790,37 @@ mod tests {
         let n = frame(&[("t", Column::Int(vec![1, 2, 3]), None), ("x", Column::Int(vec![1, 2, 3]), None)]);
         let j = n.join_keys(&m, &["t"], "asof").expect("joined");
         assert_eq!(column(&j, "y"), (Column::Int(vec![0, 10, 20]), vec![false, true, true]));
+    }
+
+    /// The last present cell of each row's window, and the first, found in
+    /// one pass: over a column mostly missing, each row had walked back
+    /// across the gap, the square of its length
+    #[test]
+    fn the_first_and_last_cells_of_a_window_in_one_pass() {
+        let n = 200_000;
+        let mut valid = vec![false; n];
+        valid[0] = true;
+        valid[n / 2] = true;
+        let f = frame(&[("x", Column::Int((0..n as i64).collect()), Some(valid))]);
+        let began = std::time::Instant::now();
+        let last = f.window_over("x", "last", 0, &[], 0.0, "").expect("a window");
+        let first = f.window_over("x", "first", n as i64 / 2, &[], 0.0, "").expect("a window");
+        assert!(matches!(last.data.as_ref(), Column::Int(v) if v[n / 2 - 1] == 0 && v[n - 1] == n as i64 / 2));
+        assert!(matches!(first.data.as_ref(), Column::Int(v) if v[n / 2 - 1] == 0 && v[n - 1] == n as i64 / 2));
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+        // the same answers over small windows as a scan of each
+        let present = [false, true, true, false, false, false, true, false, true, false];
+        let g = frame(&[("x", Column::Int((0..10).collect()), Some(present.to_vec()))]);
+        for w in 1..=10usize {
+            for how in ["first", "last"] {
+                let got = g.window_over("x", how, w as i64, &[], 0.0, "").expect("a window");
+                for k in 0..10usize {
+                    let mut rows = (k + 1).saturating_sub(w)..=k;
+                    let want = if how == "first" { rows.find(|&r| present[r]) } else { rows.rfind(|&r| present[r]) };
+                    assert_eq!(got.valid[k], want.is_some(), "{} {} {}", how, w, k);
+                    assert!(want.is_none_or(|r| matches!(got.data.as_ref(), Column::Int(v) if v[k] == r as i64)), "{} {} {}", how, w, k);
+                }
+            }
+        }
     }
 }
