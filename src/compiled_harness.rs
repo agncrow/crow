@@ -47,9 +47,27 @@ pub fn opens_an_app(stmts: &[crate::ast::Stmt]) -> bool {
     stmts_open(stmts, false)
 }
 
-/// The compiled program every run that opens an app starts.
-pub fn use_binary(path: PathBuf) {
-    let _ = BINARY.set(path);
+/// The compiled program every run that opens an app starts: a name of this
+/// process's own beside the one it was built under, since the tests start it
+/// long after its build folder is another build's, and a program of the same
+/// name builds over the first name (a hard link, so nothing is copied).
+pub fn use_binary(built: &std::path::Path) {
+    let mut name = built.file_name().unwrap_or_default().to_os_string();
+    name.push(format!("-{}", std::process::id()));
+    let own = built.with_file_name(name);
+    let _ = std::fs::remove_file(&own);
+    let kept = std::fs::hard_link(built, &own).or_else(|_| std::fs::copy(built, &own).map(|_| ()));
+    let path = if kept.is_ok() { own } else { built.to_path_buf() };
+    let _ = BINARY.set(std::fs::canonicalize(&path).unwrap_or(path));
+}
+
+/// The tests have run: the name `use_binary` gave the program goes.
+pub fn let_go() {
+    if let Some(own) = BINARY.get()
+        && own.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&format!("-{}", std::process::id())))
+    {
+        let _ = std::fs::remove_file(own);
+    }
 }
 
 /// Whether test blocks drive the compiled program.

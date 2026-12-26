@@ -2057,7 +2057,7 @@ fn test_program(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
 /// If `release` is true, compile with --release (optimized). Otherwise, use debug mode (fast compile).
 /// `opt` is the dev build's optimization level (`crow run --opt N`; 0 unless
 /// said); a release build ignores it.
-fn transpile_and_compile(entry: &str, quiet: bool, resources: Resources, release: bool, opt: u8) -> std::path::PathBuf {
+fn transpile_and_compile(entry: &str, quiet: bool, resources: Resources, release: bool, opt: u8) -> Built {
     // Verification harnesses (`crow test --book`, `--parity`) set
     // CROW_BUILD_PROFILE=dev: a checked program only has to run, not ship,
     // and skipping optimization + LTO is most of the per-block build time.
@@ -2154,6 +2154,9 @@ fn transpile_and_compile(entry: &str, quiet: bool, resources: Resources, release
         eprintln!("error creating build dir: {}", e);
         process::exit(1);
     });
+
+    // (from here to the program's start the folder is this build's: `Built`)
+    let folder = hold_build_folder(&build_dir);
 
     // Write Cargo.toml; a test build is a binary of its own beside the
     // program's, sharing the dependencies already built
@@ -2335,7 +2338,34 @@ fn transpile_and_compile(entry: &str, quiet: bool, resources: Resources, release
         }
     }
 
-    binary_path
+    Built { binary: binary_path, _folder: folder }
+}
+
+/// A program built: its binary, and the hold on the folder it was built in.
+/// A build folder holds one program's source at a time, so it takes one
+/// build at a time: a `crow run` started while another in the same directory
+/// was still compiling had written its own program over the other's, which
+/// then reported this one's errors, or was this one. Kept until the program
+/// has started, or has been copied out, since a program of the same name
+/// would build over its binary; dropped, the next build goes on.
+struct Built {
+    binary: std::path::PathBuf,
+    _folder: Option<std::fs::File>,
+}
+
+/// The hold on a build folder: its `lock` file locked, waited for while
+/// another build has it. The system's own lock, so one whose process ended,
+/// however it ended, is free. None on a filesystem that has no locks, where
+/// a build goes on as it is.
+fn hold_build_folder(dir: &std::path::Path) -> Option<std::fs::File> {
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("lock")).ok()?;
+    match lock.try_lock() {
+        Ok(()) => return Some(lock),
+        Err(std::fs::TryLockError::Error(_)) => return None,
+        Err(std::fs::TryLockError::WouldBlock) => {}
+    }
+    eprintln!("(o.o) another program is building in {}: this one is next", dir.display());
+    lock.lock().ok().map(|()| lock)
 }
 
 /// A build a signal ended — a time limit's alarm, an interrupt — is no
@@ -2548,11 +2578,12 @@ fn cmd_build() {
         process::exit(1);
     };
 
-    let binary = transpile_and_compile(&entry, false, resources, true, 0);
+    let built = transpile_and_compile(&entry, false, resources, true, 0);
+    let binary = &built.binary;
     if web {
         let name = package_name(&entry);
         let dir = std::path::PathBuf::from(format!("{}_web", name));
-        web_target::write_page(&binary, &name, &dir).unwrap_or_else(|e| {
+        web_target::write_page(binary, &name, &dir).unwrap_or_else(|e| {
             eprintln!("error: {}", e);
             process::exit(1);
         });
@@ -2609,7 +2640,7 @@ fn cmd_launch() {
     };
 
     // Build the binary
-    let binary = transpile_and_compile(&entry, true, resources, true, 0);
+    let built = transpile_and_compile(&entry, true, resources, true, 0);
 
     let master_addr = "127.0.0.1";
     let master_port = 29500u16;
@@ -2617,7 +2648,7 @@ fn cmd_launch() {
     // Spawn n processes with distributed env vars
     let mut children = Vec::new();
     for rank in 0..n {
-        let child = std::process::Command::new(&binary)
+        let child = std::process::Command::new(&built.binary)
             .env("CROW_RANK", rank.to_string())
             .env("CROW_WORLD_SIZE", n.to_string())
             .env("CROW_MASTER_ADDR", master_addr)
@@ -2631,6 +2662,7 @@ fn cmd_launch() {
             });
         children.push(child);
     }
+    drop(built);
 
     // Wait for all processes
     let mut any_failed = false;
@@ -2677,15 +2709,17 @@ impl Resources {
     }
 }
 
-/// Run a binary, forwarding its exit code and passing extra args.
-fn run_binary(binary: &std::path::Path, extra_args: &[String]) {
-    let mut child = std::process::Command::new(binary)
+/// Run a built program, forwarding its exit code and passing extra args.
+fn run_binary(built: Built, extra_args: &[String]) {
+    let mut child = std::process::Command::new(&built.binary)
         .args(extra_args)
         .spawn()
         .unwrap_or_else(|e| {
             eprintln!("error running binary: {}", e);
             process::exit(1);
         });
+    // (it runs: the folder is the next build's)
+    drop(built);
     let handed = hand_signals_to(child.id());
     // Record the app's pid so `crow stop` can find it from any terminal.
     // Ownership rule: never clobber a LIVE instance's pidfile (a run that
@@ -3375,14 +3409,15 @@ fn cmd_test_blocks(filename: &str) {
     let compiled = std::env::args().any(|a| a == "--compiled");
     if compiled && compiled_harness::opens_an_app(&lowered) {
         TEST_CONTROL.store(true, std::sync::atomic::Ordering::SeqCst);
-        let binary = transpile_and_compile(filename, true, Resources::default(), false, 0);
-        compiled_harness::use_binary(std::fs::canonicalize(&binary).unwrap_or(binary));
+        let built = transpile_and_compile(filename, true, Resources::default(), false, 0);
+        compiled_harness::use_binary(&built.binary);
     }
     // the blocks are prepared from the statements as written: the shared
     // pipeline lowers them itself, and lowered twice, `window[…, by = …]`
     // and `request[…, timeout = …]` — their options filled in once — were
     // refused as too many arguments in every test block
     let (issues, counts) = checker::run_test_blocks(&stmts);
+    compiled_harness::let_go();
     if counts.blocks == 0 {
         println!("  no test blocks in {} — add `test` after a fn, or `test name[]` anywhere", filename);
         return;
@@ -4613,13 +4648,13 @@ fn run_flags(args: &[String]) -> Result<(bool, u8, Vec<String>), String> {
 
 fn cmd_run(extra_args: &[String], opt: u8) {
     let config = parse_crowfile();
-    let binary = transpile_and_compile(&config.entry, true, config.resources, false, opt);
-    run_binary(&binary, extra_args);
+    let built = transpile_and_compile(&config.entry, true, config.resources, false, opt);
+    run_binary(built, extra_args);
 }
 
 fn cmd_run_file(filename: &str, extra_args: &[String], opt: u8) {
-    let binary = transpile_and_compile(filename, true, Resources::default(), false, opt);
-    run_binary(&binary, extra_args);
+    let built = transpile_and_compile(filename, true, Resources::default(), false, opt);
+    run_binary(built, extra_args);
 }
 
 /// `crow run <job>`, and `crow run -i <job>` interpreted: a job the
@@ -4634,8 +4669,8 @@ fn cmd_run_job(job_name: &str, opt: u8, interpreted: bool) {
     match job_file {
         Some(path) if interpreted => cmd_run_file_interpreted(&path, config.resources),
         Some(path) => {
-            let binary = transpile_and_compile(&path, true, config.resources, false, opt);
-            run_binary(&binary, &[]);
+            let built = transpile_and_compile(&path, true, config.resources, false, opt);
+            run_binary(built, &[]);
         }
         None => {
             eprintln!("unknown job '{}'. available jobs:", job_name);
