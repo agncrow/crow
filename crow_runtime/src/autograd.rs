@@ -34,9 +34,10 @@ type Backward = Box<dyn Fn(&CrowTensor) -> Vec<CrowTensor>>;
 struct Node {
     parents: Vec<usize>,
     back: Backward,
-    /// For a slice: the flat index its numbers begin at in what was sliced.
-    /// The walk adds the slice's gradient into its parent's where that lies
-    /// (`CrowTensor::add_run`), and calls `back` only where it cannot.
+    /// For a slice, a row or a number read: the flat index its numbers begin
+    /// at in what was read. The walk adds its gradient into its parent's
+    /// where that lies (`CrowTensor::add_run`), and calls `back` only where
+    /// it cannot.
     laid_at: Option<usize>,
 }
 
@@ -68,6 +69,19 @@ fn record(parents: Vec<Option<usize>>, back: impl Fn(&CrowTensor) -> Vec<CrowTen
         });
         Some(tape.len() - 1)
     })
+}
+
+/// The node of a read whose numbers lie together in what was read, from the
+/// flat index `at` on: the walk adds its gradient there.
+fn lying(node: Option<usize>, at: usize) -> Option<usize> {
+    if let Some(i) = node {
+        TAPE.with(|t| {
+            if let Some(n) = t.borrow_mut().as_mut().and_then(|tape| tape.get_mut(i)) {
+                n.laid_at = Some(at);
+            }
+        });
+    }
+    node
 }
 
 /// The share of an operand that is no parameter's: the walk drops a
@@ -815,7 +829,7 @@ pub fn at(a: &Traced, i: i64) -> Result<Traced, String> {
             }
             vec![CrowTensor::from_vec(d, shape.clone())]
         });
-        return Ok(Traced::from(value, node));
+        return Ok(Traced::from(value, lying(node, r * width)));
     }
     let value = crate::core::number_at(&a.value, i)?;
     let k = crate::stops::item(i, n)?;
@@ -826,7 +840,7 @@ pub fn at(a: &Traced, i: i64) -> Result<Traced, String> {
         }
         vec![CrowTensor::from_vec(d, shape.clone())]
     });
-    Ok(Traced::from(CrowTensor::scalar(value), node))
+    Ok(Traced::from(CrowTensor::scalar(value), lying(node, k)))
 }
 
 /// `slice[t, start, end]`: a vector's numbers, a matrix's rows, from
@@ -858,15 +872,7 @@ pub fn slice(a: &Traced, start: i64, end: i64) -> Traced {
         }
         vec![CrowTensor::from_vec(d, shape.clone())]
     });
-    // (the walk adds the gradient at its place where the parent's lies)
-    if let Some(i) = node {
-        TAPE.with(|t| {
-            if let Some(n) = t.borrow_mut().as_mut().and_then(|tape| tape.get_mut(i)) {
-                n.laid_at = Some(s * width);
-            }
-        });
-    }
-    Traced::from(value, node)
+    Traced::from(value, lying(node, s * width))
 }
 
 /// `concat[a, b]` and `concat[a, b, axis = k]` of tensors: the two joined
@@ -1253,6 +1259,43 @@ mod tests {
         // a vector no slice's gradient reached first is still zeros elsewhere
         let one = gradient(&[theta.clone()], |x| Ok(sum(&slice(&x[0], 3, 5)))).expect("a gradient")[0].to_vec();
         assert_eq!(one, vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Each number, or row, a loop reads adds its gradient where it lies:
+    /// a vector of zeros as long as the whole had been made for each, the
+    /// square of the length for a loop over it.
+    #[test]
+    fn a_loop_of_reads_adds_each_gradient_where_it_lies() {
+        let mut g = Gen(20261226);
+        let v = g.tensor(&[50], -2.0, 2.0);
+        let squares = |x: &[Traced]| -> Result<Traced, String> {
+            let mut total = Traced::number(0.0);
+            for i in 0..50 {
+                let read = at(&x[0], if i % 2 == 0 { i } else { i - 50 })?;
+                total = add(&total, &mul(&read, &read)?)?;
+            }
+            Ok(total)
+        };
+        check("a loop of numbers", &[v.clone()], squares);
+        LAID.with(|n| n.set(0));
+        let got = gradient(std::slice::from_ref(&v), squares).expect("a gradient")[0].to_vec();
+        assert_eq!(got, v.to_vec().iter().map(|x| 2.0 * x).collect::<Vec<_>>());
+        // (the first to reach the vector makes its gradient)
+        assert_eq!(LAID.with(|n| n.get()), 49);
+        let m = g.tensor(&[6, 4], -2.0, 2.0);
+        let rows = |x: &[Traced]| -> Result<Traced, String> {
+            let mut total = Traced::number(0.0);
+            for i in 0..6 {
+                let row = at(&x[0], i)?;
+                total = add(&total, &sum(&mul(&row, &row)?))?;
+            }
+            Ok(total)
+        };
+        check("a loop of rows", &[m.clone()], rows);
+        LAID.with(|n| n.set(0));
+        let got = gradient(std::slice::from_ref(&m), rows).expect("a gradient")[0].to_vec();
+        assert_eq!(got, m.to_vec().iter().map(|x| 2.0 * x).collect::<Vec<_>>());
+        assert_eq!(LAID.with(|n| n.get()), 5);
     }
 
     /// A batched product differentiates to both operands: a batch of equal
