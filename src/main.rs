@@ -3109,18 +3109,14 @@ fn cmd_stop() {
             pids.push('\n');
         }
     }
-    let mut stopped = 0;
-    let mut seen: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
-    for pid_s in pids.split_whitespace() {
-        let Ok(pid) = pid_s.parse::<i32>() else { continue };
-        if pid == me || !seen.insert(pid) {
-            continue;
-        }
-        if runs_in(pid, &here_s) {
-            unsafe { libc_kill(pid, 15) };
-            stopped += 1;
-        }
+    let candidates: std::collections::BTreeSet<i32> = pids.split_whitespace().filter_map(|p| p.parse().ok()).filter(|p| *p != me).collect();
+    // (each looked at before any is signalled: `crow dev` takes the program
+    // it serves with it, which had then ended before its turn to be counted)
+    let ours: Vec<i32> = candidates.into_iter().filter(|p| runs_in(*p, &here_s)).collect();
+    for pid in &ours {
+        unsafe { libc_kill(*pid, 15) };
     }
+    let stopped = ours.len();
     if stopped > 0 {
         println!("stopped ({} process{})", stopped, if stopped == 1 { "" } else { "es" });
     } else {
