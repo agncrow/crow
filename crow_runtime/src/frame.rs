@@ -2467,7 +2467,9 @@ impl fmt::Display for CrowFrame {
             return write!(f, "Frame(0 rows, 0 cols)");
         }
 
-        // Compute column widths
+        // Compute column widths, in characters (counted and cut in bytes, a
+        // cell of `é`s stopped the program and a column with one stood wide)
+        let wide = |s: &str| s.chars().count();
         let max_display = 10; // show first 5 and last 5 if > 10 rows
         let show_rows: Vec<usize> = if nrows <= max_display {
             (0..nrows).collect()
@@ -2479,7 +2481,7 @@ impl fmt::Display for CrowFrame {
         };
 
         // Build cell strings: header + data rows
-        let mut col_widths: Vec<usize> = self.columns.iter().map(|c| c.len()).collect();
+        let mut col_widths: Vec<usize> = self.columns.iter().map(|c| wide(c)).collect();
         let mut row_cells: Vec<Vec<String>> = Vec::new();
         for &row in &show_rows {
             let mut cells = Vec::new();
@@ -2491,9 +2493,7 @@ impl fmt::Display for CrowFrame {
                 } else {
                     "missing".to_string()
                 };
-                if cell.len() > col_widths[ci] {
-                    col_widths[ci] = cell.len();
-                }
+                col_widths[ci] = col_widths[ci].max(wide(&cell));
                 cells.push(cell);
             }
             row_cells.push(cells);
@@ -2524,8 +2524,8 @@ impl fmt::Display for CrowFrame {
         for cells in &row_cells {
             let row_str: Vec<String> = cells.iter().enumerate()
                 .map(|(i, c)| {
-                    let truncated = if c.len() > col_widths[i] {
-                        format!("{}...", &c[..col_widths[i]-3])
+                    let truncated = if wide(c) > col_widths[i] {
+                        format!("{}...", c.chars().take(col_widths[i] - 3).collect::<String>())
                     } else {
                         c.clone()
                     };
@@ -3130,6 +3130,25 @@ mod numbers_tests {
         assert_eq!(numbers("gap"), Err("row 1 of the column is missing — fill the column first: fill[frame, 'column', value]".to_string()));
         assert_eq!(numbers("name"), Err("a column of text is not numbers".to_string()));
         assert_eq!(numbers("flag"), Err("a column of bools is not numbers".to_string()));
+    }
+
+    /// A frame shows letters outside ASCII: a wide cell is cut between two
+    /// characters, and a column is as wide as its cells' characters (cut
+    /// and counted in bytes, a cell of `é`s had stopped the program, and a
+    /// column with one had stood too wide)
+    #[test]
+    fn a_frame_shows_letters_outside_ascii() {
+        let f = CrowFrame::new(
+            vec!["nom".into(), "ä".into()],
+            vec![Column::strs(vec!["é".repeat(30), "né".into()]), Column::strs(vec!["日本".into(), "x".into()])],
+            vec![vec![true; 2], vec![true; 2]],
+        );
+        let shown = f.to_string();
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines[0], format!("{}nom   ä", " ".repeat(17)));
+        assert_eq!(lines[3], format!("{}...  日本", "é".repeat(17)));
+        assert_eq!(lines[4], format!("{}né   x", " ".repeat(18)));
+        assert!(f.to_string().ends_with("[2 rows x 2 cols]"));
     }
 }
 
