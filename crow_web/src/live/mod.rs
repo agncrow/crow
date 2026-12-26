@@ -40,8 +40,11 @@ pub use views::{key_of, key_within, mode as view_cache_mode, Mode as ViewCacheMo
 enum LiveAction {
     /// A WebSocket message arrived from the client.
     Message(axum::extract::ws::Message),
-    /// A poll timer fired — time to re-fetch data sources.
+    /// A polled source's time came — ask it.
     PollTick,
+    /// A polled source answered: which, and what (nothing, when asking it
+    /// failed in Rust).
+    Polled(Option<(usize, Result<serde_json::Value, String>)>),
     /// A later[] background fn finished — apply its state writes.
     LaterDelta(LaterDone),
     /// The serve[…, refresh = N] interval fired — re-render this session.
@@ -1568,7 +1571,8 @@ fn with_dialog(page: Node, text: &str) -> Node {
 /// their data.
 async fn fetch_sources(state: &mut CrowLiveState, dev_events: &mut Vec<String>) {
     for source in &state.sources.clone() {
-        arrive(state, source, dev_events).await;
+        let got = ask_source(source).await;
+        arrive(state, source, got, dev_events);
     }
 }
 
@@ -1590,40 +1594,49 @@ fn resolved(url: &str) -> String {
     }
 }
 
-/// A source's answer, as the session takes it: the records as a frame
+/// What a source answers, as the session keeps it: the records as a frame
 /// (the runtime's one conversion), held to the columns the program reads
-/// (`DataSource::expected`, the lowering's uses), and stored in the
-/// frame's own form, as every frame fact is. What is not what the program
-/// reads — no answer, no JSON, a column missing or of another kind — stops
-/// the session where it arrives, with the column, what it holds, what the
-/// program reads and the read that asked: the reason in the log, the stop
-/// told to the reader, the same in both modes. Answers whether new data
-/// landed.
-async fn arrive(state: &mut CrowLiveState, source: &DataSource, dev_events: &mut Vec<String>) -> bool {
+/// (`DataSource::expected`, the lowering's uses), in the frame's own form,
+/// as every frame fact is; or why there is none — no answer within a
+/// reader's time (spec, Files, URLs and S3), a server's refusal, no JSON, a
+/// column missing or of another kind. It reads no session, so a page's loop
+/// goes on while a slow source answers.
+async fn ask_source(source: &DataSource) -> Result<serde_json::Value, String> {
     let url = resolved(&source.url);
-    let failed = |state: &mut CrowLiveState, why: String, dev_events: &mut Vec<String>| {
-        let stopped = state.stopped_by(&source.key, &why);
-        log_stop(&stopped, dev_events);
-        false
+    let secs = std::time::Duration::from_secs;
+    let answer = match reqwest::Client::builder().connect_timeout(secs(30)).timeout(secs(600)).build() {
+        Ok(client) => client.get(&url).send().await,
+        Err(e) => Err(e),
     };
-    let answer = match reqwest::get(&url).await {
-        Ok(r) => r,
-        Err(e) => return failed(state, format!("no answer from {} — {}", url, e), dev_events),
-    };
-    let json = match answer.json::<serde_json::Value>().await {
-        Ok(j) => j,
-        Err(e) => return failed(state, format!("{} did not answer JSON — {}", url, e), dev_events),
-    };
+    let answer = answer.map_err(|e| format!("no answer from {} — {}", url, e))?;
+    // (a refusal whose body reads as rows had been taken for the data)
+    if !answer.status().is_success() {
+        return Err(format!("cannot read {}: the server answered {}", url, answer.status()));
+    }
+    let json = answer.json::<serde_json::Value>().await.map_err(|e| format!("{} did not answer JSON — {}", url, e))?;
     let names: Vec<String> = source.expected.iter().map(|(n, _, _)| n.clone()).collect();
     let kinds: Vec<String> = source.expected.iter().map(|(_, k, _)| k.clone()).collect();
     let hows: Vec<String> = source.expected.iter().map(|(_, _, h)| h.clone()).collect();
-    let frame = crow_runtime::frame::of_records(&json).and_then(|f| crow_runtime::frames::expect(&f, &names, &kinds, &hows));
-    match frame.and_then(|f| serde_json::to_value(&f).map_err(|e| e.to_string())) {
-        Ok(v) => {
-            state.set(&source.key, v);
+    let frame = crow_runtime::frame::of_records(&json).and_then(|f| crow_runtime::frames::expect(&f, &names, &kinds, &hows))?;
+    serde_json::to_value(&frame).map_err(|e| e.to_string())
+}
+
+/// A source's answer, taken by the session: its rows are the fact's, or
+/// what it did not answer stops the session where it arrives, with the
+/// column, what it holds, what the program reads and the read that asked:
+/// the reason in the log, the stop told to the reader, the same in both
+/// modes. Answers whether new data landed.
+fn arrive(state: &mut CrowLiveState, source: &DataSource, got: Result<serde_json::Value, String>, dev_events: &mut Vec<String>) -> bool {
+    match got {
+        Ok(rows) => {
+            state.set(&source.key, rows);
             true
         }
-        Err(why) => failed(state, why, dev_events),
+        Err(why) => {
+            let stopped = state.stopped_by(&source.key, &why);
+            log_stop(&stopped, dev_events);
+            false
+        }
     }
 }
 
@@ -4527,23 +4540,17 @@ where
                         let mut offers = std::mem::take(&mut last_offers);
                         let mut offers_before = Offers::default();
 
-                        // Build poll intervals — collect sources that have interval_secs
-                        let poll_sources: Vec<DataSource> = state.sources.iter()
-                            .filter(|s| s.interval_secs.is_some())
-                            .cloned()
-                            .collect();
-
-                        // Create a merged poll interval (tick at shortest interval)
-                        let tick_secs = poll_sources.iter()
-                            .filter_map(|s| s.interval_secs)
-                            .min();
-
-                        // the interval always exists (a year-long period when
-                        // there is no poll source) so the select! stays one shape
-                        let mut poll_interval = tokio::time::interval(std::time::Duration::from_secs(
-                            tick_secs.unwrap_or(31_536_000),
-                        ));
-                        poll_interval.tick().await;
+                        // Each polled source is asked its own seconds apart, a
+                        // second at least (one tick shared at the shortest had
+                        // asked a source of 3 s beside one of 2 s every 6 s, and
+                        // one of 0 s had ended the page's loop), and beside this
+                        // loop, so a slow one keeps no click waiting; what comes
+                        // due while its last answer is still out is skipped.
+                        let polled: Vec<DataSource> = state.sources.iter().filter(|s| s.interval_secs.is_some()).cloned().collect();
+                        let apart: Vec<std::time::Duration> = polled.iter().map(|s| std::time::Duration::from_secs(s.interval_secs.unwrap_or(1).max(1))).collect();
+                        // (when each is asked next, and whether its answer is out)
+                        let mut due: Vec<(tokio::time::Instant, bool)> = apart.iter().map(|every| (tokio::time::Instant::now() + *every, false)).collect();
+                        let mut asked: tokio::task::JoinSet<(usize, Result<serde_json::Value, String>)> = tokio::task::JoinSet::new();
 
                         // serve[…, refresh = N]: re-render every N seconds. The
                         // interval always exists (a year-long period when unset)
@@ -4558,10 +4565,6 @@ where
                         );
                         refresh_interval
                             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-                        // Track elapsed ticks per source for per-source intervals
-                        let mut tick_count: u64 = 0;
-                        let base_secs = tick_secs.unwrap_or(1);
 
                         // Events are applied one at a time, in arrival order; a
                         // handler runs off this loop on its working copy while
@@ -4592,6 +4595,7 @@ where
                         }
 
                         loop {
+                            let next_poll = due.iter().filter(|(_, out)| !out).map(|(at, _)| *at).min();
                             let action = tokio::select! {
                                 msg = futures_util::StreamExt::next(&mut socket) => {
                                     match msg {
@@ -4599,7 +4603,8 @@ where
                                         _ => break,
                                     }
                                 }
-                                _ = poll_interval.tick(), if tick_secs.is_some() => LiveAction::PollTick,
+                                _ = tokio::time::sleep_until(next_poll.unwrap_or_else(tokio::time::Instant::now)), if next_poll.is_some() => LiveAction::PollTick,
+                                Some(got) = asked.join_next() => LiveAction::Polled(got.ok()),
                                 delta = later_rx.recv() => {
                                     match delta {
                                         Some(d) => LiveAction::LaterDelta(d),
@@ -4666,14 +4671,26 @@ where
                                     }
                                 }
                                 LiveAction::PollTick => {
-                                    tick_count += 1;
-                                    let elapsed_secs = tick_count * base_secs;
-                                    // Re-fetch only sources whose interval has elapsed
-                                    for source in &poll_sources {
-                                        let interval = source.interval_secs.unwrap_or(base_secs);
-                                        if elapsed_secs % interval == 0 && arrive(&mut state, source, &mut dev_events).await {
-                                            render = true;
+                                    let now = tokio::time::Instant::now();
+                                    for (i, (at, out)) in due.iter_mut().enumerate().filter(|(_, (at, out))| !out && *at <= now) {
+                                        *at += apart[i];
+                                        *out = true;
+                                        let source = polled[i].clone();
+                                        asked.spawn(async move { (i, ask_source(&source).await) });
+                                    }
+                                }
+                                LiveAction::Polled(got) => {
+                                    let now = tokio::time::Instant::now();
+                                    for (i, (at, out)) in due.iter_mut().enumerate() {
+                                        if got.as_ref().is_none_or(|(answered, _)| *answered == i) {
+                                            *out = false;
+                                            while *at <= now {
+                                                *at += apart[i];
+                                            }
                                         }
+                                    }
+                                    if let Some((i, got)) = got {
+                                        render = arrive(&mut state, &polled[i], got, &mut dev_events);
                                     }
                                 }
                                 LiveAction::LaterDelta(done) => {
@@ -5701,6 +5718,56 @@ mod tests {
         CrowLiveView::new("/_ws/", initial, render, handle).into_router("/")
     }
 
+    /// A tab as the served tests drive one: its socket, the token it was
+    /// last given and the page it was last sent whole.
+    struct Tab {
+        ws: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+        token: String,
+        html: String,
+    }
+
+    impl Tab {
+        /// Open a socket with this query, read to its session's token.
+        fn open(port: u16, query: &str) -> Tab {
+            let (mut ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{}/_ws/{}", port, query)).expect("the socket opens");
+            if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() {
+                s.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+            }
+            let mut tab = Tab { ws, token: String::new(), html: String::new() };
+            tab.until(|m| m["type"] == "session");
+            tab
+        }
+
+        fn send(&mut self, event: &str) {
+            self.ws.send(tungstenite::Message::Text(event.to_string().into())).unwrap();
+        }
+
+        /// The next message `wanted` answers yes to, within ten seconds.
+        fn until(&mut self, wanted: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+            let by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < by {
+                match self.ws.read() {
+                    Ok(tungstenite::Message::Text(t)) => {
+                        let m: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        if let Some(k) = m["token"].as_str() {
+                            self.token = k.to_string();
+                        }
+                        if let Some(h) = m["html"].as_str() {
+                            self.html = h.to_string();
+                        }
+                        if wanted(&m) {
+                            return m;
+                        }
+                    }
+                    Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(e) => panic!("the socket ended: {}", e),
+                    Ok(_) => {}
+                }
+            }
+            panic!("no such message; the page: {}", self.html);
+        }
+    }
+
     /// A form's slow handler shows on the page as a slow click's does: the
     /// render that answers the submit has the form busy and the button that
     /// submits it disabled and busy, and no other button (a form's button
@@ -5908,6 +5975,112 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A server of rows on a port of its own, its answers by path: `/slow`
+    /// after two seconds, `/refused` a 500 whose body reads as rows, any
+    /// other its count of asks. Answers its address and the asks so far.
+    fn rows_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let asks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asks.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut head = [0u8; 4096];
+                    let n = s.read(&mut head).unwrap_or(0);
+                    let path = String::from_utf8_lossy(&head[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push((path.clone(), std::time::Instant::now()));
+                        seen.iter().filter(|(p, _)| *p == path).count()
+                    };
+                    if path == "/slow" {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                    let status = if path == "/refused" { "500 Internal Server Error" } else { "200 OK" };
+                    let body = format!("[{{\"n\": {}}}]", n);
+                    let _ = write!(s, "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", status, body.len(), body);
+                });
+            }
+        });
+        (at, asks)
+    }
+
+    /// A page of one counter, with sources: `inc` counts, and what the
+    /// session was last told shows.
+    fn sourced_router(sources: impl Fn(&mut CrowLiveState)) -> axum::Router {
+        let mut initial = CrowLiveState::new();
+        initial.set("n", serde_json::json!(0));
+        sources(&mut initial);
+        let render = |s: &CrowLiveState| {
+            CrowVNode::div(vec![
+                CrowVNode::p(vec![CrowVNode::text(&format!("n={}", s.get_i64("n", 0)))]),
+                CrowVNode::button(vec![CrowVNode::text("+")]).on_click("inc"),
+            ])
+        };
+        let handle = |s: &mut CrowLiveState, event: &str, _: Option<&str>| {
+            if event == "inc" {
+                let n = s.get_i64("n", 0);
+                s.set("n", serde_json::json!(n + 1));
+            }
+        };
+        CrowLiveView::new("/_ws/", initial, render, handle).into_router("/")
+    }
+
+    /// Each polled source is asked its own seconds apart: one tick shared
+    /// at the shortest had asked a source of 3 s beside one of 2 s only
+    /// when both came due, every 6 s, and a source of 0 s ended the loop
+    /// that serves the page. A source that answers slowly keeps no click
+    /// waiting: the loop had waited for its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn polled_sources_keep_their_own_time() {
+        let (at, asks) = rows_server();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let from = at.clone();
+        let router = sourced_router(move |s| {
+            s.register_poll("two", &format!("{}/two", from), 2, Vec::new());
+            s.register_poll("three", &format!("{}/three", from), 3, Vec::new());
+            s.register_poll("got", &format!("{}/slow", from), 0, Vec::new());
+        });
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let mut tab = Tab::open(port, "");
+            let opened = std::time::Instant::now();
+            let mut waits = Vec::new();
+            for seq in 1..=12u64 {
+                let clicked = std::time::Instant::now();
+                tab.send(&format!(r#"{{"event":"inc","seq":{}}}"#, seq));
+                tab.until(|m| m["ack"].as_u64() == Some(seq));
+                waits.push(clicked.elapsed().as_millis());
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            assert!(waits.iter().all(|ms| *ms < 1500), "no click waits for the slow source: {:?}", waits);
+            // (from the page's own socket: its first render asked each once)
+            let of = |path: &str| asks.lock().unwrap().iter().filter(|(p, at)| p == path && *at > opened).count();
+            let secs = opened.elapsed().as_secs() as usize;
+            assert!((secs / 3).abs_diff(of("/three")) <= 1, "a source of 3 s in {} s: {}", secs, of("/three"));
+            assert!((secs / 2).abs_diff(of("/two")) <= 1, "a source of 2 s in {} s: {}", secs, of("/two"));
+            assert!(of("/slow") >= 2, "a source of 0 s is asked each second it has answered: {}", of("/slow"));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A source its server refuses has no rows, as a reader's refusal is its
+    /// error: a 500 whose body read as rows had been the page's data.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_source_is_no_data() {
+        let (at, _) = rows_server();
+        let source = |path: &str| DataSource { url: format!("{}{}", at, path), key: "got".to_string(), interval_secs: None, expected: Vec::new() };
+        assert!(ask_source(&source("/rows")).await.is_ok());
+        let why = ask_source(&source("/refused")).await.unwrap_err();
+        assert!(why.ends_with("/refused: the server answered 500 Internal Server Error"), "{}", why);
     }
 
     /// page[…, init = f]: a session starting on the page runs f once,
