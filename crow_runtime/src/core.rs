@@ -480,6 +480,7 @@ pub fn len_column(c: &crate::frame::CrowColumn) -> i64 {
 /// interpreter gives the value it parsed to (the table's words for `len`).
 pub fn len_json(j: &serde_json::Value) -> Result<i64, String> {
     let got = match j {
+        _ if crate::json::not_finite(j).is_some() => "a number",
         serde_json::Value::Array(_) | serde_json::Value::Object(_) | serde_json::Value::String(_) => return Ok(crate::json::len(j)),
         serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "an int",
         serde_json::Value::Number(_) => "a number",

@@ -362,22 +362,22 @@ impl CrowColumn {
     }
 
     /// A cell as the dynamic value it is, for a column whose type nothing
-    /// told the compiler: a number, text or a flag; a moment in seconds; a
-    /// missing cell (or a float that is not finite) null.
+    /// told the compiler: a number, text or a flag; a moment as its text; a
+    /// missing cell null (and NaN a number, `json::of_float`).
     pub fn get_json(&self, idx: usize) -> serde_json::Value {
         if !self.valid.get(idx).copied().unwrap_or(false) {
             return serde_json::Value::Null;
         }
         match self.data.as_ref() {
             Column::Int(v) => serde_json::json!(v[idx]),
-            Column::Float(v) => crate::json::float_to_json(v[idx]),
+            Column::Float(v) => crate::json::of_float(v[idx]),
             Column::Str(v) => serde_json::Value::String(v[idx].to_string()),
             Column::Bool(v) => serde_json::Value::Bool(v[idx]),
             // (the interpreter reads the cell as its text; compiled, it had
             // been seconds, so `str` of one differed between the modes)
             Column::DateTime(ms, offsets) => serde_json::Value::String(format_datetime(ms[idx], offsets[idx])),
             // a vector as the list of its numbers
-            Column::Vectors(w, v) => serde_json::Value::Array(v[idx * w..(idx + 1) * w].iter().map(|x| crate::json::float_to_json(*x)).collect()),
+            Column::Vectors(w, v) => serde_json::Value::Array(v[idx * w..(idx + 1) * w].iter().map(|x| crate::json::of_float(*x)).collect()),
         }
     }
 

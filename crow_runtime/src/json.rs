@@ -8,7 +8,7 @@
 pub fn len(v: &serde_json::Value) -> i64 {
     match v {
         serde_json::Value::Array(a) => a.len() as i64,
-        serde_json::Value::Object(o) => o.len() as i64,
+        serde_json::Value::Object(o) if not_finite(v).is_none() => o.len() as i64,
         serde_json::Value::String(s) => s.chars().count() as i64,
         _ => 0,
     }
@@ -16,6 +16,35 @@ pub fn len(v: &serde_json::Value) -> i64 {
 
 /// A JSON value, as a generated program names it without naming serde.
 pub type Json = serde_json::Value;
+
+/// The one key of the object a parsed value holds NaN or an infinite float
+/// in: JSON has no number for either, and a cell of a frame's column whose
+/// kind nothing told the compiler is held as a parsed value. Every reader
+/// here reads it as the float it is (`not_finite`), and encoded it is
+/// `null`, as any such float is. (The cell had been `null` itself, a value
+/// that failed where the interpreter reads NaN: a function of a frame's
+/// column that a loaded file's column is handed to as well; Finch's market
+/// package.)
+const FLOAT: &str = "\u{0}float";
+
+/// A float as a parsed value holds it, NaN and the infinities too.
+pub fn of_float(f: f64) -> Json {
+    if f.is_finite() { serde_json::json!(f) } else { object(vec![(FLOAT, Json::String(f.to_string()))]) }
+}
+
+/// The float a parsed value holds that JSON has no number for: NaN or an
+/// infinity, and none for any other value.
+pub fn not_finite(v: &Json) -> Option<f64> {
+    match v {
+        Json::Object(m) if m.len() == 1 => m.get(FLOAT)?.as_str()?.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Whether a parsed value is a number, NaN and the infinities too.
+fn is_number(v: &Json) -> bool {
+    v.is_number() || not_finite(v).is_some()
+}
 
 /// JSON's `null`: what a value that failed encodes as.
 pub fn null() -> Json {
@@ -45,7 +74,7 @@ pub fn parse(s: &str) -> Result<serde_json::Value, String> {
 pub fn items(v: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
     use serde_json::Value;
     match v {
-        Value::Array(items) if !items.is_empty() && items.iter().all(|i| i.is_number()) => Ok(items.iter().map(whole_or_float).collect()),
+        Value::Array(items) if !items.is_empty() && items.iter().all(is_number) => Ok(items.iter().map(whole_or_float).collect()),
         Value::Array(items) => Ok(items.clone()),
         _ => Err("for loop requires an array".to_string()),
     }
@@ -55,6 +84,7 @@ pub fn items(v: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
 /// says (a list of numbers is an array there too, `null` an error).
 pub fn type_word(v: &serde_json::Value) -> &'static str {
     match v {
+        _ if not_finite(v).is_some() => "float",
         serde_json::Value::Object(_) => "map",
         serde_json::Value::Array(_) => "array",
         serde_json::Value::String(_) => "str",
@@ -82,6 +112,7 @@ fn not_a_map(name: &str, form: &str, rest: &str, v: &serde_json::Value) -> Strin
     let got = match v {
         Value::Number(n) if n.is_i64() || n.is_u64() => "an int",
         Value::Number(_) => "a number",
+        _ if not_finite(v).is_some() => "a number",
         Value::String(_) => "text",
         Value::Bool(_) => "a bool",
         Value::Object(_) => "a map",
@@ -107,7 +138,7 @@ fn not_a_map(name: &str, form: &str, rest: &str, v: &serde_json::Value) -> Strin
 /// `keys[j]` of a parsed JSON object, in order.
 pub fn keys(j: &serde_json::Value) -> Result<Vec<String>, String> {
     match j {
-        serde_json::Value::Object(m) => Ok(m.keys().cloned().collect()),
+        serde_json::Value::Object(m) if not_finite(j).is_none() => Ok(m.keys().cloned().collect()),
         other => Err(not_a_map("keys", "a map", "", other)),
     }
 }
@@ -115,7 +146,7 @@ pub fn keys(j: &serde_json::Value) -> Result<Vec<String>, String> {
 /// `values[j]` of a parsed JSON object, in its keys' order.
 pub fn values(j: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
     match j {
-        serde_json::Value::Object(m) => Ok(m.values().cloned().collect()),
+        serde_json::Value::Object(m) if not_finite(j).is_none() => Ok(m.values().cloned().collect()),
         other => Err(not_a_map("values", "a map", "", other)),
     }
 }
@@ -123,7 +154,7 @@ pub fn values(j: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
 /// `key in j` of a parsed JSON object.
 pub fn has(j: &serde_json::Value, key: &str) -> Result<bool, String> {
     match j {
-        serde_json::Value::Object(m) => Ok(m.contains_key(key)),
+        serde_json::Value::Object(m) if not_finite(j).is_none() => Ok(m.contains_key(key)),
         other => Err(not_a_map("has", "a map and text", " and text", other)),
     }
 }
@@ -197,7 +228,10 @@ impl ToJson for serde_json::Value {
     fn to_json(&self) -> serde_json::Value {
         use serde_json::Value;
         match self {
-            Value::Array(items) if !items.is_empty() && items.iter().all(|i| i.is_number()) => Value::Array(items.iter().map(whole_or_float).collect()),
+            _ if not_finite(self).is_some() => Value::Null,
+            Value::Array(items) if !items.is_empty() && items.iter().all(is_number) => {
+                Value::Array(items.iter().map(|i| if not_finite(i).is_some() { Value::Null } else { whole_or_float(i) }).collect())
+            }
             Value::Array(items) => Value::Array(items.iter().map(|i| i.to_json()).collect()),
             Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()),
             other => other.clone(),
@@ -310,6 +344,7 @@ fn holds(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => format!("text '{}'", s),
         serde_json::Value::Number(n) => format!("a number {}", n),
+        _ if not_finite(v).is_some() => format!("a number {}", not_finite(v).unwrap_or(f64::NAN)),
         serde_json::Value::Bool(b) => format!("a bool {}", b),
         serde_json::Value::Array(_) => "a list".to_string(),
         serde_json::Value::Object(_) => "a map".to_string(),
@@ -389,7 +424,7 @@ pub fn read_float(v: &serde_json::Value, how: &str) -> Result<f64, String> {
     if whole.is_some_and(|n| n > 1u64 << 53) {
         return Err(format!("{}: a float holds a whole number exactly only up to 2^53 — int[…] reads it as it is", not_read(v, "a number", how)));
     }
-    if let Some(x) = v.as_f64() {
+    if let Some(x) = v.as_f64().or_else(|| not_finite(v)) {
         return Ok(x);
     }
     if let Some(x) = v.as_str().and_then(|s| s.trim().parse::<f64>().ok()) {
@@ -402,7 +437,7 @@ pub fn read_float(v: &serde_json::Value, how: &str) -> Result<f64, String> {
 /// as it is (it had been read through a float, and one past 2^53 lost its
 /// last digits), a float with nothing after the point as an int.
 fn whole_or_float(n: &serde_json::Value) -> serde_json::Value {
-    if n.is_i64() || n.is_u64() {
+    if n.is_i64() || n.is_u64() || not_finite(n).is_some() {
         return n.clone();
     }
     let f = n.as_f64().unwrap_or(0.0);
@@ -417,7 +452,7 @@ pub fn read_str(v: &serde_json::Value, how: &str) -> Result<String, String> {
         serde_json::Value::String(s) => Ok(s.clone()),
         serde_json::Value::Number(n) => Ok(n.to_string()),
         serde_json::Value::Bool(b) => Ok(b.to_string()),
-        _ => Err(not_read(v, "text", how)),
+        _ => not_finite(v).map(|f| f.to_string()).ok_or_else(|| not_read(v, "text", how)),
     }
 }
 
@@ -456,6 +491,33 @@ mod read_tests {
         for far in ["1e300", "8640000000001", "-8640000000001"] {
             assert!(read(far).unwrap_err().ends_with("where the program reads a moment"), "{}", far);
         }
+    }
+
+    /// NaN and the infinities held as parsed values are the floats they are
+    /// to every reader, and `null` encoded, as floats alone are (a cell of a
+    /// column whose kind nothing told had been `null` itself)
+    #[test]
+    fn a_float_json_has_no_number_for_is_held_as_the_float_it_is() {
+        use crate::display::CrowDisplay;
+        for (f, shown) in [(f64::NAN, "NaN"), (f64::INFINITY, "inf"), (f64::NEG_INFINITY, "-inf")] {
+            let v = of_float(f);
+            assert!(!v.is_null());
+            assert_eq!((v.crow_fmt(), v.crow_repr(), read_str(&v, "")), (shown.to_string(), shown.to_string(), Ok(shown.to_string())));
+            assert_eq!(read_float(&v, "").unwrap().to_bits(), f.to_bits());
+            assert_eq!((type_word(&v), len(&v), encode(&v), encode(&vec![v.clone()])), ("float", 0, "null".to_string(), "[null]".to_string()));
+            assert_eq!(read_int(&v, "a position").unwrap_err(), format!("a parsed value holds a number {} where the program reads an int (a position)", shown));
+            assert!(keys(&v).unwrap_err().ends_with("got a number"), "{:?}", keys(&v));
+            assert!(crate::core::len_json(&v).unwrap_err().ends_with("got a number"));
+            assert_eq!(crate::cell::float_of(&crate::cell::Cell::from(v.clone())).unwrap().to_bits(), f.to_bits());
+            // equal to itself where the float is, and beside a number, in order
+            assert_eq!(crate::mask::json_pair(crate::mask::Cmp::Eq, &v, &v), Ok(f == f));
+            assert_eq!(crate::mask::same(&serde_json::json!([v]), &serde_json::json!([v])), f == f);
+            assert_eq!(crate::mask::json_holds(crate::mask::Cmp::Gt, &v, crate::mask::Cell::Number(1.0)), Ok(f > 1.0));
+        }
+        // a vector's numbers as a tensor of them encodes
+        assert_eq!(encode(&serde_json::json!([of_float(f64::NAN), 1.0, 2.5])), "[null,1,2.5]");
+        assert_eq!(of_float(2.5), serde_json::json!(2.5));
+        assert_eq!(not_finite(&serde_json::json!({"float": "NaN"})), None);
     }
 
     /// A parsed whole number past 2^53 is walked, encoded and read as an int

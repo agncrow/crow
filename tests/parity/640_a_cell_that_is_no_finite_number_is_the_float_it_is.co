@@ -1,0 +1,28 @@
+--- A function of a frame's column takes a column of a file it loaded as it
+--- takes one the program computed: a cell holding NaN or an infinity is the
+--- float it is, to print, to compare, to convert and to compute with.
+--- (Compiled, a column whose kind nothing tells the compiler is held as
+--- parsed values, and JSON has no number for either: the cell had been no
+--- value at all, `error: null` where the interpreter reads NaN; Finch's
+--- market package, whose first bar has no average yet.)
+use frame, math
+
+fn numbers[xs]
+    out = for x in xs
+        float[x]
+    return out
+
+fn shown[bars]
+    for x in bars.o
+        log[x, type[x], x eq x]
+    log[bars.o, bars.o[0], len[bars.o]]
+    return bars.o gt 0.5
+
+f = frame.new[]
+f.o = [nan, 1.0, inf]
+f.n = [1, 2, 3]
+w = write['/tmp/crow_parity_640.csv', 'n,o\n1,10\n2,11\n']
+g = frame.load['/tmp/crow_parity_640.csv']
+log[numbers[g.o], numbers[f.o]]
+log[shown[g]]
+log[shown[f]]

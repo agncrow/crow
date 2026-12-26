@@ -269,7 +269,7 @@ pub fn json_cell(j: &serde_json::Value) -> Option<Cell<'_>> {
         J::String(s) => Some(Cell::Text(s)),
         J::Bool(b) => Some(Cell::Bool(*b)),
         J::Array(_) => Some(Cell::Other("a list")),
-        J::Object(_) => Some(Cell::Other("a map")),
+        J::Object(_) => Some(crate::json::not_finite(j).map_or(Cell::Other("a map"), Cell::Number)),
         J::Null => None,
     }
 }
@@ -294,7 +294,7 @@ pub fn json_pair(cmp: Cmp, a: &serde_json::Value, b: &serde_json::Value) -> Resu
     use serde_json::Value as J;
     match (a, b) {
         (J::Null, _) | (_, J::Null) => Ok(cmp == Cmp::Ne),
-        (J::Array(_), J::Array(_)) | (J::Object(_), J::Object(_)) if !cmp.orders() => Ok(same(a, b) == (cmp == Cmp::Eq)),
+        (J::Array(_), J::Array(_)) | (J::Object(_), J::Object(_)) if !cmp.orders() && crate::json::not_finite(a).or_else(|| crate::json::not_finite(b)).is_none() => Ok(same(a, b) == (cmp == Cmp::Eq)),
         (J::Number(x), J::Number(y)) => Ok(cmp.of(number_order(x, y))),
         _ => match (json_cell(a), json_cell(b)) {
             (Some(x), Some(y)) => holds(cmp, x, true, y),
@@ -320,6 +320,8 @@ pub fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value as J;
     match (a, b) {
         (J::Number(x), J::Number(y)) => number_order(x, y) == Some(Ordering::Equal),
+        // (NaN equals nothing, itself included)
+        (J::Object(_), J::Object(_)) if crate::json::not_finite(a).is_some_and(f64::is_nan) => false,
         (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
         (J::Object(x), J::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w))),
         _ => a == b,

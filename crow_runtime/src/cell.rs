@@ -52,6 +52,9 @@ impl From<crate::moments::Moment> for Cell {
 }
 impl From<serde_json::Value> for Cell {
     fn from(v: serde_json::Value) -> Self {
+        if let Some(x) = crate::json::not_finite(&v) {
+            return Cell::Float(x);
+        }
         match v {
             serde_json::Value::Number(n) => match (n.as_i64(), n.as_u64()) {
                 (Some(i), _) => Cell::Int(i),
@@ -248,7 +251,9 @@ impl Words for Vec<serde_json::Value> {
                 }),
                 serde_json::Value::Bool(b) => Ok(b.to_string()),
                 serde_json::Value::Null => Err(crate::stops::missing_cell(i)),
-                other => Err(format!("join[] takes a list of text, and item {} is {}", i, if other.is_array() { "a list" } else { "a map" })),
+                other => crate::json::not_finite(other)
+                    .map(|x| x.to_string())
+                    .ok_or_else(|| format!("join[] takes a list of text, and item {} is {}", i, if other.is_array() { "a list" } else { "a map" })),
             })
             .collect()
     }

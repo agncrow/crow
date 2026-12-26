@@ -117,8 +117,8 @@ impl From<Vec<serde_json::Value>> for Cells {
         let any = present().next().is_some();
         let column = if any && present().all(|v| v.as_i64().is_some()) {
             Column::Int(items.iter().map(|v| v.as_i64().unwrap_or(0)).collect())
-        } else if any && present().all(|v| v.is_number()) {
-            Column::Float(items.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect())
+        } else if any && present().all(|v| v.is_number() || crate::json::not_finite(v).is_some()) {
+            Column::Float(items.iter().map(|v| v.as_f64().or_else(|| crate::json::not_finite(v)).unwrap_or(f64::NAN)).collect())
         } else if any && present().all(|v| v.is_boolean()) {
             Column::Bool(items.iter().map(|v| v.as_bool().unwrap_or(false)).collect())
         } else if present().all(|v| v.is_string()) {

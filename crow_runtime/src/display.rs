@@ -297,7 +297,10 @@ impl CrowDisplay for serde_json::Value {
             },
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Array(items) => list(items.iter().map(|v| v.crow_repr())),
-            serde_json::Value::Object(m) => entries(m.iter().map(|(k, v)| (k, v.crow_repr()))),
+            serde_json::Value::Object(m) => match crate::json::not_finite(self) {
+                Some(f) => f.crow_repr(),
+                None => entries(m.iter().map(|(k, v)| (k, v.crow_repr()))),
+            },
         }
     }
 }
