@@ -989,17 +989,21 @@ pub struct LaterDone {
 /// shape the variable already has: an int var gets an int, a float var a
 /// float, a bool var a bool, anything else the text. Text that does not
 /// parse leaves a number or bool untouched (`None`), so a half-typed field
-/// never resets a counter to zero.
+/// never resets a counter to zero — and so does a number the variable cannot
+/// hold: `nan` and `1e999` had left a float with no value and every view
+/// that read it failing, and `inf` an int at its largest.
 pub fn coerce_field_value(current: Option<&serde_json::Value>, val: &str) -> Option<serde_json::Value> {
     use serde_json::Value;
     let t = val.trim();
+    let number = || t.parse::<f64>().ok().filter(|f| f.is_finite());
     match current {
         Some(Value::Number(n)) if n.is_i64() || n.is_u64() => t
             .parse::<i64>()
             .ok()
-            .or_else(|| t.parse::<f64>().ok().map(|f| f as i64))
+            // (an int's range ends just below 2^63)
+            .or_else(|| number().filter(|f| (-(2f64.powi(63))..2f64.powi(63)).contains(f)).map(|f| f as i64))
             .map(Value::from),
-        Some(Value::Number(_)) => t.parse::<f64>().ok().map(|f| serde_json::json!(f)),
+        Some(Value::Number(_)) => number().map(|f| serde_json::json!(f)),
         Some(Value::Bool(_)) => match t {
             "true" | "on" | "1" | "yes" => Some(Value::Bool(true)),
             "false" | "off" | "0" | "no" | "" => Some(Value::Bool(false)),
@@ -8538,6 +8542,15 @@ mod tests {
         assert_eq!(coerce_field_value(Some(&json!(0)), "72.9"), Some(json!(72)));
         assert_eq!(coerce_field_value(Some(&json!(0)), "abc"), None);
         assert_eq!(coerce_field_value(Some(&json!(1.5)), "2.25"), Some(json!(2.25)));
+        // a number the variable cannot hold is none typed: a float had
+        // become null, and an int its largest
+        for text in ["nan", "NaN", "inf", "-inf", "1e999"] {
+            assert_eq!(coerce_field_value(Some(&json!(1.5)), text), None, "{}", text);
+            assert_eq!(coerce_field_value(Some(&json!(0)), text), None, "{}", text);
+        }
+        assert_eq!(coerce_field_value(Some(&json!(0)), "9223372036854775808"), None);
+        assert_eq!(coerce_field_value(Some(&json!(0)), "-9223372036854775808"), Some(json!(i64::MIN)));
+        assert_eq!(coerce_field_value(Some(&json!(0)), "1e3"), Some(json!(1000)));
         assert_eq!(coerce_field_value(Some(&json!(false)), "on"), Some(json!(true)));
         assert_eq!(coerce_field_value(Some(&json!("IMRN")), "AXTX"), Some(json!("AXTX")));
         assert_eq!(coerce_field_value(None, "7"), Some(json!("7")));
