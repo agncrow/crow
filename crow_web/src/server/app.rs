@@ -328,12 +328,16 @@ fn make_axum_handler(
                 crow_req.params = params.into_iter().collect();
             }
 
-            let files = crow_req.files.clone();
+            // the request's uploads are its handler's while it runs, and go
+            // as it ends, its client still there or not
+            let files = super::uploads::Kept::of(&crow_req.files);
             let CrowHandler { name, answer, quick } = handler;
             // (never on the program's main thread, where a stop ends the
             // program: a server's connections are its workers')
             let crow_resp = if quick && std::thread::current().name() != Some("main") {
-                match crow_runtime::stops::guarded(|| answer(crow_req)) {
+                let r = crow_runtime::stops::guarded(|| answer(crow_req));
+                drop(files);
+                match r {
                     Ok(resp) => resp,
                     Err(why) => route_stopped(&name, &why),
                 }
@@ -342,6 +346,7 @@ fn make_axum_handler(
                 // as it ends, as a table it wrote does)
                 match tokio::task::spawn_blocking(move || {
                     let r = crow_runtime::stops::guarded(|| answer(crow_req));
+                    drop(files);
                     #[cfg(feature = "live")]
                     crate::live::publish_writes(crate::live::file_writes());
                     r
@@ -353,8 +358,6 @@ fn make_axum_handler(
                     Err(e) => route_stopped(&name, &e.to_string()),
                 }
             };
-            // the request's uploads are its handler's while it runs
-            super::uploads::release(&files);
             response_to_axum(crow_resp)
         })
     }
@@ -454,6 +457,39 @@ mod tests {
         assert_eq!(listen_host(None), "127.0.0.1");
         assert_eq!(listen_host(Some("  ".into())), "127.0.0.1");
         assert_eq!(listen_host(Some("0.0.0.0".into())), "0.0.0.0");
+    }
+
+    /// A client that leaves while the handler runs takes its upload with it
+    /// once the handler ends: the file had stayed under `.crow/uploads` for
+    /// good, since only an answer sent removed it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_goes_when_its_client_left() {
+        let (began, path) = std::sync::mpsc::channel::<String>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new((began, wait));
+        let up = CrowHandler::new("up", move |req: CrowRequest| {
+            let held = held.lock().unwrap();
+            held.0.send(req.files[0]["path"].clone()).unwrap();
+            let _ = held.1.recv();
+            CrowResponse::text("ok")
+        });
+        let router = CrowApp::new().route_method("/up", "POST", up).into_router();
+        let body = "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n--B--\r\n";
+        let req = HttpRequest::builder().method("POST").uri("/up").header("content-type", "multipart/form-data; boundary=B").body(Body::from(body)).unwrap();
+        let asked = tokio::spawn(router.oneshot(req));
+        let path = tokio::task::spawn_blocking(move || path.recv().unwrap()).await.unwrap();
+        assert!(std::path::Path::new(&path).exists());
+        asked.abort();
+        let _ = asked.await;
+        go.send(()).unwrap();
+        for _ in 0..500 {
+            if !std::path::Path::new(&path).exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_file(&path);
+        panic!("the upload stayed after its handler ended");
     }
 
     /// The rename to `.co` turned this page's `.crow` rule into `.co`, a
