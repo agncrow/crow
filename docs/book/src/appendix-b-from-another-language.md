@@ -20,8 +20,8 @@ A seventh, for anyone with a data background: an all-numeric array *is* a
 tensor (`*` is matmul, `.*` is element-wise), and a table is a *frame*
 (`use frame`), not a matrix.
 
-(The same material, phrased for pasting into an AI assistant, lives in
-`docs/crow-for-llms.md`.)
+(The same material, phrased for a coding agent, is what `crow guide`
+prints; `docs/crow-for-llms.md` is that guide in one file, for pasting.)
 
 ## From Python
 

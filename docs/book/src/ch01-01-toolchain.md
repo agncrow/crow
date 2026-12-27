@@ -6,7 +6,7 @@ another.
 
 ```text
 crow                             the REPL, interpreted
-crow new name [--web --ml --db]  scaffold a project (a crowfile, main.co, a .gitignore)
+crow new name [--web --ml --db]  scaffold a project (a crowfile, main.co, an AGENTS.md, a .gitignore)
 crow run [-i] [file]             execute: compiled when the compiler is here, else interpreted and told; -i interprets
 crow file                        the short form of crow run file
 crow run --opt N file            the program at optimization level N (0 to 3; 0 unless said, crow build is 3 with LTO)
@@ -23,6 +23,7 @@ crow db apply dir url            run the migrations in dir that the database has
 crow setup [--check]             fetch the Rust toolchain and the runtime for compiled builds, once; --check says what is present
 crow upgrade [--check]           replace this crow with the latest release, verified; --version X installs that one; --check says what is newer
 crow book [--port N]             in the crow repository, serve this book with every block runnable; inside an app, the app's own book
+crow guide [topic]               how to write Crow, for a coding agent; --write dir puts it there as a skill
 crow lsp                         the language server (your editor runs it)
 crow launch N [file]             run the program as N processes, each reading its rank from CROW_RANK
 crow test --parity | --book      in the crow repository: the two execution modes must agree

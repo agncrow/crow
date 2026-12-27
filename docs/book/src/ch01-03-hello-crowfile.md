@@ -8,13 +8,15 @@ crow new hello_crow
 cd hello_crow
 ```
 
-Look at what it made — two files, and a `.gitignore` that keeps the build
-and the installed packages out of version control:
+Look at what it made — two files, an `AGENTS.md` that tells a coding agent
+to run `crow guide` before it writes any Crow, and a `.gitignore` that
+keeps the build and the installed packages out of version control:
 
 ```text
 hello_crow/
   crowfile
   main.co
+  AGENTS.md
   .gitignore
 ```
 

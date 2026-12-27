@@ -1727,7 +1727,7 @@ Each takes these options by name, any of them:
 | Option | What it sends |
 |--------|---------------|
 | `headers = map[…]` | Its headers: an `authorization`, a `content-type` naming the body's type |
-| `query = map[…]` | Pairs added to the URL, each name and value URL-encoded, as a reader's are (#### Files, URLs and S3) |
+| `query = map[…]` | Pairs added to the URL, each name and value URL-encoded, as a reader's are (Files, URLs and S3) |
 | `form = map[…]` | A form, as a browser sends one: `application/x-www-form-urlencoded`, its fields URL-encoded |
 | `files = map[field = path]` | Files with the form, as `multipart/form-data`: each file's bytes under its field, named by its file name, typed by its extension (`.csv` as `text/csv`, `.png` as `image/png`, any other as `application/octet-stream`), and the form's fields as text beside them |
 | `save = path` | Where a success's bytes go: written to the file as they came — an image, an archive — when the status is a success (2xx), the record's `body` then `''`; any other answer's body stays in `body`, saying why, and the file is not written |
@@ -4421,7 +4421,7 @@ jobs/train.co
 ```
 crow                        --- start interactive REPL
 crow file.co              --- the short form of crow run file.co
-crow new myapp              --- create new project (crowfile + main.co)
+crow new myapp              --- create new project (crowfile + main.co, an AGENTS.md naming crow guide, a .gitignore)
 crow new myapp --web        --- create web project (+ views/home.co)
 crow new myapp --ml         --- create ML project (+ jobs/train.co, lib/model.co)
 crow new myapp --db         --- create DB project (+ db/schema.co)
@@ -4443,6 +4443,8 @@ crow run -i file.co       --- run with interpreter (instant start, for exploring
 crow dev [file.co]        --- serve with the interpreter, reloading as the program's files change (sessions kept)
 crow stop                   --- stop the running app (pidfile, then project binary, then a program the interpreter serves and crow dev's watcher), each found running in this project's directory
 crow stop book              --- stop the book this project is serving
+crow guide [topic ...]      --- how to write Crow, for a coding agent, as this crow has it: the main page, or a topic's (tests, data, pages, a module's signatures …)
+crow guide --write <dir>    --- the same as a skill, its pages in <dir>/crow (.claude/skills, say)
 crow book [--port N]        --- in the crow repository: serve the Crow Book with every code block runnable in place;
                                 inside an app: derive and serve the app's own book — pages with trees and wireframes,
                                 a chapter per part, the data, the changes since the accepted baseline (--write: build only);
@@ -4458,8 +4460,8 @@ crow test --fuzz n --mistakes --- generated programs with one mistake planted in
 crow test --packages        --- in the crow repository: each package's tests, and its example.co in both modes
 crow test --fuzz [n]        --- n programs generated from a seed, each run in both modes; one they disagree on is kept (--seed s repeats a run)
 crow test --fixtures        --- the tests where the database servers and the model are not: each read and each request is what crow check --record-fixtures kept
-crow test --book            --- execute every code block of the book in both modes
-crow test --docs            --- the docs cover every compiler name, and name nothing the compiler lacks
+crow test --book            --- execute every code block of the book and of the guide in both modes
+crow test --docs            --- the docs cover every compiler name, and name nothing the compiler lacks; the guide's signatures are current and its habits refused
 crow test --bench           --- run tests/bench/ in both modes and print each section's seconds side by side (--quick: small sizes; --write: record docs/benchmarks.md)
 crow check                  --- automatic verification (uses crowfile; or: crow check file.co); records and diffs the app baseline
 crow check --accept         --- accept every baseline change at once (the loop's `a`, for a script or a deliberate sweep)

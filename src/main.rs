@@ -52,6 +52,7 @@ mod wireframe;
 mod web_target;
 mod formatter;
 mod freeze;
+mod guide;
 mod modules;
 mod value;
 
@@ -433,6 +434,18 @@ fn crow_main() {
         "book" => {
             cmd_book();
         }
+        // crow guide [topic ...]: the skill that teaches an agent to write
+        // Crow, as this binary carries it (guide.rs)
+        "guide" => match guide::run(&args[2..]) {
+            Ok(said) => {
+                // (a reader that closes the pipe early, `| head`, is no fault)
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), said.as_bytes());
+            }
+            Err(e) => {
+                eprintln!("{}", e.trim_end());
+                process::exit(1);
+            }
+        },
         // crow dev [file.co]: served by the interpreter, reloaded as its
         // files change
         "dev" => {
@@ -529,7 +542,9 @@ const USAGE: &[(&str, &str)] = &[
     ("crow fmt --fix-views", "migrate ui-building fns to view declarations"),
     ("crow book [--port N]", "the Crow Book with every block runnable (in the crow repository), or the app's own book"),
     ("crow book --write", "build the book without serving it"),
-    ("crow new myapp", "scaffold a project: a crowfile, main.co, a .gitignore"),
+    ("crow guide [topic ...]", "how to write Crow, for a coding agent: the main page, or a topic's"),
+    ("crow guide --write <dir>", "the same as a skill in dir/crow, e.g. .claude/skills"),
+    ("crow new myapp", "scaffold a project: a crowfile, main.co, an AGENTS.md, a .gitignore"),
     ("crow new myapp --web", "+ views/home.co, served from main.co"),
     ("crow new myapp --ml", "+ jobs/train.co (crow run train) and lib/model.co"),
     ("crow new myapp --db", "+ db/schema.co, the tables main.co declares on a SQLite database"),
@@ -553,8 +568,8 @@ const USAGE: &[(&str, &str)] = &[
     ("crow test --errors [--bless] [word ...]", "the wrong programs of tests/errors, held to their reviewed refusals"),
     ("crow test --packages [name ...]", "each package's tests, and its example in both modes"),
     ("crow test --modules [word ...]", "each standard module written in Crow, its own tests"),
-    ("crow test --book", "every code block of the book, in both modes"),
-    ("crow test --docs [--write]", "the docs cover every compiler name and nothing more (--write: the stdlib pages)"),
+    ("crow test --book", "every code block of the book and of the guide, in both modes"),
+    ("crow test --docs [--write]", "the docs cover every compiler name and nothing more, and the guide holds (--write: the generated pages)"),
     ("crow test --bench [--quick] [--write]", "tests/bench/ in both modes, each section's seconds side by side"),
     ("crow help", "this list (--help and -h too)"),
     ("crow -v", "the version (--version too)"),
@@ -576,8 +591,9 @@ fn usage() -> String {
 /// Execute every fenced `crow` code block in docs/book/src/*.md through both
 /// execution modes. The book can never rot: a block either runs (and the two
 /// modes must agree — and match a directly following ```text block, if any),
-/// builds (`crow,norun`), is expected to fail (`crow,error`), or is
-/// explicitly skipped (`crow,ignore`).
+/// builds (`crow,norun`; its test blocks run), is expected to fail (`crow,error`, in the words of
+/// a directly following ```text block, if any), or is explicitly skipped
+/// (`crow,ignore`). The guide's pages (guide.rs) are held the same way.
 /// Every .md page under docs/book/src, recursively (symlinks — the bound
 /// spec — excluded: its untagged fences are not book blocks).
 fn book_pages(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -608,6 +624,8 @@ fn cmd_test_book() {
     }
     let mut files = book_pages(dir);
     files.sort();
+    // the guide's own pages after the book's (skills/crow; guide.rs)
+    files.extend(guide::written().map(|page| std::path::Path::new(guide::DIR).join(page)));
 
     #[derive(PartialEq)]
     enum Mode { Run, NoRun, Error, Ignore }
@@ -731,6 +749,20 @@ fn cmd_test_book() {
             Ok(p) => p,
             Err(e) => return (false, format!("  FAIL  {} ({})\n", label, e)),
         };
+        // A block that declares test blocks must also pass `crow test`:
+        // `crow run` skips them, so this is the only place they execute.
+        // None where it declares none.
+        let tests_of = |path: &std::path::Path| -> Option<Result<(), String>> {
+            if !b.code.lines().any(|l| l.starts_with("test ") || l.starts_with("test[")) {
+                return None;
+            }
+            let (ok, out, err) = run_mode(&["test"], path);
+            if ok {
+                return Some(Ok(()));
+            }
+            let detail = out.lines().rev().find(|l| !l.trim().is_empty()).or_else(|| err.lines().last()).unwrap_or("(no output)");
+            Some(Err(detail.trim().to_string()))
+        };
         match b.mode {
             Mode::Ignore => (true, String::new()),
             Mode::Run => {
@@ -748,24 +780,24 @@ fn cmd_test_book() {
                         return (false, format!("  FAIL  {} (output != book text)\n        expected: {:?}\n        got:      {:?}\n", label, exp.trim_end(), t_out.trim_end()));
                     }
                 }
-                // A block that declares test blocks must also pass `crow test`:
-                // `crow run` skips them, so this is the only place they execute.
-                let has_tests = b.code.lines().any(|l| l.starts_with("test ") || l.starts_with("test["));
-                if has_tests {
-                    let (s_ok, s_out, s_err) = run_mode(&["test"], &path);
-                    if !s_ok {
-                        let detail = s_out.lines().rev().find(|l| !l.trim().is_empty())
-                            .or_else(|| s_err.lines().last()).unwrap_or("(no output)");
-                        return (false, format!("  FAIL  {} (test blocks)\n        {}\n", label, detail.trim()));
-                    }
-                    return (true, format!("  ok    {} (+ test blocks)\n", label));
+                match tests_of(&path) {
+                    Some(Err(detail)) => (false, format!("  FAIL  {} (test blocks)\n        {}\n", label, detail)),
+                    Some(Ok(())) => (true, format!("  ok    {} (+ test blocks)\n", label)),
+                    None => (true, format!("  ok    {}\n", label)),
                 }
-                (true, format!("  ok    {}\n", label))
             }
             Mode::NoRun => {
                 let (ok, _, err) = run_mode(&["build"], &path);
-                if ok { (true, format!("  ok    {} (build only)\n", label)) }
-                else { (false, format!("  FAIL  {} (does not build)\n        {}\n", label, err.lines().last().unwrap_or("(no stderr)"))) }
+                if !ok {
+                    return (false, format!("  FAIL  {} (does not build)\n        {}\n", label, err.lines().last().unwrap_or("(no stderr)")));
+                }
+                // (a page that serves is not run, and its tests are: they
+                // open the page without serving it)
+                match tests_of(&path) {
+                    Some(Err(detail)) => (false, format!("  FAIL  {} (test blocks)\n        {}\n", label, detail)),
+                    Some(Ok(())) => (true, format!("  ok    {} (build only, + test blocks)\n", label)),
+                    None => (true, format!("  ok    {} (build only)\n", label)),
+                }
             }
             Mode::Error => {
                 // it fails as the book says, with Crow's refusal: a lowering
@@ -776,6 +808,8 @@ fn cmd_test_book() {
                     (false, format!("  FAIL  {} (documented as an error, but builds)\n", label))
                 } else if err.contains("a bug in Crow") || err.contains("error[E") {
                     (false, format!("  FAIL  {} (fails, but as a bug in Crow)\n        {}\n", label, err.lines().find(|l| l.contains("bug in Crow") || l.contains("error[E")).unwrap_or("")))
+                } else if let Some(said) = b.expected.as_ref().filter(|said| !err.contains(said.trim_end())) {
+                    (false, format!("  FAIL  {} (refused in other words)\n        expected: {:?}\n        got:      {:?}\n", label, said.trim_end(), err.trim_end()))
                 } else {
                     (true, format!("  ok    {} (fails as documented)\n", label))
                 }
@@ -1095,12 +1129,17 @@ fn cmd_test_docs() {
         out
     };
     let mut pages: Vec<(String, String)> = Vec::new();
+    let mut signatures: Vec<(String, String)> = Vec::new();
     let mut index = String::from("# The Standard Library\n\nEvery module ships with the compiler: `use` it and its names are there in both execution modes. Each page lists the module's functions with the book examples that use them, generated from the language specification so the two cannot drift. Core builtins need no import.\n\n| Module | Import | Names | Page |\n|---|---|---|---|\n");
     let count = |t: &str| tables.iter().find(|(n, _)| *n == t).map(|(_, ns)| ns.len()).unwrap_or(0);
     let mut add = |file: &str, title: &str, import: &str, table: &str, intro: &str, ranges: Vec<(usize, usize, bool)>, exclude: Vec<(usize, usize)>| {
         if ranges.is_empty() { return; }
         index.push_str(&format!("| {} | `{}` | {} | [{}]({}.md) |\n", title, import, count(table), title, file));
         pages.push((format!("{}.md", file), render_page(title, intro, &ranges, &exclude)));
+        // the guide's page of the same lines: a signature a line (guide.rs)
+        let of: Vec<&str> = ranges.iter().flat_map(|&(a, b, _)| a..b).filter(|i| !exclude.iter().any(|&(x, y)| *i >= x && *i < y)).map(|i| lines[i]).collect();
+        let named: Vec<&str> = tables.iter().filter(|(t, _)| *t == table || table == "ui" && matches!(*t, "element" | "control")).flat_map(|(_, ns)| ns.iter().copied()).collect();
+        signatures.push((format!("reference/builtins/{}.md", file), guide::builtins_page(table, import, if table == "core" { "" } else { intro }, &of, &named)));
     };
     let one = |r: Option<(usize, usize)>| -> Vec<(usize, usize, bool)> { r.map(|(a, b)| vec![(a, b, false)]).unwrap_or_default() };
     if let Some(core) = section("## 11. Core Builtins") { add("core", "Core builtins", "(none)", "core", "Always available, no import. The tables below are the spec's, with the book pages whose verified code uses each name.", one(Some(core)), vec![]); }
@@ -1138,6 +1177,52 @@ fn cmd_test_docs() {
         } else {
             failures += 1;
             println!("  FAIL  {} is stale — run `crow test --docs --write`", path.display());
+        }
+    }
+
+    // --- The guide (skills/crow, guide.rs): its builtins' pages and its
+    // one-file form generated, its table of habits held to this crow
+    println!("docs: the guide for coding agents");
+    let skill = std::path::Path::new(guide::DIR);
+    let read_page = |file: &str| std::fs::read_to_string(skill.join(file)).unwrap_or_default();
+    for (file, _) in signatures.iter().filter(|(file, _)| !guide::signatures().any(|f| f == file)) {
+        failures += 1;
+        println!("  FAIL  crow guide carries no {} — add it to PAGES in src/guide.rs", file);
+    }
+    for file in guide::signatures().filter(|file| !signatures.iter().any(|(f, _)| f == file)) {
+        failures += 1;
+        println!("  FAIL  crow guide carries {}, and the spec has no such section", file);
+    }
+    let one_file = guide::one_file(&read_page);
+    let generated = signatures.iter().map(|(file, content)| (skill.join(file), content)).chain([(std::path::PathBuf::from(guide::ONE_FILE), &one_file)]);
+    for (path, content) in generated {
+        if write {
+            match std::fs::write(&path, content) {
+                Ok(()) => println!("  ok    wrote {}", path.display()),
+                Err(e) => {
+                    failures += 1;
+                    println!("  FAIL  could not write {}: {}", path.display(), e);
+                }
+            }
+        } else if std::fs::read_to_string(&path).unwrap_or_default() == *content {
+            println!("  ok    {} is current", path.display());
+        } else {
+            failures += 1;
+            println!("  FAIL  {} is stale — run `crow test --docs --write`", path.display());
+        }
+    }
+    let scratch = std::env::temp_dir().join(format!("crow_habits_{}", process::id()));
+    let held = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| guide::check_habits(&exe, &scratch, &read_page("SKILL.md")));
+    let _ = std::fs::remove_dir_all(&scratch);
+    match held {
+        Ok((rows, wrong)) if wrong.is_empty() => println!("  ok    {} habits are refused, and what to write instead runs", rows),
+        Ok((_, wrong)) => {
+            failures += wrong.len();
+            for w in wrong { println!("  FAIL  {}", w); }
+        }
+        Err(e) => {
+            failures += 1;
+            println!("  FAIL  {}", e);
         }
     }
 
@@ -2009,6 +2094,7 @@ fn scaffold(dir: &std::path::Path, name: &str, flavour: Flavour) -> Result<Vec<S
         ignored.push_str(&format!("{}.db\n", folder));
     }
     write(".gitignore", &ignored)?;
+    write("AGENTS.md", guide::AGENTS)?;
 
     if flavour.web {
         write("views/home.co", "--- home page\nuse ui\n\nmessage = 'welcome to crow'\n\nview render[]\n    return div[\n        h1['`message`']\n    ]\n")?;

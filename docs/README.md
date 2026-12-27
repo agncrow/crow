@@ -7,7 +7,8 @@ Start here if you are new; jump to the reference if you already write Crow.
 | Document | What it is |
 |---|---|
 | [The Crow Book](book/src/SUMMARY.md) | The tutorial, in order: install → guessing game → concepts → functions and scope → collections → parallelism → errors → modules → testing → data project → databases → web UIs → a live dashboard. Every code block is executed in both modes by `crow test --book`. |
-| [crow-for-llms.md](crow-for-llms.md) | The language on one page, written for AI assistants — paste it into a system prompt to get an accurate Crow tutor or code generator. |
+| [The skill for coding agents](../skills/crow/SKILL.md) | How to write Crow, for an agent: the loop, the language on one page, the habits Crow refuses, and pages for refusals, tests, data, pages, packages and every builtin's signature. `crow guide` prints it; `crow test --book` runs its blocks and `crow test --docs` holds its habits and signatures to the compiler. |
+| [crow-for-llms.md](crow-for-llms.md) | The skill's hand-written pages in one file, generated, for an assistant with no shell: paste it into a prompt. |
 | [usage.md](usage.md) | The toolchain guide: installing, every `crow` command, project layout, the crowfile, execution modes. |
 | [comparison.md](comparison.md) | How Crow compares with Python, Julia, Rust, Go, Elixir, and others, axis by axis. |
 

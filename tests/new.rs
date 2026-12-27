@@ -51,6 +51,8 @@ fn every_flavour_scaffolds_a_project_that_works() {
         let mut listed: Vec<String> = said.lines().filter(|l| l.starts_with("  ")).map(|l| l.trim().to_string()).collect();
         listed.sort();
         assert_eq!(written, listed, "{}: {}", name, said);
+        // an agent that opens the project is sent to the guide
+        assert!(std::fs::read_to_string(root.join("AGENTS.md")).unwrap().contains("`crow guide`"), "{}", name);
         let (web, ml, db) = (flags.contains(&"--web"), flags.contains(&"--ml"), flags.contains(&"--db"));
         // the entry runs (a page is served, so it is checked below, not run)
         if !web {

@@ -39,6 +39,7 @@ mod tests {
         "errors_corpus.rs",
         "freeze.rs",
         "fuzz.rs",
+        "guide.rs",
         "harness.rs",
         "home.rs",
         "interp_tests.rs",

@@ -75,7 +75,7 @@ source for compiled programs.
 - **[The Crow Book](https://agncrow.github.io/crow/)** ([source](docs/book/src/SUMMARY.md)) — step-by-step, from install to a live dashboard. Every code block is executed in both execution modes by CI (`crow test --book`).
 - **[Toolchain guide](docs/usage.md)** — every `crow` command, project layout, the crowfile.
 - **Run the book's examples in place** — from a checkout, `crow book` serves the book with ▶ Run / ⚙ Compile / ✓ Test / ■ Stop on every code block.
-- **Learning with an AI assistant?** Paste [`docs/crow-for-llms.md`](docs/crow-for-llms.md) into it and ask it to teach you interactively — the file is written to make any LLM an accurate Crow tutor.
+- **Working with a coding agent?** `crow guide` prints how to write Crow, for the version you have; `crow guide --write .claude/skills` puts it where an agent finds it by itself ([the skill](skills/crow/SKILL.md)). For an assistant with no shell, paste [`docs/crow-for-llms.md`](docs/crow-for-llms.md), the same pages in one file, and ask it to teach you.
 - **[Language specification](docs/language-spec.md)** — the reference, including the Design Notes explaining every deliberately rejected feature.
 - Runnable programs in [`examples/`](examples/) (indexed in its README), and the full documentation map in [`docs/README.md`](docs/README.md).
 

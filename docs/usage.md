@@ -75,6 +75,8 @@ crow run -i hello.co        # interpret (instant start)
 | `crow` | The REPL: variables and functions persist between lines, expression results print automatically. A paste of several lines runs as one cell; a block (`fn`, `view`, `test`, `if` with its `else`) ends at a blank line. The console serves no pages: a program that serves is told to run from its file (`crow run -i app.co`, or `crow dev app.co`). |
 | `crow kernel install` | Make Crow a Jupyter kernel: notebooks, JupyterLab, VS Code's notebooks and `jupyter console` then offer *Crow*. Each notebook is one REPL session; a cell's logs stream under it, its last value is its result (a frame as a table), and interrupting stops a running cell. (`crow kernel <connection file>` is the kernel itself, as Jupyter starts it.) |
 | `crow book [--port N]` | In the Crow repository: render the book with `docs/book/site.co` and serve it with every code block runnable in place: ▶ Run interprets, ⚙ Compile builds the native binary, ✓ Test runs the block's test blocks, every block is editable in place with line numbers (Tab indents, Ctrl/Cmd-Enter runs, ↺ Reset restores the book's text), ■ Stop kills a served app. A run of the unedited example reports whether its output matches the book. The runner answers only the book's own page on this machine. Default port 3008; `--write` renders without serving. Inside an app, its own book (below). |
+| `crow guide [topic …]` | How to write Crow, for a coding agent (and anyone who likes it short): the loop to follow, the language on one page, and the habits of other languages Crow refuses with what to write instead. A topic prints a further page: `refusals`, `tests`, `data`, `pages`, `packages`, or a module's name (`core`, `math`, `frame`, `db`, `web` …) for every signature it has. The pages are inside the binary, so they are those of the crow you run. |
+| `crow guide --write <dir>` | The same pages as a skill, a folder `crow` in the directory an agent reads its skills from: `crow guide --write .claude/skills` for a project, `~/.claude/skills` for every one. Run it again after an upgrade; it writes over the pages it wrote. |
 | `crow help` | Every command and flag, one line each. `crow -v` prints the version. |
 
 Every `crow` command loads a `.env` file from the current directory if one
@@ -127,9 +129,9 @@ Without `crow book`, the pages still read fine from disk and the buttons say how
 | `crow build --rs file.co` | Print the Rust the program compiles to: the IR above, printed by the Rust backend. Nothing is compiled. |
 | `crow build --types file.co` | Print every type inference settled, in the compiler's own names, each body's locals included. Nothing is compiled. |
 | `crow test --bench` | The benchmark programs in `tests/bench/` run in both modes (compiled as a release build) and each section's seconds are printed side by side; `--quick` runs small sizes, `--write` records the table in `docs/benchmarks.md` with the machine and the commit. |
-| `crow test --book` | Executes every code block in the book in both modes and compares printed output with the book's text. |
+| `crow test --book` | Executes every code block in the book and in the guide (`skills/crow`) in both modes and compares printed output with the page's text; a block marked `crow,error` must be refused, in the words of the `text` block after it where there is one. |
 | `crow test tests/layout/conformance.co` | The layout engine against a real browser: fixtures measured once in Chrome by `tests/layout/measure.py` (Playwright, developer-only) and checked in as CSV; the check itself needs no browser. Re-measure after a stylesheet or engine change. |
-| `crow test --docs [--write]` | Holds the documentation to the compiler: every builtin, module function, and element must be in the spec; every spec reference row must exist in the compiler; every module and core builtin must have a verified book example; every example file must be indexed; and the standard library's pages (`docs/book/src/stdlib/`) must be as the spec generates them — `--write` regenerates them. Runs in CI. |
+| `crow test --docs [--write]` | Holds the documentation to the compiler: every builtin, module function, and element must be in the spec; every spec reference row must exist in the compiler; every module and core builtin must have a verified book example; every example file must be indexed; and the standard library's pages (`docs/book/src/stdlib/`) must be as the spec generates them — `--write` regenerates them. The guide is held too: the pages of signatures and the one-file `docs/crow-for-llms.md` must be as they generate, and in its table of habits each left cell must be refused and each right cell must run. Runs in CI. |
 
 ### Formatting
 
@@ -144,7 +146,7 @@ Without `crow book`, the pages still read fine from disk and the buttons say how
 
 | Command | What it does |
 |---|---|
-| `crow new myapp` | Scaffold a project: `crowfile`, `main.co`, and a `.gitignore` that leaves out `crow_modules/` and `.crow_build/`. |
+| `crow new myapp` | Scaffold a project: `crowfile`, `main.co`, an `AGENTS.md` that tells a coding agent to run `crow guide` first (yours to edit or delete), and a `.gitignore` that leaves out `crow_modules/` and `.crow_build/`. |
 | `crow new myapp --web` | Adds `views/home.co`, wired into `main.co` with `page['/', home.render]`. |
 | `crow new myapp --ml` | Adds `jobs/train.co`, the job `crow run train` runs (the crowfile names it), and `lib/model.co`, the module it calls. |
 | `crow new myapp --db` | Adds `db/schema.co`, the tables the program declares — its `CREATE TABLE` statements — and has `main.co` open a SQLite database (`myapp.db`, left out of version control) and declare them on it; `crow db diff` drafts what a database lacks of them. Flags combine. |
@@ -170,6 +172,7 @@ myapp/
   migrations/           .sql files drafted by crow db diff and applied by crow db apply
   css/app.css           optional stylesheet overrides (inlined after the defaults)
   tests/                integration tests
+  AGENTS.md             for coding agents: run crow guide first, and the project's own notes
   crow.lock             the commit and the hash of each dependency as installed (commit it)
   crow_modules/         installed dependencies (crow install; not committed)
   .crow/                what crow check and the builds keep: snapshots, the app baseline, fixtures, the databases' answers (schema)

@@ -127,6 +127,16 @@ history says the rest.
 
 ### Added
 
+- `crow guide` prints how to write Crow, for a coding agent: the loop, the
+  language on one page and the habits Crow refuses, with a page a topic
+  (`crow guide tests`) and one of signatures for each module (`crow guide
+  math`), generated from the compiler's tables. The pages are in the binary,
+  so they match the crow that prints them; `crow guide --write
+  .claude/skills` puts them where an agent finds them by itself, and `crow
+  new` writes an `AGENTS.md` that names the command. They live in
+  `skills/crow`: `crow test --book` runs their blocks, and `crow test
+  --docs` holds the signatures and each row of the habits to the compiler.
+  `docs/crow-for-llms.md` is now generated from them.
 - A bound input takes `id`, `class` and `tip`, as any element does:
   `field['Name', name, id = 'f-name', class = 'ctl']`, and `select`,
   `slider`, `checkbox`, `toggle`, `radio` and `tabs` alike. They go on the
