@@ -1,0 +1,58 @@
+--- A loop left by a `return` runs its first rounds alone, however far its end
+--- is, and what it computes grows as any int does (spec, Numbers That Keep
+--- Every Digit). The compiler had ranged its variable back from the end, as if
+--- every round ran: with an end past 2^48 no int was left in the range, what
+--- the loop computed was held in 64 bits whatever it was, and both modes
+--- stopped past them, `a whole number past 64 bits where an int is held in 64
+--- bits`, or the compiled program alone did.
+fn first[a, n]
+    for i in range[1, 1000000000000000]
+        v = i * a
+        if v gt n
+            return v
+    return 0
+log[first[4611686018427387904, 9000000000000000000]]
+
+--- its answer, multiplied after it
+fn root_past[n]
+    for i in range[0, 4611686018427387904]
+        if i * i gt n
+            return i
+    return 0
+x = root_past[50000000000]
+log[x, x * x * x * x]
+fn cube_past[n]
+    for i in range[1, 1000000000000000]
+        c = i * i * i
+        if c gt n
+            return c
+    return 0
+log[cube_past[2 ^ 40], cube_past[2 ^ 50] * 1000000]
+
+--- a start that may be any int, and an end that is near
+fn below[start]
+    for i in range[start, 10]
+        v = i * 4
+        if v lt 0
+            return v
+    return 0
+far = int['-4000000000000000000']
+log[below[far], below[3]]
+
+--- a sum taken in it, and a loop in a loop
+fn summed_past[step, n]
+    total = 0
+    for i in range[0, 1000000000000000000]
+        total = total + step
+        if total gt n
+            return total
+    return 0
+log[summed_past[3000000000000000000, 20000000000000000000]]
+fn pair_past[n]
+    for i in range[1, 1000000000000000]
+        for j in range[i, 1000000000000000]
+            p = i * j * 3000000000000000000
+            if p gt n
+                return [i, j, p]
+    return [0, 0, 0]
+log[pair_past[50000000000000000000]]

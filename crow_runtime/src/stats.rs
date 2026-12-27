@@ -59,6 +59,10 @@ pub fn gammainc(a: f64, x: f64) -> f64 {
     if a > LARGE {
         return gamma_near_normal(a, off);
     }
+    // (so far above a that their quotient is no float: all of it is below)
+    if (x / a).is_infinite() {
+        return 1.0;
+    }
     // x^a e^-x / Γ(a + 1), from how far x is from a: the logarithms of its
     // parts are large and cancel
     let front = (-stirling(a) - a * log_gap(off, x / a)).exp() / (std::f64::consts::TAU * a).sqrt();
@@ -88,9 +92,16 @@ fn log_tail(t: f64) -> f64 {
     (t - t.ln_1p() - t * t / 2.0) / (t * t * t)
 }
 
-/// t - ln(1 + t), given 1 + t as well: near -1 the sum has lost it.
+/// t - ln(1 + t), given 1 + t as well: near -1 the sum has lost it, and of
+/// an infinite one the difference is a NaN.
 fn log_gap(t: f64, one_and_t: f64) -> f64 {
-    if t.abs() < 0.1 { t * t * (0.5 + t * log_tail(t)) } else { t - one_and_t.ln() }
+    if t.abs() < 0.1 {
+        t * t * (0.5 + t * log_tail(t))
+    } else if one_and_t.is_infinite() {
+        one_and_t
+    } else {
+        t - one_and_t.ln()
+    }
 }
 
 /// I_x(a, b) by DiDonato and Morris's continued fraction (TOMS 708), for x
@@ -277,6 +288,9 @@ mod tests {
     fn the_incomplete_functions_at_their_edges() {
         assert_eq!((gammainc(0.0, 0.5), gammainc(2.0, f64::INFINITY), gammainc(f64::INFINITY, 2.0), gammainc(0.0, 0.0)), (1.0, 1.0, 0.0, 0.0));
         assert_eq!((gammainc(1e9, 1.0), gammainc(1e9, 1e12), betainc(0.4, 1e9, 1e9), betainc(0.6, 1e9, 1e9)), (0.0, 1.0, 0.0, 1.0));
+        // (a quotient past the largest float had made each a NaN)
+        assert_eq!((gammainc(0.5, 1e308), gammainc(1e-10, 1e300), gammainc(1e-320, 1e-10), betainc(0.5, 1e-310, 1.0)), (1.0, 1.0, 1.0, 1.0));
+        assert!(betainc(0.5, 1.0, 1e-310) < 1e-300);
         for none in [gammainc(-1.0, 2.0), gammainc(f64::NAN, 2.0), gammainc(2.0, f64::NAN), betainc(0.5, 0.0, 1.0), betainc(0.5, 1.0, -1.0), betainc(f64::NAN, 1.0, 1.0), betainc(0.5, f64::INFINITY, 1.0)] {
             assert!(none.is_nan(), "{none}");
         }

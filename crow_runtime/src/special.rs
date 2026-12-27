@@ -48,8 +48,9 @@ fn bessel_scalar(x: f64, n: i64) -> f64 {
 }
 
 /// n choose k: of whole numbers, their quotient of products worked out
-/// exactly and rounded once; between them the gamma function's; 0 where k
-/// lies outside 0 to n.
+/// exactly and rounded once; between them the gamma function's, or for a
+/// whole k the product as it stands (the difference of the logarithms of
+/// large numbers keeps few digits); 0 where k lies outside 0 to n.
 fn choose_scalar(n: f64, k: f64) -> f64 {
     if n.is_nan() || k.is_nan() {
         return f64::NAN;
@@ -58,6 +59,9 @@ fn choose_scalar(n: f64, k: f64) -> f64 {
         return 0.0;
     }
     let whole = |x: f64| if x.fract() == 0.0 { Int::of_float(x).ok().map(|n| n.big()) } else { None };
+    if n.fract() != 0.0 && k.fract() == 0.0 && k < 515.0 {
+        return (1..=k as u32).fold(1.0, |c, i| c * ((n - k + f64::from(i)) / f64::from(i)));
+    }
     let (Some(top), Some(k)) = (whole(n), whole(k)) else {
         return (lgamma_scalar(n + 1.0) - lgamma_scalar(k + 1.0) - lgamma_scalar(n - k + 1.0)).exp();
     };
@@ -258,6 +262,8 @@ mod tests {
         for (n, k, want) in [(5.5, 2.0, 12.375), (5.5, 1.5, 9.0234375), (1000.5, 2.0, 499999.875), (300.25, 100.0, 4.600665959222923e81)] {
             assert!((c(n, k) / want - 1.0).abs() < 1e-11, "{n} choose {k} is {}, not {want}", c(n, k));
         }
+        // (of a large n that is not whole, the logarithms had kept three digits)
+        assert_eq!((c(1e12 + 0.5, 1.0), c(1e9 + 0.5, 2.0), c(5.5, 0.0), c(0.5, 0.0)), (1e12 + 0.5, 5e17, 1.0, 1.0));
         assert!(c(f64::NAN, 1.0).is_nan());
     }
 

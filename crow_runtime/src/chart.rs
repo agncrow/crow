@@ -147,6 +147,8 @@ pub fn time_ticks(t0: f64, t1: f64, tz: &str, target: usize) -> Result<Vec<(f64,
         return Ok(vec![]);
     }
     let (start, end) = (t0.floor() as i64, t1.ceil() as i64);
+    // (the whole seconds about them may lie outside the drawing)
+    let within = |t: i64| (t0..=t1).contains(&(t as f64));
     let rough = ((t1 - t0) as i64 / target as i64).max(1);
     let mut out = Vec::new();
     if let Some(&step) = TIME_STEPS.iter().find(|&&s| s >= rough) {
@@ -163,7 +165,7 @@ pub fn time_ticks(t0: f64, t1: f64, tz: &str, target: usize) -> Result<Vec<(f64,
             // wall-clock time; the instant is still real — label what the zone
             // actually shows for it.
             let at = local_datetime(t, &zone)?;
-            if (start..=end).contains(&t) {
+            if within(t) {
                 out.push((t as f64, at.format(if step < 60 { "%H:%M:%S" } else { "%H:%M" }).to_string()));
             }
             t += step;
@@ -188,10 +190,16 @@ pub fn time_ticks(t0: f64, t1: f64, tz: &str, target: usize) -> Result<Vec<(f64,
             Some(_) => i32::try_from(next + 1).ok().and_then(NaiveDate::from_num_days_from_ce_opt),
             None => i32::try_from(next.div_euclid(12)).ok().and_then(|y| NaiveDate::from_ymd_opt(y, next.rem_euclid(12) as u32 + 1, 1)),
         };
-        let midnight = date.and_then(|d| (0..24).find_map(|h| zone.from_local_datetime(&d.and_hms_opt(h, 0, 0)?).earliest()));
-        let Some(at) = midnight.filter(|at| at.timestamp() <= end) else { return Ok(out) };
-        if at.timestamp() >= start {
-            out.push((at.timestamp() as f64, at.format(label).to_string()));
+        let Some(date) = date else { return Ok(out) };
+        // (none on a day the zone's calendar skipped, as Samoa's 30 December
+        // 2011: the axis had ended there)
+        if let Some(at) = (0..24).find_map(|h| zone.from_local_datetime(&date.and_hms_opt(h, 0, 0)?).earliest()) {
+            if at.timestamp() > end {
+                return Ok(out);
+            }
+            if within(at.timestamp()) {
+                out.push((at.timestamp() as f64, at.format(label).to_string()));
+            }
         }
         next += days.copied().unwrap_or(months);
     }
@@ -383,12 +391,17 @@ mod tests {
         let first = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap().and_utc().timestamp() as f64;
         let santiago = time_ticks(first("2026-09-04 04:00"), first("2026-09-09 03:00"), "America/Santiago", 6).unwrap();
         assert_eq!(santiago.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["09-04", "09-05", "09-06", "09-07", "09-08", "09-09"]);
+        // (Samoa went over the date line, and had no December 30th in 2011)
+        let samoa = time_ticks(1325030400.0, 1325548800.0, "Pacific/Apia", 6).unwrap();
+        assert_eq!(samoa.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["12-28", "12-29", "12-31", "01-01", "01-02", "01-03"]);
         // from a second to the end of the calendar, a few labels, never twice
+        // and none outside the drawing
         for span in [1.0, 5.0, 90.0, 4e3, 5e4, 1e5, 6e5, 9e5, 3e6, 1e7, 4e7, 2e8, 2e9, 6e10, 2e12] {
             for t0 in [0.0, 1.79e9, 1.79e9 + 0.5] {
                 let shown = time_ticks(t0, t0 + span, "America/New_York", 6).unwrap();
                 assert!(shown.len() <= 8 && (span < 90.0 || shown.len() >= 2), "{} s from {}: {:?}", span, t0, shown);
                 assert!(shown.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 != w[1].1), "{} s from {}: {:?}", span, t0, shown);
+                assert!(shown.iter().all(|(t, _)| (t0..=t0 + span).contains(t)), "{} s from {}: {:?}", span, t0, shown);
             }
         }
     }

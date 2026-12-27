@@ -854,7 +854,13 @@ impl Walk {
     /// times, nor holds a list that long. A range bounded by that alone (a
     /// bound parsed from text, which grows) rests on ROUNDS: `soft` is
     /// marked on the place its items go to.
-    fn range_items(&mut self, args: &[Expr], to: &Place) -> Iv {
+    ///
+    /// They are fewer than COUNT from its end too, where all of them are
+    /// made. A loop that is `left_early` runs its first rounds alone, however
+    /// far its end is: `for i in range[1, 10 ^ 15]`, left at the first `i`
+    /// that will do, had had no range at all, so that what it computed was
+    /// held in 64 bits whatever it was, and stopped past them (parity 659).
+    fn range_items(&mut self, args: &[Expr], to: &Place, left_early: bool) -> Iv {
         let ivs: Vec<Iv> = args.iter().map(|a| self.iv_of(a)).collect();
         // (a range's forms by their count: to a bound, from one to another,
         // and by a step)
@@ -862,7 +868,11 @@ impl Walk {
             [n] => (Iv::new(0, (n.hi - 1).max(0)), Iv::new(0, COUNT - 1)),
             [a, b] => {
                 let r = Iv::new(a.lo, (b.hi - 1).max(a.lo));
-                (r, Iv::new(a.lo.max(b.lo.saturating_sub(COUNT)), (b.hi - 1).min(a.hi.saturating_add(COUNT)).max(a.lo)))
+                // (nor does one run to an end that is further than that
+                // from every start it has)
+                let least = b.lo.saturating_sub(COUNT);
+                let lo = if left_early || a.hi < least { a.lo } else { a.lo.max(least) };
+                (r, Iv::new(lo, (b.hi - 1).min(a.hi.saturating_add(COUNT)).max(a.lo)))
             }
             [a, b, _] => (a.join(*b), Iv::I64),
             _ => (Iv::I64, Iv::I64),
@@ -909,7 +919,7 @@ impl Walk {
             Expr::Call { target: Target::Row(row), args, .. } => match row.props.contains(&crate::table::Prop::Range) {
                 // the items of a range lie between its bounds
                 true => {
-                    let r = self.range_items(args, &items);
+                    let r = self.range_items(args, &items, false);
                     self.widen_base(&items, r);
                 }
                 // a list the row makes of the lists it is given (push, concat,
@@ -1465,7 +1475,7 @@ impl Walk {
                 let item = crate::type_infer::TypeContext::loop_item(iter.ty_ref().cloned().unwrap_or(Ty::Unknown));
                 self.types.insert((self.fun.clone(), var.clone()), item);
                 let place = self.local(var);
-                let (r, rounds) = self.walked(iter, &place);
+                let (r, rounds) = self.walked(iter, body, &place);
                 // a sum in a loop no other loop holds is bounded by its rounds
                 let outermost = self.loops.is_empty();
                 let fresh = std::mem::take(&mut self.pending_fresh);
@@ -1503,13 +1513,14 @@ impl Walk {
     /// Code, Euclid–Mullin sequence — another's within 2^53, as its index
     /// reads them. A column's cells are any 64-bit ints: the variable had had
     /// no range there either; parity 632.)
-    fn walked(&mut self, iter: &Expr, place: &Place) -> (Option<Iv>, u32) {
+    fn walked(&mut self, iter: &Expr, body: &Block, place: &Place) -> (Option<Iv>, u32) {
         if let Expr::Call { target: Target::Row(row), args, .. } = iter
             && row.props.contains(&crate::table::Prop::Range)
         {
-            let r = self.range_items(args, place);
+            let r = self.range_items(args, place, left_early(body));
             self.widen_base(place, r);
-            return (Some(r), r.sub(r).count_bits() + 1);
+            // (never more of them than COUNT, whatever its start may be)
+            return (Some(r), (r.sub(r).count_bits() + 1).min(ROUNDS + 1));
         }
         let item = crate::type_infer::TypeContext::loop_item(iter.ty());
         if holds_ints(Some(&item)) {
@@ -2048,7 +2059,7 @@ impl Walk {
         // an item of a list, and the field's sum stopped compiled; parity 632)
         self.types.insert((self.fun.clone(), var.clone()), crate::type_infer::TypeContext::loop_item(iter.ty()));
         let place = self.local(var);
-        let (r, _) = self.walked(iter, &place);
+        let (r, _) = self.walked(iter, body, &place);
         let mut assigned = assigned_in(body);
         assigned.insert(var.clone());
         for v in &assigned {
@@ -2440,6 +2451,14 @@ fn assigned_in(b: &Block) -> std::collections::HashSet<String> {
         _ => {}
     });
     out
+}
+
+/// Whether a loop may be left before its last round: by a `return`, or by a
+/// failure handed to the caller.
+fn left_early(body: &Block) -> bool {
+    let mut left = false;
+    crate::ir::visit_stmts(body, &mut |s| left |= matches!(s, Stmt::Return(_) | Stmt::Propagate { .. }));
+    left
 }
 
 /// Whether an expression's range is read from the local `v`'s own: an
