@@ -158,6 +158,26 @@ fn crow_dev_reloads_a_program_as_its_file_changes() {
     let heard = read_until(&mut ws, "\"panel\"");
     assert!(heard.iter().any(|w| w.contains(&format!("bad stopped [{}]: cannot convert", id))), "the panel hears why, beside the id: {:?}", heard);
     until("the stop in the server's log", || log().contains(&format!("crow live: bad stopped [{}]: cannot convert", id)));
+    // the kept file of the tab's session is its owner's alone, and a copy of
+    // the tab, which brings the tab's token and its own page's, leaves it
+    // there: it had deleted it, and the first tab started over at a reload
+    let kept = dir.join(".crow/sessions").join(format!("{}.json", tab));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let page = get(port, "/");
+    let token: String = page.split("pageToken = '").nth(1).unwrap_or("").chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let brings = format!("t={}&p={}", tab, token);
+    let copy = std::thread::spawn(move || read_until(&mut open_socket(port, &brings), "\"session\""));
+    while !copy.is_finished() {
+        // (the first tab, open, answers that it is there)
+        let _ = ws.read();
+    }
+    let said = copy.join().unwrap();
+    assert!(said.iter().any(|w| w.contains("\"session\"")) && !said.iter().any(|w| w.contains("first 1")), "a copy has a session of its own: {:?}", said);
+    assert!(kept.exists(), "the first tab's session is kept: {}", log());
     drop(ws);
     std::fs::write(dir.join("app.co"), program("second")).unwrap();
     until("the change reloading it", || get(port, "/").contains("<p>second 0</p>"));

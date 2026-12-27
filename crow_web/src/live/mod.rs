@@ -231,7 +231,7 @@ fn next_version() -> u64 {
 /// when the handler commits, in program order; dropped when it stops.
 #[derive(Clone)]
 enum Held {
-    Notice(String, f64),
+    Notice(String),
     Later(String, fn(&mut CrowLiveState)),
     /// sign_in[record] (Some) or sign_out[] (None)
     Sign(Option<std::collections::BTreeMap<String, String>>),
@@ -261,7 +261,7 @@ fn under_test() -> bool {
 impl std::fmt::Debug for Held {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Held::Notice(t, _) => write!(f, "notice {:?}", t),
+            Held::Notice(t) => write!(f, "notice {:?}", t),
             Held::Later(n, _) => write!(f, "later {}", n),
             Held::Sign(r) => write!(f, "sign {}", if r.is_some() { "in" } else { "out" }),
             Held::Download(n, b) => write!(f, "download {} ({} bytes)", n, b.len()),
@@ -641,7 +641,8 @@ fn same_key(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 
 /// Whether a write may have touched the rows whose `column` is `value`.
 fn touches(keys: &crow_runtime::sql::WriteKeys, column: &str, value: &serde_json::Value) -> bool {
-    if !keys.exact || keys.changed.iter().any(|c| c == column) {
+    // (`SET Board = 3` sets the column `board`)
+    if !keys.exact || keys.changed.iter().any(|c| c.eq_ignore_ascii_case(column)) {
         return true;
     }
     let mut said = false;
@@ -901,16 +902,17 @@ fn keep_session(token: &str, state: &CrowLiveState) {
 /// find — atomically, in a directory that ignores itself in version control.
 fn keep_session_in(dir: &std::path::Path, token: &str, state: &CrowLiveState) {
     let Some(path) = kept_path(dir, token) else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
+    // (its owner's alone, the directory too: the file holds the reader, and
+    // its name is the token that resumes the session)
+    let tmp = format!("{}.tmp", token);
+    let kept = signin::write_private_in(dir, &tmp, &serde_json::to_string(&state.facts_map()).unwrap_or_default());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(&ignore, "*\n");
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, serde_json::to_string(&state.facts_map()).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if kept.is_ok() {
+        let _ = std::fs::rename(dir.join(tmp), &path);
     }
 }
 
@@ -922,25 +924,25 @@ fn forget_kept(token: &str) {
 
 /// A page is open: its kept session waits ten minutes from now, whether its
 /// facts moved a minute ago or this morning. Once a minute, for the program,
-/// the files no tab came back for go too.
-fn keep_open(token: &str) {
+/// the files no tab came back for go too. Answers whether its file was there.
+fn keep_open(token: &str) -> bool {
     static SWEPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let dir = std::path::Path::new(KEPT_DIR);
-    keep_open_in(dir, token);
+    let there = keep_open_in(dir, token);
     let mut swept = crow_runtime::lock(&SWEPT);
     if swept.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(60)) {
         *swept = Some(std::time::Instant::now());
         sweep_kept_in(dir);
     }
+    there
 }
 
-fn keep_open_in(dir: &std::path::Path, token: &str) {
-    if let Some(path) = kept_path(dir, token) {
-        let _ = std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-    }
+fn keep_open_in(dir: &std::path::Path, token: &str) -> bool {
+    kept_path(dir, token).is_some_and(|path| std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(std::time::SystemTime::now())).is_ok())
 }
 
-/// (twice the wait: no open page's file is that old)
+/// (twice the wait: no open page's file is that old, unless the machine
+/// slept, and that page writes its file again)
 fn sweep_kept_in(dir: &std::path::Path) {
     for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
@@ -954,6 +956,11 @@ fn sweep_kept_in(dir: &std::path::Path) {
 fn same_shape(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value as V;
     matches!((a, b), (V::Null, V::Null) | (V::Bool(_), V::Bool(_)) | (V::Number(_), V::Number(_)) | (V::String(_), V::String(_)) | (V::Array(_), V::Array(_)) | (V::Object(_), V::Object(_)))
+}
+
+/// A whole number, as a number or as the text of its digits.
+fn whole(v: &serde_json::Value) -> bool {
+    crow_runtime::int::Int::of_json(v).is_some()
 }
 
 /// A session a restarted program kept for a tab that comes back with its
@@ -978,9 +985,10 @@ fn kept_session_in(dir: &std::path::Path, token: &str, init: &CrowLiveState) -> 
     let facts: HashMap<String, serde_json::Value> = serde_json::from_str(&body?).ok()?;
     let mut state = start_session(init);
     for (key, value) in facts {
-        match init.get(&key) {
-            Some(declared) if same_shape(&declared, &value) => state.set(&key, value),
-            _ => eprintln!("crow live: a kept session's fact '{}' changed since it was kept; it starts from its declared value", key),
+        // (a whole number past 64 bits is the text of its digits)
+        let fits = init.get(&key).is_some_and(|declared| same_shape(&declared, &value) || (whole(&declared) && whole(&value)));
+        if !fits || !state.set_held(&key, value) {
+            eprintln!("crow live: a kept session's fact '{}' changed since it was kept; it starts from its declared value", key);
         }
     }
     Some(state)
@@ -1040,12 +1048,13 @@ pub fn coerce_field_value(current: Option<&serde_json::Value>, val: &str) -> Opt
     let t = val.trim();
     let number = || t.parse::<f64>().ok().filter(|f| f.is_finite());
     match current {
-        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => t
-            .parse::<i64>()
-            .ok()
+        // (digits past 64 bits as they are: a variable that grows takes them,
+        // one that does not refuses them)
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => match crow_runtime::int::Int::parse(t) {
+            Some(whole) => Some(whole.to_json_value()),
             // (an int's range ends just below 2^63)
-            .or_else(|| number().filter(|f| (-(2f64.powi(63))..2f64.powi(63)).contains(f)).map(|f| f as i64))
-            .map(Value::from),
+            None => number().filter(|f| (-(2f64.powi(63))..2f64.powi(63)).contains(f)).map(|f| Value::from(f as i64)),
+        },
         Some(Value::Number(_)) => number().map(|f| serde_json::json!(f)),
         Some(Value::Bool(_)) => match t {
             "true" | "on" | "1" | "yes" => Some(Value::Bool(true)),
@@ -1567,6 +1576,8 @@ struct Attached {
     wanted: std::sync::atomic::AtomicU8,
     /// how often the session was kept from another socket: its tab answered
     kept: std::sync::atomic::AtomicU64,
+    /// its page has answered this socket, so it has the token it brought
+    heard: std::sync::atomic::AtomicBool,
 }
 
 /// The page's loop runs, its socket open.
@@ -1613,10 +1624,17 @@ impl Drop for Holding {
 /// says the socket is gone, and so does one the page takes nothing of while
 /// another socket asks for the session.
 async fn tell(socket: &mut axum::extract::ws::WebSocket, gone: &mut bool, held: &Attached, msg: &serde_json::Value) {
+    if !*gone {
+        hand(socket, gone, held, axum::extract::ws::Message::Text(msg.to_string().into())).await;
+    }
+}
+
+/// `tell`, of a frame of any kind.
+async fn hand(socket: &mut axum::extract::ws::WebSocket, gone: &mut bool, held: &Attached, frame: axum::extract::ws::Message) {
     if *gone {
         return;
     }
-    let send = futures_util::SinkExt::send(socket, axum::extract::ws::Message::Text(msg.to_string().into()));
+    let send = futures_util::SinkExt::send(socket, frame);
     *gone = tokio::select! {
         sent = send => sent.is_err(),
         _ = async {
@@ -1640,9 +1658,6 @@ impl PendingSessions {
     const MAX: usize = 1000;
     /// How long a tab asked whether it is still there has to answer.
     const SILENCE: std::time::Duration = std::time::Duration::from_secs(2);
-    /// A socket that closed this soon, its page having said nothing, may not
-    /// have brought the page its new token.
-    const UNSURE: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// A page's session, rendered and waiting for its socket.
     fn park(&self, session: Parked) -> String {
@@ -1663,6 +1678,11 @@ impl PendingSessions {
             }
         }
         parked.insert(token, session);
+    }
+
+    /// Whether a socket of this program has the session the token names.
+    fn holds(&self, token: &str) -> bool {
+        crow_runtime::lock(&self.held).contains_key(token)
     }
 
     /// Take a waiting session by its token — once: a token is good once.
@@ -1687,8 +1707,9 @@ impl PendingSessions {
     async fn returned(self: &std::sync::Arc<Self>, token: &str) -> Option<(Parked, Holding)> {
         use std::sync::atomic::Ordering::SeqCst;
         let by = std::time::Instant::now() + Self::WAIT;
-        let mut kept: Option<u64> = None;
-        let mut open_since: Option<std::time::Instant> = None;
+        // the socket that has it, how often it had kept it as this one began
+        // to ask, and since when it is seen open with its token known
+        let mut asked: Option<(std::sync::Arc<Attached>, u64, Option<std::time::Instant>)> = None;
         loop {
             let (held, earlier) = {
                 let mut holding = Holding::new(self);
@@ -1703,7 +1724,12 @@ impl PendingSessions {
             };
             let now = std::time::Instant::now();
             let (stage, times) = (held.stage.load(SeqCst), held.kept.load(SeqCst));
-            if *kept.get_or_insert(times) != times || (now >= by && stage != CLOSED) {
+            // (the tab's next socket may have it by now, and is asked anew)
+            if !asked.as_ref().is_some_and(|(of, _, _)| std::sync::Arc::ptr_eq(of, &held)) {
+                asked = Some((held.clone(), times, None));
+            }
+            let Some((_, kept, open_since)) = asked.as_mut() else { return None };
+            if *kept != times || (now >= by && stage != CLOSED) {
                 return None;
             }
             match stage {
@@ -1713,11 +1739,16 @@ impl PendingSessions {
                     held.wanted.store(if earlier { BY_EARLIER } else { BY_TOKEN }, SeqCst);
                     held.asked.notify_one();
                 }
-                OPEN if !earlier => held.asked.notify_one(),
-                // its tab was given another token since: this is a copy's,
-                // unless the socket closed and its loop has yet to see it
-                OPEN if now.duration_since(*open_since.get_or_insert(now)) > std::time::Duration::from_millis(200) => return None,
-                _ => {}
+                // its tab has another token since, and has shown so: this is a
+                // copy's, unless the socket closed and its loop has yet to see it
+                OPEN if earlier && held.heard.load(SeqCst) => {
+                    if now.duration_since(*open_since.get_or_insert(now)) > std::time::Duration::from_millis(200) {
+                        return None;
+                    }
+                }
+                // (a socket whose page is still being sent is asked too: the
+                // tab had waited a minute for one lost while it was)
+                _ => held.asked.notify_one(),
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -1817,18 +1848,11 @@ async fn ask_source(source: &DataSource) -> Result<serde_json::Value, String> {
 /// what it did not answer stops the session where it arrives, with the
 /// column, what it holds, what the program reads and the read that asked:
 /// the reason in the log, the stop told to the reader, the same in both
-/// modes. Answers whether new data landed.
-fn arrive(state: &mut CrowLiveState, source: &DataSource, got: Result<serde_json::Value, String>, dev_events: &mut Vec<String>) -> bool {
+/// modes.
+fn arrive(state: &mut CrowLiveState, source: &DataSource, got: Result<serde_json::Value, String>, dev_events: &mut Vec<String>) {
     match got {
-        Ok(rows) => {
-            state.set(&source.key, rows);
-            true
-        }
-        Err(why) => {
-            let stopped = state.stopped_by(&source.key, &why);
-            log_stop(&stopped, dev_events);
-            false
-        }
+        Ok(rows) => state.set(&source.key, rows),
+        Err(why) => log_stop(&state.stopped_by(&source.key, &why), dev_events),
     }
 }
 
@@ -1847,13 +1871,36 @@ fn parse_event(text: &str) -> (String, Option<String>, Option<u64>) {
     }
 }
 
+/// The most a page may leave waiting behind its handler at work: what a
+/// client sent meanwhile was kept without bound.
+const MOST_WAITING: usize = 16 << 20;
+
+/// What a page is refused, in the log: a socket's first hundred, so that one
+/// client that sends on and on does not fill the disk.
+fn log_refused(so_far: &mut usize, words: impl FnOnce() -> String) {
+    const LOGGED: usize = 100;
+    *so_far += 1;
+    if *so_far <= LOGGED {
+        eprintln!("crow live: {}", words());
+    } else if *so_far == LOGGED + 1 {
+        eprintln!("crow live: what else this page is refused is not logged");
+    }
+}
+
+/// What a client sent, as the log shows it: on one line, and its start
+/// alone (an event's name can hold lines of its own, and 4 MB).
+fn sent_text(t: &str) -> String {
+    let start: String = t.chars().take(80).flat_map(char::escape_debug).collect();
+    if t.chars().nth(80).is_some() { format!("{}…", start) } else { start }
+}
+
 /// A bound input's value, kept in the variable's shape: a tiny transaction
 /// of its own.
 fn apply_field(state: &mut CrowLiveState, event: &str, value: Option<&str>) -> bool {
     let Some(key) = event.strip_prefix("__field:").or_else(|| event.strip_prefix("__select:")) else { return false };
     // the reader is the runtime's, whatever a page offers
     if key == READER || key.starts_with("__") {
-        eprintln!("crow live: refused '{}' — no input writes it", event);
+        eprintln!("crow live: refused '{}' — no input writes it", sent_text(event));
         return true;
     }
     if let Some(val) = value {
@@ -1882,13 +1929,13 @@ impl Stopped {
         Stopped { reason, id: crate::core::response::failure_id() }
     }
 
-    /// What the reader is told: that it stopped, that nothing changed, and
+    /// What the reader is told: that it stopped, that nothing changed — or
+    /// that nobody knows, where the database never answered the commit — and
     /// the id the log has its reason under.
     pub fn told(&self) -> String {
-        match stop_parts(&self.reason).0 {
-            Some(who) => format!("{} stopped, and nothing changed — {}{}", who, crate::core::response::LOG_HAS_WHY, self.id),
-            None => format!("it stopped, and nothing changed — {}{}", crate::core::response::LOG_HAS_WHY, self.id),
-        }
+        let (who, why) = stop_parts(&self.reason);
+        let left = if why.starts_with(crow_runtime::txn::COMMIT_UNANSWERED) { "whether its writes landed is not known" } else { "nothing changed" };
+        format!("{} stopped, and {} — {}{}", who.unwrap_or("it"), left, crate::core::response::LOG_HAS_WHY, self.id)
     }
 
     /// The server's log line, a failed route's form: `apply stopped
@@ -2035,7 +2082,7 @@ where
 {
     let (event, value, seq) = parse_event(text);
     if !offered.iter().any(|o| o.allows(&event, value.as_deref())) {
-        eprintln!("crow live: refused '{}' — the page did not offer it", event);
+        eprintln!("crow live: refused '{}' — the page did not offer it", sent_text(&event));
         return (false, seq);
     }
     let (event, value) = if apply_field(state, &event, value.as_deref()) {
@@ -2193,7 +2240,9 @@ impl CrowLiveState {
         }
         for effect in copy.held {
             match effect {
-                Held::Notice(text, at) => self.notice = Some((text, at)),
+                // (with the moment it lands: work of over four seconds had
+                // its notice faded before it was drawn)
+                Held::Notice(text) => self.notice = Some((text, crow_runtime::moments::now())),
                 Held::Later(name, f) => {
                     self.spawn_later(&name, f);
                 }
@@ -2473,11 +2522,10 @@ impl CrowLiveState {
 
     /// `notice[text]`: tell the reader, when the handler commits.
     pub fn notice(&mut self, text: String) {
-        let at = crow_runtime::moments::now();
         if self.copy {
-            self.held.push(Held::Notice(text, at));
+            self.held.push(Held::Notice(text));
         } else {
-            self.notice = Some((text, at));
+            self.notice = Some((text, crow_runtime::moments::now()));
         }
     }
 
@@ -3094,10 +3142,10 @@ impl CrowLiveState {
             if let Some(stopped) = &stopped {
                 eprintln!("crow live: {}", stopped.logged());
             }
-            if let Some(tx) = &tx {
-                let _ = tx.send(LaterDone { ran: Some((Box::new(ran), stopped)), ..LaterDone::default() });
-            }
-            for (n, g) in scheduled {
+            // (a page that is gone takes nothing, and what the run scheduled is
+            // not begun: two that schedule each other had run for ever)
+            let landed = tx.as_ref().is_none_or(|tx| tx.send(LaterDone { ran: Some((Box::new(ran), stopped)), ..LaterDone::default() }).is_ok());
+            for (n, g) in scheduled.into_iter().filter(|_| landed) {
                 next.iter().for_each(|from| from.start_later(&n, g));
             }
             let (Some(tx), Some(k)) = (tx, guard.0.take()) else { return };
@@ -3139,10 +3187,17 @@ impl CrowLiveState {
     /// handler that rewrites a fact to the same value costs nothing
     /// downstream. A value the fact cannot hold changes nothing.
     pub fn set(&mut self, key: &str, value: serde_json::Value) {
+        self.set_held(key, value);
+    }
+
+    /// `set`, answering whether the fact holds a value of this kind.
+    fn set_held(&mut self, key: &str, value: serde_json::Value) -> bool {
         let changed = self.facts.get_json(key).as_ref() != Some(&value);
-        if self.facts.set_json(key, value) && changed {
+        let holds = self.facts.set_json(key, value);
+        if holds && changed {
             self.versions.insert(key.to_string(), next_version());
         }
+        holds
     }
 
     /// A fact the program wrote in place moved: its version bumps, as
@@ -4185,7 +4240,7 @@ impl Address {
         for (name, fact) in &self.path {
             if let Some(text) = path.get(name) {
                 match coerce_field_value(state.get(fact).as_ref(), text) {
-                    Some(v) => state.set(fact, v),
+                    Some(v) => fits &= state.set_held(fact, v),
                     None => fits = false,
                 }
             }
@@ -4694,7 +4749,6 @@ where
                         // Otherwise — a reconnect, a restarted server — a fresh
                         // session, whose render is sent at once: the page never
                         // keeps showing what the server no longer holds.
-                        let opened = std::time::Instant::now();
                         let back = match tab_token.as_deref() {
                             Some(t) => p2.returned(t).await,
                             None => None,
@@ -4709,13 +4763,16 @@ where
                             // a session its tab comes back to is sent its
                             // render: the tab shows an old one
                             Some((c, holding)) => {
-                                if let Some(t) = tab_token.as_deref() {
+                                // (only the tab's own makes its kept copy stale:
+                                // one the page's token brought is a copy's, and
+                                // the kept one another open tab's)
+                                if let Some(t) = tab_token.as_deref().filter(|_| came_back) {
                                     forget_kept(t);
                                 }
                                 (c, holding)
                             }
                             None => {
-                                let kept = tab_token.as_deref().and_then(|t| kept_session(t, &s2));
+                                let kept = tab_token.as_deref().filter(|t| !p2.holds(t)).and_then(|t| kept_session(t, &s2));
                                 let fresh = kept.is_none();
                                 let mut state = match kept {
                                     Some(state) => state,
@@ -4878,6 +4935,9 @@ where
                         if let Some((_, seq, _)) = running.as_mut() {
                             *seq = None;
                         }
+                        // the bytes the queue holds, and the refusals logged
+                        let mut waiting: usize = queue.iter().map(String::len).sum();
+                        let mut refused = 0;
                         // the next render goes as the whole page (the page asked)
                         let mut whole_page = false;
                         let mut acks: Vec<u64> = Vec::new();
@@ -4902,8 +4962,13 @@ where
                         // the page has said something, so it has its token
                         let mut heard = false;
                         // the tab may still have the token it came with: this
-                        // socket brought it a new one and closed at once
-                        let unsure = |heard: bool| came_back && !heard && opened.elapsed() < PendingSessions::UNSURE;
+                        // socket was to bring it a new one, and the page has
+                        // answered nothing — a browser answers the ping sent
+                        // behind the token by itself
+                        let unsure = |heard: bool| came_back && !heard;
+                        if came_back {
+                            hand(&mut socket, &mut gone, &holding.held, Message::Ping(Vec::new().into())).await;
+                        }
                         // by when its tab answers, asked whether it is there
                         let mut silent_by: Option<tokio::time::Instant> = None;
                         let answers = |m: &Message| matches!(m, Message::Pong(_));
@@ -4968,12 +5033,24 @@ where
                             match action {
                                 LiveAction::Message(Message::Text(text)) => {
                                     heard = true;
+                                    holding.held.heard.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let mut taken = text.len();
                                     let mut texts = vec![text.to_string()];
                                     // Input that queued while the last render ran is
                                     // taken now: a slider drag is a burst of events.
                                     loop {
+                                        // (a client that sends on and on: its socket
+                                        // closes, and its tab comes back by another)
+                                        if waiting + taken > MOST_WAITING {
+                                            eprintln!("crow live: a page left more than {} waiting behind its handler, and its socket is closed", files::describe_size(MOST_WAITING as u64));
+                                            gone = true;
+                                            break;
+                                        }
                                         match futures_util::FutureExt::now_or_never(futures_util::StreamExt::next(&mut socket)) {
-                                            Some(Some(Ok(Message::Text(more)))) => texts.push(more.to_string()),
+                                            Some(Some(Ok(Message::Text(more)))) => {
+                                                taken += more.len();
+                                                texts.push(more.to_string());
+                                            }
                                             // (closed: what came before it is done)
                                             Some(Some(Err(_))) | Some(None) => {
                                                 gone = true;
@@ -4998,6 +5075,7 @@ where
                                             acks.extend(seq);
                                             continue;
                                         }
+                                        waiting += text.len();
                                         queue.push_back(text);
                                     }
                                 }
@@ -5034,7 +5112,10 @@ where
                                         }
                                     }
                                     if let Some((i, got)) = got {
-                                        render = arrive(&mut state, &polled[i], got, &mut dev_events);
+                                        // (a source that failed is told to the
+                                        // reader now, not at the next render)
+                                        arrive(&mut state, &polled[i], got, &mut dev_events);
+                                        render = true;
                                     }
                                 }
                                 LiveAction::LaterDelta(done) => {
@@ -5046,7 +5127,12 @@ where
                                     render = true;
                                     tick = true;
                                 }
-                                LiveAction::KeepTick => keep_open(&resume),
+                                // (its file may be gone: swept as the machine woke)
+                                LiveAction::KeepTick => {
+                                    if !keep_open(&resume) {
+                                        keep_session(&resume, &state);
+                                    }
+                                }
                                 LiveAction::Wake => {
                                     // a recompute landed, another session wrote a
                                     // table this page reads, or a sign-in ended
@@ -5070,6 +5156,10 @@ where
                                 }
                                 _ => {}
                             }
+                            if answered {
+                                heard = true;
+                                holding.held.heard.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
                             if answered && silent_by.take().is_some() {
                                 holding.held.kept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }
@@ -5079,9 +5169,10 @@ where
                             // once; a click starts its handler, which holds the queue
                             while running.is_none() {
                                 let Some(text) = queue.pop_front() else { break };
+                                waiting -= text.len();
                                 let (event, value, seq) = parse_event(&text);
                                 if ![&offers, &offers_before].iter().any(|o| o.allows(&event, value.as_deref())) {
-                                    eprintln!("crow live: refused '{}' — the page did not offer it", event);
+                                    log_refused(&mut refused, || format!("refused '{}' — the page did not offer it", sent_text(&event)));
                                     acks.extend(seq);
                                     continue;
                                 }
@@ -5095,7 +5186,7 @@ where
                                         Some(h) if [&offers, &offers_before].iter().any(|o| o.allows_then(&event, &h)) => (h, None),
                                         then => {
                                             if let Some(h) = then {
-                                                eprintln!("crow live: refused '{}' after '{}' — the page did not offer it", h, event);
+                                                log_refused(&mut refused, || format!("refused '{}' after '{}' — the page did not offer it", sent_text(&h), sent_text(&event)));
                                             }
                                             acks.extend(seq);
                                             render = true;
@@ -5128,7 +5219,7 @@ where
                                         if let Some((field, name, kind, size)) = value.as_deref().and_then(|v| serde_json::from_str::<(String, String, String, u64)>(v).ok()) {
                                             let key = field.strip_prefix("__field:").unwrap_or(&field).to_string();
                                             if key == READER || key.starts_with("__") {
-                                                eprintln!("crow live: refused an upload into '{}' — no input writes it", key);
+                                                log_refused(&mut refused, || format!("refused an upload into '{}' — no input writes it", sent_text(&key)));
                                             } else if size > files::upload_limit() {
                                                 state.notice(format!("{} is {} — files up to {}", name, files::describe_size(size), files::describe_size(files::upload_limit())));
                                             } else if let Some(tx) = state.later_tx.clone() {
@@ -5510,13 +5601,15 @@ where
 
         // each as axum matches it: a `:name` segment is `{name}`
         let axum_path = |p: &str| crate::core::path::to_axum(p);
-        axum::Router::new()
-            .route(&axum_path(page_path), page_route)
-            .route(&axum_path(&ws_path), ws_route)
-            .route(&axum_path(&format!("/_sign{}", page_path)), sign_route)
-            .route(&axum_path(&format!("/_download{}", page_path)), download_route)
-            .route(&axum_path(&format!("/_upload{}", page_path)), upload_route)
-            .route(&axum_path(&widget_path), widget_route)
+        crate::server::page_router(page_path, || {
+            axum::Router::new()
+                .route(&axum_path(page_path), page_route)
+                .route(&axum_path(&ws_path), ws_route)
+                .route(&axum_path(&format!("/_sign{}", page_path)), sign_route)
+                .route(&axum_path(&format!("/_download{}", page_path)), download_route)
+                .route(&axum_path(&format!("/_upload{}", page_path)), upload_route)
+                .route(&axum_path(&widget_path), widget_route)
+        })
     }
 }
 
@@ -5944,6 +6037,42 @@ mod tests {
             let told = run(&mut state, name, f);
             assert!(told.starts_with(&format!("{} stopped, and nothing changed", name)), "{}", told);
             assert_eq!(state.get_i64("n", -1), 1, "{} landed nothing", name);
+        }
+    }
+
+    /// Work that schedules other work ends with its page: two functions that
+    /// schedule each other had run for as long as the program did.
+    #[test]
+    fn scheduled_work_ends_with_its_page() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        fn tick(s: &mut CrowLiveState) {
+            RUNS.fetch_add(1, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.spawn_later("tock", tock);
+        }
+        fn tock(s: &mut CrowLiveState) {
+            RUNS.fetch_add(1, SeqCst);
+            s.spawn_later("tick", tick);
+        }
+        let mut state = CrowLiveState::new();
+        state.session_id = next_session_id();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<LaterDone>();
+        state.later_tx = Some(tx);
+        assert!(state.spawn_later("tick", tick));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while RUNS.load(SeqCst) < 6 {
+            assert!(std::time::Instant::now() < deadline, "each goes on while its page is there");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(rx);
+        loop {
+            let ran = RUNS.load(SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if RUNS.load(SeqCst) == ran {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "they go on for nobody");
         }
     }
 
@@ -6386,6 +6515,15 @@ mod tests {
             let (html, next) = hello(&mut back);
             assert!(html.contains("n=1"), "the session came back: {}", html);
             assert_ne!(next, token, "every connect replaces the token");
+            // (a page that has its new token says so — a browser answers the
+            // server's ping by itself; one that says nothing may have been
+            // lost before the token came)
+            back.send(M::Text(r#"{"event":"__resync","seq":1}"#.into())).unwrap();
+            loop {
+                if let Ok(M::Text(t)) = back.read() {
+                    if t.contains("n=1") { break; }
+                }
+            }
             // the old token resumes nothing: a fresh session
             let mut stale = open(&format!("?t={}", token));
             let (fresh, _) = hello(&mut stale);
@@ -6494,6 +6632,10 @@ mod tests {
             for _ in 0..2 {
                 drop(tungstenite::connect(format!("ws://127.0.0.1:{}/_ws/?t={}", port, token)).unwrap());
             }
+            let lost = Tab::open(port, &format!("?t={}", token));
+            assert!(lost.html.contains("n=2 slow=1"), "{}", lost.html);
+            // lost again before its page had the new token: it says nothing,
+            // and the tab comes with the token it came with before
             let tab = Tab::open(port, &format!("?t={}", token));
             assert!(tab.html.contains("n=2 slow=1"), "{}", tab.html);
             // a connection lost without a word: it is open here, and says nothing
@@ -6509,15 +6651,49 @@ mod tests {
             assert!(copy.html.contains("n=0 slow=0"), "{}", copy.html);
             back.send(r#"{"event":"inc","seq":1}"#);
             back.until(|m| m.to_string().contains("n=3"));
-            drop(tab);
+            drop((lost, tab));
         })
         .await
         .unwrap();
     }
 
+    /// What waits behind a handler at work has a bound: what a client sent
+    /// meanwhile had all been kept, 120 MB of it, and written to the log
+    /// after. Its socket closes, and its tab finds the session by another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_that_sends_on_and_on_is_let_go() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, away_router()).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let mut tab = Tab::open(port, "");
+            tab.send(r#"{"event":"inc","seq":1}"#);
+            tab.until(|m| m["ack"] == 1);
+            tab.send(r#"{"event":"slow","seq":2}"#);
+            let much = serde_json::json!({ "event": "x".repeat(1 << 20) }).to_string();
+            let taken = (0..200).take_while(|_| tab.ws.send(tungstenite::Message::Text(much.clone().into())).is_ok()).count();
+            assert!(taken < 200, "the server kept all of it");
+            let back = Tab::open(port, &format!("?t={}", tab.token));
+            assert!(back.html.contains("n=1 slow=1"), "{}", back.html);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// What a client sent is logged on one line, and its start alone: an
+    /// event's name had forged a line of the log's own.
+    #[test]
+    fn what_a_client_sent_is_logged_on_one_line() {
+        assert_eq!(sent_text("inc"), "inc");
+        assert_eq!(sent_text("x\ncrow live: more stopped"), "x\\ncrow live: more stopped");
+        let long = sent_text(&"é".repeat(5000));
+        assert!(long.chars().count() == 81 && long.ends_with('…'), "{}", long);
+    }
+
     /// A server of rows on a port of its own, its answers by path: `/slow`
-    /// after two seconds, `/refused` a 500 whose body reads as rows, any
-    /// other its count of asks. Answers its address and the asks so far.
+    /// after two seconds, `/refused` a 500 whose body reads as rows (as
+    /// `/breaks` is from its third ask on), any other its count of asks.
+    /// Answers its address and the asks so far.
     fn rows_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6540,7 +6716,7 @@ mod tests {
                     if path == "/slow" {
                         std::thread::sleep(std::time::Duration::from_secs(2));
                     }
-                    let status = if path == "/refused" { "500 Internal Server Error" } else { "200 OK" };
+                    let status = if path == "/refused" || (path == "/breaks" && n > 2) { "500 Internal Server Error" } else { "200 OK" };
                     let body = format!("[{{\"n\": {}}}]", n);
                     let _ = write!(s, "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", status, body.len(), body);
                 });
@@ -6619,6 +6795,24 @@ mod tests {
         assert!(ask_source(&source("/rows")).await.is_ok());
         let why = ask_source(&source("/refused")).await.unwrap_err();
         assert!(why.ends_with("/refused: the server answered 500 Internal Server Error"), "{}", why);
+    }
+
+    /// A polled source that starts to fail is told to the reader as it does:
+    /// the log alone had it, and the page went on showing the old rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_source_that_starts_to_fail_is_told() {
+        let (at, _) = rows_server();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = sourced_router(move |s| s.register_poll("got", &format!("{}/breaks", at), 1, Vec::new()));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let mut tab = Tab::open(port, "");
+            assert!(!tab.html.contains("stopped"), "{}", tab.html);
+            tab.until(|m| m.to_string().contains("got stopped, and nothing changed"));
+        })
+        .await
+        .unwrap();
     }
 
     /// page[…, init = f]: a session starting on the page runs f once,
@@ -7888,9 +8082,15 @@ mod tests {
                 CrowVNode::raw(&html.split("<div id=\"crow-root\">").nth(1).and_then(|r| r.rsplit_once("</div>\n<script>").map(|(a, _)| a.to_string())).unwrap_or_default()).as_built()
             };
             // the next message that answers event `seq` (or the session's token)
+            // (a tab that came back is asked whether it is there by a ping,
+            // which a browser answers by itself)
             let answer = |ws: &mut Ws, seq: u64, page: &mut CrowVNode| -> String {
                 loop {
-                    let Ok(M::Text(t)) = ws.read() else { panic!("no answer to {}", seq) };
+                    let t = match ws.read() {
+                        Ok(M::Text(t)) => t,
+                        Ok(M::Ping(_)) => continue,
+                        other => panic!("no answer to {}: {:?}", seq, other),
+                    };
                     let m: serde_json::Value = serde_json::from_str(&t).unwrap();
                     match m["type"].as_str().unwrap_or("") {
                         "values" => page.apply(&values_changes(&m["set"]).unwrap()).unwrap(),
@@ -8820,7 +9020,7 @@ mod tests {
         let w = crow_runtime::sql::WriteKeys { table: "t".into(), known: vec![("board".into(), serde_json::json!(2))], changed: vec!["stars".into()], exact: true };
         assert!(touches(&w, "board", &serde_json::json!(2)) && touches(&w, "board", &serde_json::json!("2")));
         assert!(!touches(&w, "board", &serde_json::json!(3)));
-        assert!(touches(&w, "stars", &serde_json::json!(5)), "a column it sets moves rows");
+        assert!(touches(&w, "stars", &serde_json::json!(5)) && touches(&w, "Stars", &serde_json::json!(5)), "a column it sets moves rows, in any case");
         assert!(touches(&w, "owner", &serde_json::json!("ada")), "a column it says nothing of");
         let whole = crow_runtime::sql::WriteKeys { exact: false, ..w };
         assert!(touches(&whole, "board", &serde_json::json!(3)));
@@ -9185,6 +9385,25 @@ mod tests {
         assert_eq!(s.commit(copy).map(|s| s.reason), Some("helper stopped: line 3: map has no key 'x'".to_string()));
     }
 
+    /// A notice is from when it lands: work of five seconds had its notice
+    /// faded before it was drawn, its moment the one the event began at.
+    #[test]
+    fn a_notice_is_from_when_it_lands() {
+        let mut s = start_session(&CrowLiveState::new());
+        let mut copy = s.working_copy();
+        crow_runtime::moments::at(1000.0, || copy.notice("saved".to_string()));
+        assert_eq!(crow_runtime::moments::at(1005.0, || s.commit(copy)), None);
+        assert_eq!(s.notice_record(), ("saved".to_string(), 1005.0));
+    }
+
+    /// A commit the database never answered may have landed: the reader had
+    /// been told that nothing changed.
+    #[test]
+    fn a_commit_nobody_answered_is_not_told_as_undone() {
+        let stopped = Stopped::new(format!("pay stopped: {} (the connection was lost)", crow_runtime::txn::COMMIT_UNANSWERED));
+        assert_eq!(stopped.told(), format!("pay stopped, and whether its writes landed is not known — the server's log has why, as {}", stopped.id));
+    }
+
     /// mail[…] whose answer the handler does not use is sent when the
     /// handler commits and never when it stops; one whose answer it uses is
     /// sent when asked, stop or not
@@ -9267,13 +9486,24 @@ mod tests {
         before.set("day", serde_json::json!("2026-09-04"));
         before.set("speed", serde_json::json!(10.0));
         before.set("mode", serde_json::json!("replay"));
+        // (past 64 bits, a whole number is the text of its digits)
+        before.set("grown", serde_json::json!("1208925819614629174706176"));
         keep_session_in(&dir, "abc123", &before);
         assert!(dir.join(".gitignore").exists(), "the directory ignores itself");
+        // its owner's alone: any account on the machine had read who was
+        // signed in, and the token that resumes the session
+        #[cfg(unix)]
+        for (path, mode) in [(dir.clone(), 0o700), (dir.join("abc123.json"), 0o600)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode, "{}", path.display());
+        }
         // the program changed: speed is now text, mode is gone
         let mut init = CrowLiveState::new();
         init.set("day", serde_json::json!(""));
         init.set("speed", serde_json::json!("1x"));
+        init.set("grown", serde_json::json!(1u64 << 40));
         let back = kept_session_in(&dir, "abc123", &init).expect("the tab's session was kept");
+        assert_eq!(back.get("grown"), Some(serde_json::json!("1208925819614629174706176")), "a number that grew comes back");
         assert_eq!(back.get_str("day", ""), "2026-09-04", "a fact that still fits comes back");
         assert_eq!(back.get_str("speed", ""), "1x", "a fact whose shape changed starts from its declared value");
         assert!(back.get("mode").is_none(), "a fact the program no longer declares stays behind");
@@ -9298,9 +9528,10 @@ mod tests {
         for file in [".gitignore", "abc1.json", "abc2.json"] {
             std::fs::File::options().append(true).open(dir.join(file)).and_then(|f| f.set_modified(an_hour_ago)).unwrap();
         }
-        keep_open_in(&dir, "abc1");
+        assert!(keep_open_in(&dir, "abc1"));
         sweep_kept_in(&dir);
         assert!(!dir.join("abc2.json").exists(), "no tab came back for it");
+        assert!(!keep_open_in(&dir, "abc2"), "an open page whose file went is told so, and writes it again");
         assert!(dir.join(".gitignore").exists());
         let back = kept_session_in(&dir, "abc1", &state).expect("the open page's session was kept");
         assert_eq!(back.get_i64("n", 0), 7);
@@ -9320,7 +9551,10 @@ mod tests {
             assert_eq!(coerce_field_value(Some(&json!(1.5)), text), None, "{}", text);
             assert_eq!(coerce_field_value(Some(&json!(0)), text), None, "{}", text);
         }
-        assert_eq!(coerce_field_value(Some(&json!(0)), "9223372036854775808"), None);
+        // (digits past 64 bits as they are: a variable that does not grow
+        // refuses them, its fact's store answering false)
+        assert_eq!(coerce_field_value(Some(&json!(0)), "9223372036854775808"), Some(json!(9223372036854775808u64)));
+        assert_eq!(coerce_field_value(Some(&json!(0)), "-9223372036854775809"), Some(json!("-9223372036854775809")));
         assert_eq!(coerce_field_value(Some(&json!(0)), "-9223372036854775808"), Some(json!(i64::MIN)));
         assert_eq!(coerce_field_value(Some(&json!(0)), "1e3"), Some(json!(1000)));
         assert_eq!(coerce_field_value(Some(&json!(false)), "on"), Some(json!(true)));

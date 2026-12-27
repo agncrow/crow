@@ -1,0 +1,23 @@
+--- What a reader types lands only where its variable can hold it, the same
+--- in both modes. Interpreted, a price's field cleared had made the price a
+--- text, and the page was an error from then on, a reload included; a whole
+--- number past 64 bits typed into one that grows had become the largest of
+--- 64 bits. A query's value its variable cannot hold is passed over.
+use web, ui
+
+price = decimal['4.10']
+qty = 3
+grown = 2 ^ 40
+
+fn double[]
+    grown = grown * grown
+
+view ticket[]
+    return stack[
+        field['Price', price], field['Qty', qty], field['Grown', grown],
+        p['price `price` qty `qty` grown `grown`'], button['Double', click = double]
+    ]
+
+page['/', ticket, url = ['qty']]
+page['/at/:price', ticket]
+serve[3678]

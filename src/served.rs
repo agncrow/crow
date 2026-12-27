@@ -11,8 +11,60 @@ use std::sync::Arc;
 
 use crate::ir_interp::IrInterp;
 use crate::value::*;
-use crow_web::live::{CrowLiveState, CrowLiveView, Values};
+pub(crate) use crow_web::live::{CrowLiveState, CrowLiveView, Facts, JsonFacts, Stopped, Values};
 use crow_web::view::tree::{self, Node};
+
+/// A session's facts as the interpreter keeps them: each a JSON value of the
+/// kind the program gives the fact. One it cannot hold changes nothing, as
+/// the compiled program's own store has it: a price's field cleared had made
+/// the price a text, and every render after it failed.
+#[derive(Clone)]
+struct TypedFacts {
+    json: JsonFacts,
+    types: Arc<HashMap<String, crate::ir::Ty>>,
+}
+
+impl TypedFacts {
+    fn holds(&self, name: &str, j: &serde_json::Value) -> bool {
+        use crate::ir::Ty;
+        match self.types.get(name) {
+            _ if j.is_null() => true,
+            Some(Ty::Int) => j.is_i64(),
+            Some(Ty::Big) => crow_runtime::int::Int::of_json(j).is_some(),
+            Some(Ty::Decimal) => serde_json::from_value::<crow_runtime::decimal::Dec>(j.clone()).is_ok(),
+            Some(Ty::Fraction) => serde_json::from_value::<crow_runtime::fraction::Frac>(j.clone()).is_ok(),
+            Some(Ty::Moment) => serde_json::from_value::<crow_runtime::moments::Moment>(j.clone()).is_ok(),
+            _ => true,
+        }
+    }
+}
+
+impl Facts for TypedFacts {
+    fn box_clone(&self) -> Box<dyn Facts> {
+        Box::new(self.clone())
+    }
+    fn get_json(&self, name: &str) -> Option<serde_json::Value> {
+        self.json.get_json(name)
+    }
+    fn set_json(&mut self, name: &str, value: serde_json::Value) -> bool {
+        self.holds(name, &value) && self.json.set_json(name, value)
+    }
+    fn has(&self, name: &str) -> bool {
+        self.json.has(name)
+    }
+    fn names(&self) -> Vec<String> {
+        self.json.names()
+    }
+    fn copy_fact(&mut self, from: &dyn Facts, name: &str) {
+        self.json.copy_fact(from, name);
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
 
 /// Whether a fact is data a session holds, rather than a resource every
 /// session shares (a database handle, a mailer) or a function: resources stay the
@@ -286,6 +338,10 @@ fn handle_event(t: &Arc<IrInterp>, state: &mut CrowLiveState, event: &str, value
     if let Some((text, _)) = it.session_notice.get(&0).cloned().filter(|n| Some(n) != before_notice.as_ref()) {
         state.notice(text);
     }
+    // (what it scheduled and stopped is told as a handler's stop is)
+    for stop in std::mem::take(&mut it.later_stops) {
+        eprintln!("crow live: {}", stop.logged());
+    }
     // the files the handler handed the reader go with its commit
     for (name, bytes) in it.session_downloads.remove(&0).unwrap_or_default() {
         state.download(&name, bytes);
@@ -516,6 +572,7 @@ pub fn serve(template: IrInterp) -> Result<(), String> {
     let port = int_of(serve_args.first()).max(0) as u16;
 
     let mut initial = CrowLiveState::new();
+    initial.install_facts(Box::new(TypedFacts { json: JsonFacts::default(), types: Arc::new(template.fact_types.clone()) }));
     for name in &template.fact_names {
         if let Some(v) = template.var(name).filter(|v| is_data(v)) {
             initial.set(name, fact_to_json(v));

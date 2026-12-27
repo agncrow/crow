@@ -40,9 +40,13 @@ fn write_private(name: &str, body: &str) -> Result<(), String> {
     write_private_in(std::path::Path::new(KEYS_DIR), name, body)
 }
 
-fn write_private_in(dir: &std::path::Path, name: &str, body: &str) -> Result<(), String> {
+/// The same, in any directory: one that ignores itself in version control.
+pub(super) fn write_private_in(dir: &std::path::Path, name: &str, body: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-    let _ = std::fs::write(dir.join(".gitignore"), "*\n");
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        let _ = std::fs::write(ignore, "*\n");
+    }
     let path = dir.join(name);
     // created owner-only: written first and narrowed after, another user
     // on the machine could have read it in between

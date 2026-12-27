@@ -213,7 +213,8 @@ async fn answer(c: &Control, op: &str, body: serde_json::Value) -> Result<serde_
                     copy
                 })
             })?;
-            let stopped = s.state.commit(copy);
+            // (at the event's moment, which a test's clock holds)
+            let stopped = crow_runtime::moments::at(moment, || s.state.commit(copy));
             s.settle();
             s.state.next_tick();
             // the click's value is the reason, as a test reads it; the page

@@ -128,12 +128,7 @@ impl CrowApp {
     /// axum cannot match, an address already answered (each had ended the
     /// program with a panic in Rust's words, or axum's).
     fn with_route(&self, path: &str, method: &str, handler: CrowHandler, per_minute: u64) -> Result<Router, String> {
-        if !path.starts_with('/') {
-            return Err(format!("a path starts with '/': write '/{}'", path));
-        }
-        if let Some(seg) = path.split('/').find(|seg| seg.starts_with('*')) {
-            return Err(format!("'{}' matches nothing: a path takes one segment at a time, by name — ':{}'", seg, seg.trim_start_matches('*')));
-        }
+        path_served(path)?;
         let limit = (per_minute > 0).then(|| super::limit::Limit::new(per_minute));
         let h = make_axum_handler(handler, limit);
         let method_router = match method.to_uppercase().as_str() {
@@ -213,7 +208,8 @@ impl CrowApp {
         };
         // every page drawn too, at `/_drawn<path>` (one-view-design.md 3.2)
         #[cfg(feature = "live")]
-        let router = router.merge(crate::live::drawn::router());
+        let router = crow_runtime::stops::guarded(|| router.merge(crate::live::drawn::router()))
+            .unwrap_or_else(|why| refuse(&format!("a route at an address the runtime answers: {}", path_as_written(&why))));
         set_base_url(&addr);
         println!("crow server listening on http://{}", addr);
         tokio::spawn(stop_on_signal());
@@ -296,6 +292,29 @@ fn refuse(what: &str) -> ! {
     crow_runtime::display::flush_output();
     eprintln!("error: cannot serve {}", what);
     std::process::exit(1);
+}
+
+/// Why a route's or a page's path cannot be served, in Crow's words.
+fn path_served(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!("a path starts with '/': write '/{}'", path));
+    }
+    if let Some(seg) = path.split('/').find(|seg| seg.starts_with('*')) {
+        return Err(format!("'{}' matches nothing: a path takes one segment at a time, by name — ':{}'", seg, seg.trim_start_matches('*')));
+    }
+    Ok(())
+}
+
+/// A page's router, or the end of a program whose page cannot be served.
+#[cfg(feature = "live")]
+pub(crate) fn page_router(path: &str, routes: impl FnOnce() -> Router) -> Router {
+    page_routes(path, routes).unwrap_or_else(|why| refuse(&format!("the page {}: {}", path, why)))
+}
+
+#[cfg(feature = "live")]
+fn page_routes(path: &str, routes: impl FnOnce() -> Router) -> Result<Router, String> {
+    path_served(path)?;
+    crow_runtime::stops::guarded(routes).map_err(|why| path_as_written(&why))
 }
 
 /// axum's words for a path it refuses, its `{id}` as Crow writes it: `:id`.
@@ -528,6 +547,21 @@ mod tests {
         assert!(why("/u/:name", "POST").contains("previously registered route: /u/:id"), "{}", why("/u/:name", "POST"));
         assert_eq!(why("/u/:id", "post"), "");
         assert_eq!(why("/u/:id/more", "GET"), "");
+    }
+
+    /// A page's own path is refused in Crow's words, as a route's is: the
+    /// program had ended with a panic in axum's.
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_page_that_cannot_be_served_says_why() {
+        let why = |path: &'static str| {
+            let page = || Router::new().route(&crow_path_to_axum(path), axum::routing::get(|| async { "a page" }));
+            page_routes(path, page).err().unwrap_or_default()
+        };
+        assert_eq!(why("card"), "a path starts with '/': write '/card'");
+        assert_eq!(why("/f/*rest"), "'*rest' matches nothing: a path takes one segment at a time, by name — ':rest'");
+        assert!(!why("/a/{x").is_empty() && !why("/a/{x").contains('{'), "{}", why("/a/{x"));
+        assert_eq!(why("/card/:id"), "");
     }
 
     /// A client that leaves while the handler runs takes its upload with it

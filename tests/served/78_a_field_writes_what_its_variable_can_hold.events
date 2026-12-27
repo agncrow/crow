@@ -1,0 +1,11 @@
+[{"open": "/"}, {"expect": "price 4.10 qty 3 grown 1099511627776"},
+ {"event": "__field:price", "value": ""}, {"expect": "price 4.10 qty 3"},
+ {"event": "__field:price", "value": "abc"}, {"expect": "price 4.10 qty 3"},
+ {"event": "__field:price", "value": "4.25"}, {"expect": "price 4.25 qty 3"},
+ {"event": "__field:qty", "value": "9223372036854775808"}, {"expect": "price 4.25 qty 3"},
+ {"event": "__field:qty", "value": "72.9"}, {"expect": "price 4.25 qty 72"},
+ {"event": "__field:grown", "value": "-9223372036854775809"}, {"expect": "grown -9223372036854775809"},
+ {"event": "__field:grown", "value": "abc"}, {"expect": "grown -9223372036854775809"},
+ {"event": "__field:grown", "value": "123456789012345678901234567890"}, {"expect": "grown 123456789012345678901234567890"},
+ {"open": "/at/5.5"}, {"expect": "price 5.5 qty 3"},
+ {"open": "/?qty=abc"}, {"expect": "price 4.10 qty 3"}]

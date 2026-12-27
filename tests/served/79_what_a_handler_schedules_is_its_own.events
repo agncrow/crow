@@ -1,0 +1,6 @@
+[{"open": "/"}, {"expect": "nobody: 0"},
+ {"event": "go_stops"}, {"expect": "nobody: 10"}, {"expect": "stops stopped, and nothing changed"},
+ {"event": "log_in"}, {"expect": "ada: 11"},
+ {"open": "/"}, {"expect": "ada: 0"},
+ {"event": "log_out"}, {"expect": "nobody: 1"},
+ {"open": "/"}, {"expect": "nobody: 0"}]

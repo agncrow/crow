@@ -1,0 +1,3 @@
+[{"get": "/at/abc"}, {"expect": "404 Not Found"}, {"expect": "no page at /at/abc"},
+ {"get": "/of/2.x"}, {"expect": "404 Not Found"}, {"expect": "no page at /of/2.x"},
+ {"get": "/elsewhere"}, {"expect": "404 Not Found"}]

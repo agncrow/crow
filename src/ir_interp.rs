@@ -221,6 +221,9 @@ pub struct IrInterp {
     pub(crate) serve_config: Option<Vec<CrowValue>>,
     /// Why the last transaction stopped, when it did.
     pub(crate) last_stop: Option<String>,
+    /// The stops of what a served page's handler scheduled, each a
+    /// transaction of its own: what the handler wrote stays.
+    pub(crate) later_stops: Vec<crate::served::Stopped>,
     /// A collecting loop's body handed the function its value (a return, an
     /// error handed back from a condition): what the function returns.
     returning: Option<CrowValue>,
@@ -631,6 +634,7 @@ impl IrInterp {
             web: false,
             serve_config: None,
             last_stop: None,
+            later_stops: Vec::new(),
             returning: None,
             harness_toast: true,
         }
@@ -3988,10 +3992,27 @@ impl IrInterp {
                             self.session_sign = Some(strings);
                         }
                         HeldEffect::Later(f, rest) => {
-                            // a scheduled function is a transaction of its own
+                            // a scheduled function is a transaction of its own:
+                            // its stop is not the handler's, and the sign-in
+                            // or sign-out the handler made stays made
                             if let Value::Fn(fv) = &f.value {
                                 let fname = fv.name.clone();
-                                let _ = self.transaction(&fname, rest)?;
+                                let sign = self.session_sign.take();
+                                let ran = self.transaction(&fname, rest);
+                                if self.session_sign.is_none() {
+                                    self.session_sign = sign;
+                                }
+                                let why = match ran {
+                                    // (a test's click fails with it)
+                                    Err(e) if self.active_session.is_some() => return Err(e),
+                                    Err(e) => Some(format!("{} stopped: {}", fname, e)),
+                                    Ok(_) => self.last_stop.take(),
+                                };
+                                if let Some(why) = why {
+                                    let stop = crate::served::Stopped::new(why);
+                                    self.session_notice.insert(id, (stop.told(), crow_runtime::moments::now()));
+                                    self.later_stops.push(stop);
+                                }
                             }
                         }
                     }

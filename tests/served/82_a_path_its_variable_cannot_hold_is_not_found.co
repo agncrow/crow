@@ -1,0 +1,15 @@
+--- A page's path that its variable cannot hold is no page, in both modes:
+--- `/at/abc` had opened the page interpreted, its price the text `abc` from
+--- then on.
+use web, ui
+
+price = decimal['4.10']
+qty = 3
+
+view ticket[]
+    return p['price `price` qty `qty`']
+
+page['/', ticket]
+page['/at/:price', ticket]
+page['/of/:qty', ticket]
+serve[3682]

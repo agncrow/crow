@@ -1,0 +1,43 @@
+--- What a handler schedules is a transaction of its own: one that stops
+--- leaves the handler's own writes, and a reader the handler signed in or
+--- out stays so. (Interpreted, the stop had taken the handler's writes with
+--- it, and a sign-out followed by any schedule had signed nobody out.)
+use web, ui
+
+count = 0
+
+fn stops[]
+    n = int['no number']
+    count = count + n
+
+fn adds[]
+    count = count + 1
+
+fn go_stops[]
+    count = count + 10
+    later[stops]
+
+fn log_in[]
+    sign_in[map[name = 'ada']]
+    later[adds]
+
+fn log_out[]
+    sign_out[]
+    later[adds]
+
+derive who
+    if 'name' in reader
+        return reader.name
+    return 'nobody'
+
+view render[]
+    return stack[
+        p['`who`: `count`'],
+        p['said: `notice.text`'],
+        button['Stop', click = go_stops],
+        button['In', click = log_in],
+        button['Out', click = log_out]
+    ]
+
+page['/', render]
+serve[3679]
