@@ -131,6 +131,10 @@ impl Column {
     }
 }
 
+/// What a frame says of itself: `f.columns` is its columns' names, whatever
+/// they are.
+pub const PROPERTIES: [&str; 3] = ["shape", "columns", "dtypes"];
+
 /// A column-oriented data frame. Two frames are equal when their column
 /// names, cells and missing cells are.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -554,13 +558,63 @@ pub fn load_csv(path: &str) -> Result<CrowFrame, String> {
 /// A CSV file's text as its lines are read: without the mark of its
 /// encoding (Excel writes one, and it had been part of the first column's
 /// name), and with `\n` for the bare `\r` an old Mac ended a line with,
-/// where the file has no other line break.
+/// where the file's first line ends in one. (A break in a cell's quotes ends
+/// no line: such a file with a `\n` in a cell had been read as one line.)
 pub(crate) fn csv_text(content: &str) -> std::borrow::Cow<'_, str> {
     let text = content.strip_prefix('\u{feff}').unwrap_or(content);
-    if text.contains('\r') && !text.contains('\n') {
-        std::borrow::Cow::Owned(text.replace('\r', "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
+    let bytes = text.as_bytes();
+    let bare = |i: usize| bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n');
+    if memchr::memchr(b'\r', bytes).is_none() || !line_breaks(text).next().is_some_and(bare) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for i in line_breaks(text) {
+        out.push_str(&text[from..i]);
+        out.push('\n');
+        from = i + 1;
+    }
+    out.push_str(&text[from..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Where each `\r` and `\n` of a CSV text stands that is in no cell's
+/// quotes, a quote opening a cell as `row_end` reads one.
+fn line_breaks(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let (mut at, mut blank) = (0, true);
+    std::iter::from_fn(move || {
+        while let Some(c) = text[at..].chars().next() {
+            let i = at;
+            at += c.len_utf8();
+            match c {
+                '\r' | '\n' => {
+                    blank = true;
+                    return Some(i);
+                }
+                '"' if blank => match closing_quote(text.as_bytes(), i) {
+                    Some(q) => {
+                        blank = text[i + 1..q].trim().is_empty();
+                        at = q + 1;
+                    }
+                    None => blank = false,
+                },
+                c => blank = c == ',' || (blank && c.is_whitespace()),
+            }
+        }
+        None
+    })
+}
+
+/// Where the quote stands that closes the one at `open`: the first after it
+/// that is not written twice, which is a quote of the cell's text.
+fn closing_quote(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut from = open + 1;
+    loop {
+        let q = from + memchr::memchr(b'"', &bytes[from..])?;
+        if bytes.get(q + 1) != Some(&b'"') {
+            return Some(q);
+        }
+        from = q + 2;
     }
 }
 
@@ -705,15 +759,7 @@ fn row_end(body: &str, start: usize, end: usize) -> Result<usize, usize> {
     while at < end {
         let c = body[at..].chars().next().unwrap_or('\n');
         if c == '"' && blank {
-            let mut from = at + 1;
-            let close = loop {
-                match memchr::memchr(b'"', &bytes[from..]).map(|k| from + k) {
-                    None => return Err(end),
-                    // (written twice, it is a quote of the cell's text)
-                    Some(q) if bytes.get(q + 1) == Some(&b'"') => from = q + 2,
-                    Some(q) => break q,
-                }
-            };
+            let Some(close) = closing_quote(bytes, at) else { return Err(end) };
             blank = body[at + 1..close].trim().is_empty();
             at = close + 1;
             if close > end {
@@ -2102,15 +2148,19 @@ impl Kahan {
 /// another for those taken off; a count of the negatives, so a sum of
 /// nothing negative is never below 0; and a count of the equal cells in a
 /// row, so a window whose cells are all one value answers that value
-/// exactly (the compensated total could be off by a bit). A NaN is no cell
-/// to add, as in a group (one had made every later window a NaN), and an
-/// infinite one is counted beside the total, which could not take it off
-/// again; a window of no cells is a NaN.
+/// exactly (the compensated total could be off by a bit). Beside it the
+/// same total exactly, for the windows pandas's has lost (`held`). A NaN is
+/// no cell to add, as in a group (one had made every later window a NaN),
+/// and an infinite one is counted beside the total, which could not take it
+/// off again; a window of no cells is a NaN.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Roll {
-    pub(crate) total: f64,
+    total: f64,
     added: f64,
     removed: f64,
+    /// The total again, and what its steps rounded away.
+    whole: f64,
+    lost: f64,
     pub(crate) count: usize,
     negatives: usize,
     /// The infinite cells: above 0, and below.
@@ -2142,6 +2192,7 @@ impl Roll {
         let t = self.total + y;
         self.added = t - self.total - y;
         self.total = t;
+        self.step(x);
     }
 
     pub(crate) fn remove(&mut self, x: f64) {
@@ -2154,12 +2205,35 @@ impl Roll {
         }
         if x.is_infinite() {
             self.infinite[usize::from(x < 0.0)] -= 1;
-            return;
+        } else {
+            let y = -x - self.removed;
+            let t = self.total + y;
+            self.removed = t - self.total - y;
+            self.total = t;
+            self.step(-x);
         }
-        let y = -x - self.removed;
-        let t = self.total + y;
-        self.removed = t - self.total - y;
-        self.total = t;
+        if self.count == 0 {
+            (self.whole, self.lost) = (0.0, 0.0);
+        }
+    }
+
+    /// One step of the exact total, and what it rounded away (Knuth's sum
+    /// of two).
+    fn step(&mut self, x: f64) {
+        let t = self.whole + x;
+        let y = t - self.whole;
+        self.lost += (self.whole - (t - y)) + (x - y);
+        self.whole = t;
+    }
+
+    /// The total: pandas's, digit for digit, unless fewer than nine of its
+    /// digits are right. Its compensation is of the number added and not of
+    /// the total, so a number far larger than the others takes the total's
+    /// own digits along, and every window after it is wrong.
+    fn held(&self) -> f64 {
+        let exact = self.whole + self.lost;
+        let near = (self.total - exact).abs() <= exact.abs() * 1e-9;
+        if near || !exact.is_finite() { self.total } else { exact }
     }
 
     /// The sum of a window holding an infinite cell: that infinity, and a
@@ -2183,7 +2257,7 @@ impl Roll {
         if let Some(sum) = self.endless() {
             return sum;
         }
-        let total = self.total;
+        let total = self.held();
         if (self.negatives == 0 && total < 0.0) || (self.negatives == self.count && total > 0.0) {
             0.0
         } else {
@@ -2201,7 +2275,7 @@ impl Roll {
         if let Some(sum) = self.endless() {
             return sum;
         }
-        let mean = self.total / self.count as f64;
+        let mean = self.held() / self.count as f64;
         if (self.negatives == 0 && mean < 0.0) || (self.negatives == self.count && mean > 0.0) {
             0.0
         } else {
@@ -2216,8 +2290,10 @@ impl Roll {
 /// a float; a `min` or `max` a cell of the column's own kind — numbers by
 /// value, text by character code, bools false before true, moments by
 /// their instant — and a missing cell where a group has none present. A
-/// missing cell is skipped, as SQL's aggregates skip NULL. (Every
-/// aggregate had been a float, and a sum over text had silently been 0.)
+/// missing cell is skipped, as SQL's aggregates skip NULL, and so is a NaN:
+/// a group of nothing else answers NaN, the cell it has, as a window of
+/// nothing else does. (Every aggregate had been a float, and a sum over text
+/// had silently been 0.)
 fn aggregate_by_groups(name: &str, col: &Column, valid: &Validity, group_ids: &[u32], ngroups: usize, agg: AggFn) -> Result<(Column, Vec<bool>), String> {
     use std::cmp::Ordering;
     let rows = group_ids.iter().enumerate().filter_map(|(row, &g)| (g != u32::MAX && valid[row]).then_some((row, g as usize)));
@@ -2226,6 +2302,19 @@ fn aggregate_by_groups(name: &str, col: &Column, valid: &Validity, group_ids: &[
         Column::Float(d) => !d[row].is_nan(),
         _ => true,
     };
+    // each group's answer, or a row of it that holds a NaN where it holds no
+    // number (it had been a missing cell there, which a column that has none
+    // is not read for: compiled, NaN)
+    let nans = rows.clone();
+    let or_nan = |mut found: Vec<Option<usize>>| {
+        if matches!(col, Column::Float(_)) && found.contains(&None) {
+            for (row, g) in nans.filter(|&(row, _)| !present(row)) {
+                found[g] = found[g].or(Some(row));
+            }
+        }
+        found
+    };
+    let held = |found: Vec<Option<usize>>| found.iter().map(Option::is_some).collect::<Vec<bool>>();
     let holds = match col {
         Column::Str(_) => Some("text"),
         Column::DateTime(..) => Some("moments"),
@@ -2288,7 +2377,7 @@ fn aggregate_by_groups(name: &str, col: &Column, valid: &Validity, group_ids: &[
                     counts[g] += 1;
                 }
             }
-            let valid: Vec<bool> = counts.iter().map(|&c| c > 0).collect();
+            let valid = held(or_nan(counts.iter().map(|&c| (c > 0).then_some(0)).collect()));
             let means: Vec<f64> = sums.iter().zip(&counts).map(|(s, &c)| if c > 0 { s.total / c as f64 } else { f64::NAN }).collect();
             Ok((Column::Float(means), valid))
         }
@@ -2303,7 +2392,7 @@ fn aggregate_by_groups(name: &str, col: &Column, valid: &Validity, group_ids: &[
                     pick[g] = Some(row);
                 }
             }
-            Ok(take_some_rows(col, &pick))
+            Ok(take_some_rows(col, &or_nan(pick)))
         }
         AggFn::Distinct => {
             // (group, code) pairs sorted and deduplicated: a count per group
@@ -2340,7 +2429,7 @@ fn aggregate_by_groups(name: &str, col: &Column, valid: &Validity, group_ids: &[
                 AggFn::Var => crate::verbs::welford_var(values),
                 _ => crate::verbs::welford_var(values).sqrt(),
             });
-            let valid: Vec<bool> = per.iter().map(|v| !v.is_empty()).collect();
+            let valid = held(or_nan(per.iter().map(|v| (!v.is_empty()).then_some(0)).collect()));
             Ok((Column::Float(out), valid))
         }
         AggFn::Min | AggFn::Max => {
@@ -2369,13 +2458,15 @@ fn aggregate_by_groups(name: &str, col: &Column, valid: &Validity, group_ids: &[
                     _ => best[g] = Some(row),
                 }
             }
-            Ok(take_some_rows(col, &best))
+            Ok(take_some_rows(col, &or_nan(best)))
         }
     }
 }
 
 /// A join's key column where rows have no match on the left (a right or
-/// outer join): each row's key from the side that has the row.
+/// outer join): each row's key from the side that has the row. Its kind is
+/// the two sides' own — of an int side and a float side floats, of any other
+/// two text — whichever rows there are, as the compiler types it.
 pub(crate) fn merged_keys(left: &Column, lvalid: &Validity, right: &Column, rvalid: &Validity, li: &[Option<usize>], ri: &[Option<usize>]) -> (Column, Vec<bool>) {
     // (from the left, at this row) for each output row
     let picks: Vec<(bool, usize)> = li.iter().zip(ri).map(|(l, r)| match (l, r) { (Some(i), _) => (true, *i), (None, Some(j)) => (false, *j), _ => (true, 0) }).collect();
@@ -2441,8 +2532,11 @@ impl CrowFrame {
         }
         let mut w = BufWriter::with_capacity(8 * 1024 * 1024, out);
         // Header
+        // (one column with no name: the line would be blank, as a row's one
+        // missing cell's would, and the first row had been read as the names)
         let header: Vec<String> = self.columns.iter().map(|c| csv_field(c).into_owned()).collect();
-        writeln!(w, "{}", header.join(",")).map_err(|e| format!("save: {}", e))?;
+        let header = if header.len() == 1 && header[0].is_empty() { "\"\"".to_string() } else { header.join(",") };
+        writeln!(w, "{}", header).map_err(|e| format!("save: {}", e))?;
 
         let nrows = self.nrows();
         let ncols = self.ncols();
@@ -3324,6 +3418,19 @@ mod inference_tests {
         let old_mac = read("a,b\r1,2\r3,4\r");
         assert_eq!(old_mac.columns, vec!["a", "b"]);
         assert!(matches!(old_mac.data[1].as_ref(), Column::Int(v) if v == &vec![2, 4]));
+        // (a break in a cell's quotes is the cell's, whichever it is: Excel's
+        // files of an old Mac write `\n` there)
+        for (csv, cell) in [
+            ("a,b\rAnn,\"first\nsecond\"\rBob,fine\r", "first\nsecond"),
+            ("a,b\rAnn, \"first\rsecond\"\rBob,5\" pipe\r", "first\rsecond"),
+            ("\"a\",\"b\"\rAnn,\"say \"\"hi\"\"\r\n\"\r\rBob,x", "say \"hi\"\r\n"),
+            ("a,b\r\nAnn,\"first\rsecond\"\r\nBob,x\r\n", "first\rsecond"),
+            ("a,b\nAnn,\"first\rsecond\"\nBob,x", "first\rsecond"),
+        ] {
+            let f = read(csv);
+            assert_eq!((f.columns.join(" "), f.nrows()), ("a b".to_string(), 2), "{:?}", csv);
+            assert!(matches!(f.data[1].as_ref(), Column::Str(v) if &v[0] == cell), "{:?}: {:?}", csv, f.data[1]);
+        }
         for nothing in ["", "\n", "\u{feff}", "  \r\n"] {
             assert_eq!(csv_frame(nothing).unwrap_err(), "load: empty file", "{:?}", nothing);
         }
@@ -3362,6 +3469,9 @@ mod inference_tests {
         let one = CrowFrame::new(vec!["x".into()], vec![Column::Int(vec![1, 0, 3])], vec![vec![true, false, true]]);
         assert_eq!(trip(&one), one);
         assert_eq!(one.to_csv().unwrap(), "x\n1\n\"\"\n3\n");
+        // (and one whose name is blank: its first row had become the name)
+        let unnamed = CrowFrame::new(vec!["".into()], vec![Column::Int(vec![1, 2, 3])], vec![vec![true; 3]]);
+        assert_eq!(trip(&unnamed), unnamed);
     }
 
     /// A cell in quotes may hold a line break (RFC 4180), as `save` writes

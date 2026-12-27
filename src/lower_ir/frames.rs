@@ -370,6 +370,17 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The kind of a join's key that takes both sides' cells, where they are
+    /// of two kinds; none where they are of one, or either's is not known.
+    fn key_of_both(left: &Ty, right: &Ty) -> Option<Ty> {
+        let number = |t: &Ty| matches!(t, Ty::Int | Ty::Float);
+        let known = |t: &Ty| number(t) || matches!(t, Ty::Str | Ty::Bool | Ty::Moment);
+        if left == right || !known(left) || !known(right) {
+            return None;
+        }
+        Some(if number(left) && number(right) { Ty::Float } else { Ty::Str })
+    }
+
     /// A call's type with the columns of the frame it answers, when it is a
     /// frame operation: its result's columns are its arguments'.
     pub(super) fn frame_typed(&mut self, callee: &A, args: &[A], arg_types: &[Ty], lowered: &[Expr], ty: Ty) -> Ty {
@@ -737,6 +748,10 @@ impl<'a> Lowerer<'a> {
                 // a right one, both in an outer one
                 // (on several keys, every key is left out of b's; a semi or
                 // anti join has a's columns alone; an as-of join is a left one)
+                // a key that takes b's rows' too is of both sides' kinds: ints
+                // and floats are floats, any other two text (frame.rs,
+                // `merged_keys`) — an outer join of ints and floats was typed
+                // ints, and 3.5 read as 3 compiled
                 "join" => base(0).map(|left| {
                     let keys = Self::names_in(args.get(2));
                     let how = lit(3).unwrap_or_else(|| "inner".to_string());
@@ -745,10 +760,14 @@ impl<'a> Lowerer<'a> {
                         t if can => Ty::Result(Box::new(t)),
                         t => t,
                     };
-                    let left_can_miss = matches!(how.as_str(), "right" | "outer");
-                    let right_can_miss = matches!(how.as_str(), "left" | "outer" | "asof");
+                    // (a join the program names as it runs may be any of them:
+                    // read as an inner one, an outer one's missing cells and
+                    // a key of the right side's kind were not looked for)
+                    let any = args.len() > 3 && lit(3).is_none();
+                    let left_can_miss = any || matches!(how.as_str(), "right" | "outer");
+                    let right_can_miss = any || matches!(how.as_str(), "left" | "outer" | "asof");
                     let mut cols: BTreeMap<String, Ty> = left.cols.iter().map(|(k, t)| (k.clone(), missing(t.clone(), left_can_miss))).collect();
-                    let mut open = left.open || keys.is_empty() || (args.len() > 3 && lit(3).is_none());
+                    let mut open = left.open || keys.is_empty() || any;
                     if matches!(how.as_str(), "semi" | "anti") {
                         return Arc::new(Cols { cols, open });
                     }
@@ -756,6 +775,11 @@ impl<'a> Lowerer<'a> {
                         Some(right) => {
                             for (k, t) in &right.cols {
                                 if keys.contains(k) {
+                                    if left_can_miss
+                                        && let Some(kind) = left.cols.get(k).and_then(|l| Self::key_of_both(l.payload(), t.payload()))
+                                    {
+                                        cols.insert(k.clone(), missing(kind, true));
+                                    }
                                     continue;
                                 }
                                 let n = if left.cols.contains_key(k) { format!("{}_right", k) } else { k.clone() };

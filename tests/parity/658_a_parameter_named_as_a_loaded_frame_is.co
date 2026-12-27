@@ -1,0 +1,23 @@
+--- A function's parameter is what the function is handed, though the top
+--- level holds a loaded frame of its name; and `columns` is a frame's own
+--- word, no column of the file. A program that called its frame `f` had
+--- been stopped at the load: "the frame has no column 'sym'", or 'columns',
+--- which a database driver's own `f` was asked for.
+use frame
+
+fn first_sym[f]
+    return upper[f.sym[0]]
+
+fn shouted[f]
+    names = for name in f.columns
+        upper[name]
+    return names
+
+path = '/tmp/crow_parity_658.csv'
+made = save[frame.new[id = [1, 2], word = ['a', 'b']], path]
+f = load[path]
+g = frame.new[sym = ['xyz', 'abc']]
+log[made.ok, first_sym[g], len[f]]
+log[shouted[f], shouted[g]]
+for w in f.word
+    log[upper[w]]

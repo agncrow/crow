@@ -58,10 +58,20 @@ pub fn object(fields: Vec<(&str, Json)>) -> Json {
 
 /// `json[text]`: the value the text is. A top-level `null` is an error of
 /// reason `null` (spec, json[]); text that is no JSON is the parser's
-/// reason.
+/// reason. (Nor is one that writes the key NaN is held by: `{"\u0000float":
+/// "NaN"}` had been read as a number no comparison holds for.)
 pub fn parse(s: &str) -> Result<serde_json::Value, String> {
+    fn writes_a_float(v: &Json) -> bool {
+        not_finite(v).is_some()
+            || match v {
+                Json::Array(items) => items.iter().any(writes_a_float),
+                Json::Object(m) => m.values().any(writes_a_float),
+                _ => false,
+            }
+    }
     match serde_json::from_str::<serde_json::Value>(s) {
         Ok(serde_json::Value::Null) => Err("null".to_string()),
+        Ok(v) if s.contains("\\u0000") && writes_a_float(&v) => Err(format!("invalid JSON: a map whose one key is {:?}", FLOAT)),
         Ok(v) => Ok(v),
         Err(e) => Err(format!("invalid JSON: {}", e)),
     }
@@ -516,6 +526,12 @@ mod read_tests {
         }
         // a vector's numbers as a tensor of them encodes
         assert_eq!(encode(&serde_json::json!([of_float(f64::NAN), 1.0, 2.5])), "[null,1,2.5]");
+        // (text from outside cannot write one: it had passed as a number that
+        // is neither too large nor too small)
+        for text in [r#"{"\u0000float": "NaN"}"#, r#"{"qty": [{"\u0000float": "inf"}]}"#] {
+            assert!(parse(text).is_err_and(|e| e.starts_with("invalid JSON: ")), "{}", text);
+        }
+        assert!(parse(r#"{"\u0000float": "NaN", "b": 1}"#).is_ok_and(|v| not_finite(&v).is_none()));
         assert_eq!(of_float(2.5), serde_json::json!(2.5));
         assert_eq!(not_finite(&serde_json::json!({"float": "NaN"})), None);
     }

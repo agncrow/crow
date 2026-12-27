@@ -17,8 +17,8 @@ pub fn tensor(v: Vec<f64>) -> CrowTensor {
 }
 
 /// Simple moving average over the last `n` rows; NaN until `n` rows exist.
-/// It is a frame's window mean, number for number: one running total keeps
-/// both.
+/// It is a frame's window mean, number for number, where every number is
+/// finite (one running total keeps both); one that is not is no row here.
 pub fn sma(v: &[f64], n: usize) -> Vec<f64> {
     let n = n.max(1);
     let mut out = vec![f64::NAN; v.len()];
@@ -377,6 +377,12 @@ mod tests {
         let ts: Vec<f64> = (0..7).map(f64::from).collect();
         assert_eq!(rolling_sum(&ts, &xs, 1.0)[3..], [3.0, 5.0, 7.0, 9.0]);
         assert_eq!(rolling_vwap(&ts, &xs, &[1.0; 7], 1.0)[3..], [1.5, 2.5, 3.5, 4.5]);
+        // (one larger than the total so far takes the total's digits, not its
+        // own: the windows after it had each been off by 2)
+        let after = [1.0, 2.0, 1e16, 2.0, 1.0, 1.0, 2.0, 1.0, 2.0, 3.0];
+        assert_eq!(sma(&after, 3)[5..], [4.0 / 3.0, 4.0 / 3.0, 4.0 / 3.0, 5.0 / 3.0, 2.0]);
+        let ts: Vec<f64> = (0..10).map(f64::from).collect();
+        assert_eq!(rolling_sum(&ts, &after, 2.0)[5..], [4.0, 4.0, 4.0, 5.0, 6.0]);
         let tenths: Vec<f64> = (0..5000).map(|i| f64::from(i % 7) / 10.0).collect();
         let s = sma(&tenths, 7);
         assert!(s[6..].iter().all(|x| (x - 0.3).abs() < 1e-15), "{:?}", s.iter().skip(6).map(|x| x - 0.3).fold(0.0f64, |a, b| a.max(b.abs())));

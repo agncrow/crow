@@ -219,9 +219,11 @@ impl<'c> Uses<'c> {
         for s in stmts {
             match s {
                 S::FnDecl { name, params, body, .. } => {
-                    let mut env = Env::new(top.iter().map(|n| (n.clone(), (TOP.to_string(), n.clone()))).collect());
+                    // (a parameter hides the top level's variable of its
+                    // name: a program's own `f` had been read as the frame a
+                    // driver's `insert[…, f]` was handed)
+                    let mut env = Env::new(top.iter().filter(|n| !params.contains(n)).map(|n| (n.clone(), (TOP.to_string(), n.clone()))).collect());
                     env.body = name.clone();
-                    let _ = params;
                     self.walk_block(body, &mut env);
                 }
                 S::Derive { name, body, .. } => {
@@ -346,9 +348,12 @@ impl<'c> Uses<'c> {
     }
 
     /// The frame and column a value walks (`df.col`), when the frame is
-    /// loaded and the column is the file's (not one the program wrote).
+    /// loaded and the column is the file's (not one the program wrote, nor
+    /// what every frame says of itself).
     fn column_of(&self, e: &A, env: &Env) -> Option<(FrameKey, String)> {
-        if let A::FieldAccess { object, field } = e {
+        if let A::FieldAccess { object, field } = e
+            && !crow_runtime::frame::PROPERTIES.contains(&field.as_str())
+        {
             if let A::Ident(df) = object.as_ref() {
                 if let Some(key) = env.frames.get(df) {
                     let column = (key.clone(), field.clone());
@@ -560,7 +565,7 @@ impl<'c> Uses<'c> {
         if let Some(sig) = ctx.functions.get(f) {
             if let Some((param, _)) = sig.params.get(at).cloned() {
                 let top = self.loaded.get(TOP).cloned().unwrap_or_default();
-                let mut env = Env::new(top.iter().map(|n| (n.clone(), (TOP.to_string(), n.clone()))).collect());
+                let mut env = Env::new(top.iter().filter(|n| !sig.params.iter().any(|(p, _)| p == *n)).map(|n| (n.clone(), (TOP.to_string(), n.clone()))).collect());
                 env.body = f.to_string();
                 env.frames.insert(param, frame);
                 env.written = written;
@@ -816,6 +821,20 @@ mod tests {
         let why = s.reasons.get(&key).expect("reasons");
         assert_eq!(why.get("qty").map(String::as_str), Some("met in add at line 5"), "{:?}", why);
         assert!(why.get("sym").is_some_and(|r| r.starts_with("met in eq at line 8") || r.starts_with("handed to upper at line 10")), "{:?}", why);
+    }
+
+    /// A function's parameter is what the function is handed, though the
+    /// top level holds a loaded frame of its name, and `columns` is a frame's
+    /// own word: a program that named its frame `f` had been stopped at the
+    /// load, by what a driver does with the `f` it is handed
+    #[test]
+    fn a_parameter_hides_the_top_levels_frame_of_its_name() {
+        let s = shapes("use frame\nfn first[f]\n    return upper[f.sym[0]]\nfn both[g, h]\n    return upper[g.name[0]] eq h.when[0]\nf = load['a.csv']\nh = load['b.csv']\ng = load['c.csv']\nlog[first[frame.new[sym = ['a']]]]\nlog[both[h, frame.new[when = ['A']]]]\nfor name in f.columns\n    log[upper[name]]\nfor q in f.qty\n    log[q * 2.0]\n");
+        let of = |name: &str| s.frames.get(&(TOP.to_string(), name.to_string())).cloned().unwrap_or_default();
+        assert_eq!(of("f"), BTreeMap::from([("qty".to_string(), Ty::Float)]), "{:?}", s);
+        assert_eq!(of("h"), BTreeMap::from([("name".to_string(), Ty::Str)]), "{:?}", s);
+        assert_eq!(of("g"), BTreeMap::new(), "{:?}", s);
+        assert!(s.conflicts.is_empty(), "{:?}", s.conflicts);
     }
 
     /// A column met only whole as numbers — a mask, an aggregate — holds

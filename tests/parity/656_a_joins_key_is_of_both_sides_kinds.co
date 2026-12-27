@@ -1,0 +1,59 @@
+--- A join that keeps the right side's rows takes its key from both sides.
+--- Where one side's key is of ints and the other's of floats the key is of
+--- floats, and of any other two kinds text; the compiler had typed it as the
+--- left side's, so compiled a key of 3.5 was read as 3, one of `x9` stopped
+--- the program, and a join whose every row had a match held ints after all.
+--- A join whose kind the program works out was read as an inner one.
+use frame
+
+left = frame.new[k = [1, 2, 3], x = [10, 20, 30]]
+floats = frame.new[k = [2.0, 3.5], y = [200, 350]]
+words = frame.new[k = ['2', 'x9'], y = [200, 350]]
+matched = frame.new[k = [3.0, 2.0], y = [300, 200]]
+
+for how in ['outer', 'right', 'left', 'inner']
+    j = join[left, floats, 'k', how]
+    log[how, len[j], known[j.x], known[j.y]]
+    for v in j.k
+        if v.ok
+            log[v, v eq 3.5]
+
+j = join[left, floats, 'k', 'outer']
+log[j]
+for v in j.k
+    if v.ok
+        log[v + 1]
+log[sum_of[j.k]]
+
+r = join[left, matched, 'k', 'right']
+log[r.dtypes]
+for v in r.k
+    if v.ok
+        log[v / 2]
+
+t = join[left, words, 'k', 'outer']
+log[t]
+for v in t.k
+    if v.ok
+        log['key `v`', len[v]]
+
+both = join[left, frame.new[k = [2.0, 4.0], x = [20, 40], y = [1, 2]], ['k', 'x'], 'outer']
+log[both]
+for v in both.k
+    if v.ok
+        log[v / 4]
+
+--- (a join named as the program runs may be one that leaves cells missing)
+fn known[cells]
+    n = 0
+    for c in cells
+        if c.ok
+            n = n + 1
+    return n
+
+fn sum_of[cells]
+    total = 0.0
+    for v in cells
+        if v.ok
+            total = total + v
+    return total

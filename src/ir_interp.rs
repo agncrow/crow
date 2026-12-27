@@ -2293,7 +2293,7 @@ impl IrInterp {
         }
         let indexable = |v: &CrowValue| v.is_ok() && matches!(v.value, Value::Array(_) | Value::NumArray(_) | Value::Map(_) | Value::Str(_));
         match self.place(owner).map(|o| &o.value) {
-            Some(Value::Frame(f)) => !matches!(name, "shape" | "columns" | "dtypes") && f.col_index(name).is_some(),
+            Some(Value::Frame(f)) => !crow_runtime::frame::PROPERTIES.contains(&name) && f.col_index(name).is_some(),
             Some(Value::StructInstance(si)) => si.get(name).is_some_and(indexable),
             Some(Value::Map(m)) => m.get(name).is_some_and(indexable),
             _ => false,

@@ -222,7 +222,15 @@ fn push_cell(r: &mut Reader, t: &Ty, col: &mut Col, valid: &mut Vec<bool>) -> Re
         (Ty::Array(inner), Col::Str(v)) => {
             let n = r.leb()?;
             let mut items = Vec::with_capacity(n.min(r.left()));
-            for _ in 0..n { items.push(scalar_text(r, inner)?); }
+            for _ in 0..n {
+                let left = r.left();
+                items.push(scalar_text(r, inner)?);
+                // (a damaged answer's count of values that take no bytes had
+                // been filled out to its end)
+                if r.left() == left {
+                    return Err("an array whose values take no bytes".into());
+                }
+            }
             v.push(&format!("[{}]", items.join(", ")))
         }
         (Ty::Nothing, _) => return Err("a value of type Nothing, which has none".into()),
@@ -950,6 +958,7 @@ mod tests {
         let told = |bytes: Vec<u8>| in_time(move || frame_of_rowbinary(&bytes).err());
         assert_eq!(told(vec![0, 1]), Some("a row of no bytes at byte 1".to_string()));
         assert_eq!(told(answer(&["FixedString(0)"], &[1])), Some("a row of no bytes at byte 19".to_string()));
+        assert_eq!(told(answer(&["Array(FixedString(0))"], &[0xff, 0xff, 0xff, 0xff, 0x0f])), Some("an array whose values take no bytes".to_string()));
         assert_eq!(told(answer(&["DateTime64(200)"], &[0; 8])), Some("DateTime64 scale: 200".to_string()));
         assert_eq!(told(answer(&["Decimal(9, 4000000000)"], &[1, 0, 0, 0])), Some("Decimal scale: 9, 4000000000".to_string()));
         assert!(told(answer(&["DateTime64(0)"], &i64::MAX.to_le_bytes())).is_some());

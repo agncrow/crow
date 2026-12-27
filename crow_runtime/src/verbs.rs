@@ -464,19 +464,23 @@ impl CrowFrame {
                     // the partition's present cell a window's answer is: the
                     // first at or after its start, or the latest so far
                     // (each found as the windows move on: a column mostly
-                    // missing had been walked back over at every row)
+                    // missing had been walked back over at every row); a NaN
+                    // where a window holds one and no number
                     let mut first = 0;
                     let mut last = None;
+                    let mut nan_at = None;
                     for (k, &row) in rows.iter().enumerate() {
                         if present(row) {
                             last = Some(k);
+                        } else if valid[row] {
+                            nan_at = Some(k);
                         }
                         first = first.max(st[k]);
                         while first < k && !present(rows[first]) {
                             first += 1;
                         }
                         let at = if agg == AggFn::First { Some(first).filter(|&p| present(rows[p])) } else { last.filter(|&p| p >= st[k]) };
-                        picks[row] = at.map(|p| rows[p]);
+                        picks[row] = at.or(nan_at.filter(|&p| p >= st[k])).map(|p| rows[p]);
                     }
                 }
                 let (data, ok) = take_some_rows(column, &picks);
@@ -1029,8 +1033,7 @@ impl CrowFrame {
             }
             (left_indices, right_indices)
         };
-        let right_columns = !matches!(how, "semi" | "anti");
-        Ok(self.assemble_join(other, &left_indices, &right_indices, &li, &ri, right_columns))
+        Ok(self.assemble_join(other, &left_indices, &right_indices, &li, &ri, how))
     }
 
     /// The pairs of an as-of join: for each left row, the right row of the
@@ -1061,9 +1064,11 @@ impl CrowFrame {
     }
 
     /// The joined frame from the pairs of rows: the left's columns, then
-    /// the right's but its key columns (`_right` on a duplicate); the
-    /// left's key columns hold each row's key from whichever side has it.
-    fn assemble_join(&self, other: &CrowFrame, left_indices: &[Option<usize>], right_indices: &[Option<usize>], lkeys: &[usize], rkeys: &[usize], right_columns: bool) -> CrowFrame {
+    /// the right's but its key columns (`_right` on a duplicate; a semi and
+    /// an anti join take none); the left's key columns hold each row's key
+    /// from whichever side has it.
+    fn assemble_join(&self, other: &CrowFrame, left_indices: &[Option<usize>], right_indices: &[Option<usize>], lkeys: &[usize], rkeys: &[usize], how: &str) -> CrowFrame {
+        let right_columns = !matches!(how, "semi" | "anti");
         let mut result_cols = Vec::new();
         let mut specs: Vec<(bool, usize)> = Vec::new();
         for (ci, name) in self.columns.iter().enumerate() {
@@ -1081,13 +1086,23 @@ impl CrowFrame {
         }
         let kept = left_indices.len() == self.nrows() && left_indices.iter().enumerate().all(|(i, l)| *l == Some(i));
         let left_holes = left_indices.iter().any(Option::is_none);
+        // the right's column of a key that is worked out from both: where a
+        // row of the right's has no match, and in a join that keeps such rows
+        // where the two are of two kinds, whichever rows there are (an int key
+        // joined to a float one had been ints until a row had no match, and
+        // floats then: the kind a program reads is known before it runs)
+        let of_both = matches!(how, "right" | "outer");
+        let merged = |ci: usize| -> Option<usize> {
+            let rk = rkeys[lkeys.iter().position(|&l| l == ci)?];
+            let alike = std::mem::discriminant(self.data[ci].as_ref()) == std::mem::discriminant(other.data[rk].as_ref());
+            (left_holes || (of_both && !alike)).then_some(rk)
+        };
         let gathered: Vec<(Arc<Column>, Arc<Validity>)> = crate::cores::map_items(&specs, left_indices.len() * specs.len(), |&(is_left, ci)| {
-                if is_left && kept {
+                let key = if is_left { merged(ci) } else { None };
+                if is_left && kept && key.is_none() {
                     return (Arc::clone(&self.data[ci]), Arc::clone(&self.validity[ci]));
                 }
-                let (col, valid) = if is_left && left_holes && lkeys.contains(&ci) {
-                    let k = lkeys.iter().position(|&l| l == ci).unwrap_or(0);
-                    let rk = rkeys[k];
+                let (col, valid) = if let Some(rk) = key {
                     let (col, valid) = merged_keys(self.data[ci].as_ref(), self.validity[ci].as_ref(), other.data[rk].as_ref(), other.validity[rk].as_ref(), left_indices, right_indices);
                     (col, Validity::from(valid))
                 } else if is_left {
@@ -1830,10 +1845,16 @@ mod tests {
     fn a_window_skips_a_nan() {
         let nan = f64::NAN;
         let f = frame(&[("x", Column::Float(vec![1.0, nan, 3.0, 4.0, 5.0, 6.0, 0.5]), None), ("n", Column::Float(vec![nan, nan, nan, 1.0, 2.0, 2.0, nan]), None)]);
-        let shown = |f: &CrowFrame, col: &str, how: &str, n: i64| match f.window_over(col, how, n, &[], 0.0, "").map(|c| (*c.data).clone()) {
-            Ok(Column::Float(v)) => format!("{:?}", v),
-            Ok(Column::Int(v)) => format!("{:?}", v),
-            other => panic!("{:?}", other),
+        let shown = |f: &CrowFrame, col: &str, how: &str, n: i64| {
+            let c = f.window_over(col, how, n, &[], 0.0, "").unwrap_or_else(|e| panic!("{}", e));
+            // (a NaN is the window's cell, and no missing one: `first` and
+            // `last` of nothing else had been missing)
+            assert_eq!(c.valid.to_vec(), vec![true; f.nrows()], "{} {}", col, how);
+            match c.data.as_ref() {
+                Column::Float(v) => format!("{:?}", v),
+                Column::Int(v) => format!("{:?}", v),
+                other => panic!("{:?}", other),
+            }
         };
         // (pandas 2.1: Series(x).rolling(3, min_periods = 1))
         assert_eq!(shown(&f, "x", "sum", 3), "[1.0, 1.0, 4.0, 7.0, 12.0, 15.0, 11.5]");
@@ -1866,6 +1887,19 @@ mod tests {
         assert_eq!(shown(&h, "x", "sum", 2), "[1.0, inf, inf, -inf, -inf, 11.0, 13.0]");
         assert_eq!(shown(&h, "x", "mean", 3), "[1.0, inf, inf, NaN, -inf, -inf, 6.0]");
         assert_eq!(shown(&h, "x", "std", 2), "[0.0, NaN, NaN, NaN, NaN, 0.5, 0.5]");
+        // a group of nothing but NaN is NaN too, and one with no cell at all
+        // is missing, in a window as in a group
+        let m = frame(&[("k", Column::Int(vec![1, 1, 2, 3, 3]), None), ("x", Column::Float(vec![nan, nan, 0.0, 0.0, 4.0]), Some(vec![true, false, false, false, true]))]);
+        for how in ["mean", "median", "p90", "std", "var", "min", "max", "first", "last"] {
+            let g = crate::frames::group(&m, "k", &[&["x".to_string(), how.to_string()]]).expect("a group");
+            let (cells, there) = column(&g, &format!("x_{}", how));
+            assert!(matches!(&cells, Column::Float(v) if v[0].is_nan() && !v[2].is_nan()), "{}: {:?}", how, cells);
+            assert_eq!(there, vec![true, false, true], "{}", how);
+        }
+        for how in ["first", "last"] {
+            let c = m.window_over("x", how, 0, &["k"], 0.0, "").expect("a window");
+            assert_eq!(c.valid.to_vec(), vec![true, true, false, false, true], "{}", how);
+        }
         let k = frame(&[("k", Column::Int(vec![1; 3]), None), ("x", Column::Float(vec![1.0, inf, 2.0]), None)]);
         let g = crate::frames::group(&k, "k", &[&["x".to_string(), "sum".to_string()], &["x".to_string(), "mean".to_string()]]).expect("a group");
         assert_eq!((column(&g, "x_sum").0, column(&g, "x_mean").0), (Column::Float(vec![inf]), Column::Float(vec![inf])));

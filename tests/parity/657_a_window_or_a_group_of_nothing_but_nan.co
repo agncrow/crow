@@ -1,0 +1,36 @@
+--- A NaN is a cell a column holds, and a missing cell is none. A window's
+--- `first` and `last` and every aggregate of a group skip a NaN where there
+--- is a number, and over nothing but NaN the answer is NaN; they had said
+--- the cell was missing, and only where the column was read so.
+use frame
+
+nan = 0.0
+none = float['nan']
+if none.ok
+    nan = none
+
+f = frame.new[k = ['a', 'a', 'b', 'b', 'c'], x = [nan, 1.0, nan, nan, 2.0]]
+f.first = window[f, 'x', 'first', by = 'k']
+f.last = window[f, 'x', 'last', by = 'k']
+f.last2 = window[f, 'x', 'last', n = 2]
+log[f]
+for v in f.first
+    log[v]
+log[len[f[f.first.ok]], len[f[f.last.ok]], len[f[f.last2.ok]]]
+
+g = group[f, 'k', ['x', 'mean'], ['x', 'min'], ['x', 'max'], ['x', 'median'], ['x', 'first'], ['x', 'last'], ['x', 'count'], ['x', 'sum']]
+log[g]
+for v in g.x_max
+    log[v]
+for v in g.x_mean
+    log[v]
+log[len[g[g.x_first.ok]]]
+
+m = join[frame.new[id = [1, 2, 3], k = ['a', 'a', 'b']], frame.new[id = [3], x = [3.5]], 'id', 'left']
+h = group[m, 'k', ['x', 'max'], ['x', 'first']]
+log[h]
+for v in h.x_max
+    if v.ok
+        log[v]
+    else
+        log['missing']
