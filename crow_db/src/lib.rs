@@ -75,7 +75,8 @@ pub trait DbTx {
 
 /// An array parameter stands for a list: its `?` becomes `(?, ?, …)` and
 /// its elements take those places — `WHERE id IN ?` on every backend. A `?`
-/// in a string, a quoted name or a comment is its text.
+/// in a string, a quoted name or a comment is its text. An empty list
+/// matches nothing, so `NOT IN` one leaves nothing out.
 pub fn expand_array_params(dialect: Dialect, sql: &str, params: &[serde_json::Value]) -> (String, Vec<serde_json::Value>) {
     if !params.iter().any(|p| p.is_array()) {
         return (sql.to_string(), params.to_vec());
@@ -83,13 +84,27 @@ pub fn expand_array_params(dialect: Dialect, sql: &str, params: &[serde_json::Va
     let mut out = String::with_capacity(sql.len() + 16);
     let mut flat: Vec<serde_json::Value> = Vec::with_capacity(params.len());
     let mut given = params.iter();
+    // the two words before a piece: whether a list is one `IN` asks of
+    let mut before = (String::new(), String::new());
     for (piece, text) in pieces(sql, dialect) {
         if (piece, text) != (Piece::Mark, "?") {
             out.push_str(text);
+            if piece != Piece::Space {
+                before = (std::mem::take(&mut before.1), if piece == Piece::Word { text.to_ascii_uppercase() } else { String::new() });
+            }
             continue;
         }
+        let (first, last) = std::mem::take(&mut before);
         match given.next() {
-            Some(serde_json::Value::Array(items)) if items.is_empty() => out.push_str("(NULL)"),
+            // (`x NOT IN (NULL)` is NULL, which had left every row out; an
+            // empty list is one SQLite takes as it is, Postgres does not, and
+            // ClickHouse never matches a NULL)
+            Some(serde_json::Value::Array(items)) if items.is_empty() => out.push_str(match dialect {
+                Dialect::Sqlite if last == "IN" => "()",
+                Dialect::Postgres if last == "IN" && first == "NOT" => "(NULL) IS NOT FALSE",
+                Dialect::Postgres if last == "IN" => "(NULL) IS TRUE",
+                _ => "(NULL)",
+            }),
             Some(serde_json::Value::Array(items)) => {
                 out.push('(');
                 out.push_str(&vec!["?"; items.len()].join(", "));
@@ -111,15 +126,24 @@ pub fn expand_array_params(dialect: Dialect, sql: &str, params: &[serde_json::Va
 
 /// Whether a statement writes, or locks what it reads: what opens a
 /// handler's transaction. The word that says so may come after a comment,
-/// or after the queries a `WITH` names first.
+/// after the queries a `WITH` names first, or after the `EXPLAIN ANALYZE`
+/// that runs it. A statement that runs what is written elsewhere (`CALL`,
+/// `DO`, `EXECUTE`) writes, for all its text can tell.
 fn writes(dialect: Dialect, sql: &str) -> bool {
-    let mut words = pieces(sql, dialect).filter(|(p, _)| *p == Piece::Word).map(|(_, w)| w.to_ascii_uppercase());
-    match words.next().as_deref() {
+    let all: Vec<String> = pieces(sql, dialect).filter(|(p, _)| *p == Piece::Word).map(|(_, w)| w.to_ascii_uppercase()).collect();
+    let mut words = all.iter().map(String::as_str);
+    let mut first = words.next();
+    if first == Some("EXPLAIN") && words.clone().any(|w| w == "ANALYZE" || w == "ANALYSE") {
+        // (past its options, `(ANALYZE, BUFFERS, FORMAT JSON)`)
+        first = words.find(|w| matches!(*w, "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "REFRESH" | "EXECUTE"));
+    }
+    match first {
         Some("INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "UPSERT" | "MERGE" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "LOCK") => true,
+        Some("CALL" | "DO" | "EXECUTE" | "COPY" | "REFRESH" | "GRANT" | "REVOKE") => true,
         Some("WITH" | "SELECT") => {
-            let mut before = String::new();
+            let mut before = "";
             words.any(|w| {
-                let says = match w.as_str() {
+                let says = match w {
                     // (`FOR UPDATE` and `FOR NO KEY UPDATE` lock)
                     "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "INTO" => true,
                     "SHARE" => before == "FOR" || before == "KEY",
@@ -129,6 +153,21 @@ fn writes(dialect: Dialect, sql: &str) -> bool {
                 says
             })
         }
+        _ => false,
+    }
+}
+
+/// Whether a statement only reads, so that it may be sent once more where
+/// its connection was lost. One that cannot be told (a `SET`, a batch of
+/// several) is not: a statement that had been done was done twice.
+pub(crate) fn only_reads(dialect: Dialect, sql: &str) -> bool {
+    let all = migrate::statements(dialect, sql);
+    let [one] = all.as_slice() else { return false };
+    let mut words = migrate::words(dialect, one).into_iter();
+    match words.next().as_deref() {
+        Some("SELECT" | "WITH" | "VALUES" | "TABLE") => !writes(dialect, one),
+        Some("SHOW" | "DESCRIBE" | "DESC" | "EXISTS") => true,
+        Some("EXPLAIN") => !words.any(|w| w == "ANALYZE" || w == "ANALYSE"),
         _ => false,
     }
 }
@@ -253,15 +292,23 @@ pub trait ScopeTx: Send {
     /// A frame's rows into a table, all of them or none, whatever else the
     /// transaction did.
     fn insert(&mut self, table: &str, frame: &CrowFrame) -> Result<i64, String>;
+    /// The columns a statement would return, as the backend says them: on
+    /// this connection, which alone sees a table the transaction has made.
+    fn describe(&mut self, sql: &str) -> Result<Vec<(String, String)>, String>;
     /// The transaction ended. One let go without this — a stop left the
     /// function it was in — is rolled back.
     fn finish(self: Box<Self>, commit: bool) -> Result<(), String>;
 }
 
+/// The transactions of one handler, each with the database it is on (held:
+/// known by its address alone, a database let go inside the transaction gave
+/// its address, and its transaction, to the next one opened).
+type Open = Vec<(Arc<dyn CrowDb>, Box<dyn ScopeTx>)>;
+
 thread_local! {
     /// The transactions the handler running on this thread opened, by handle,
     /// in the order it opened them — `None` outside a handler.
-    static SCOPE: std::cell::RefCell<Option<Vec<(usize, Box<dyn ScopeTx>)>>> = const { std::cell::RefCell::new(None) };
+    static SCOPE: std::cell::RefCell<Option<Open>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -367,10 +414,14 @@ fn scope_finish(commit: bool) -> Result<(), String> {
         }
     }
     match first_error {
+        Some(e) if e.ends_with(OUTCOME_UNKNOWN) => Err(format!("{}: {}", crow_runtime::txn::COMMIT_UNANSWERED, e)),
         Some(e) => Err(format!("the database refused the commit: {}", e)),
         None => Ok(()),
     }
 }
+
+/// How a failure ends whose statement may have been done all the same.
+pub(crate) const OUTCOME_UNKNOWN: &str = "whether it took effect is not known";
 
 /// Thread-safe database handle — wraps a trait object.
 #[derive(Clone)]
@@ -389,11 +440,10 @@ impl DbHandle {
     /// inside it. `None` outside a handler, for a read before any write, and
     /// for a backend without transactions.
     fn in_scope<T>(&self, write: bool, f: impl FnOnce(&mut dyn ScopeTx) -> Result<T, String>) -> Option<Result<T, String>> {
-        let key = self.key();
         SCOPE.with(|s| {
             let mut s = s.borrow_mut();
             let txs = s.as_mut()?;
-            if let Some((_, tx)) = txs.iter_mut().find(|(k, _)| *k == key) {
+            if let Some((_, tx)) = txs.iter_mut().find(|(db, _)| self.is(db)) {
                 return Some(f(tx.as_mut()));
             }
             if !write {
@@ -402,7 +452,7 @@ impl DbHandle {
             match self.inner.begin_scope()? {
                 Ok(mut tx) => {
                     let r = f(tx.as_mut());
-                    txs.push((key, tx));
+                    txs.push((self.inner.clone(), tx));
                     Some(r)
                 }
                 Err(e) => Some(Err(e)),
@@ -437,7 +487,7 @@ impl DbHandle {
         }
         #[cfg(not(feature = "sqlite"))]
         {
-            self.inner.describe(sql)
+            self.in_scope(false, |tx| tx.describe(sql)).unwrap_or_else(|| self.inner.describe(sql))
         }
     }
 
@@ -445,7 +495,9 @@ impl DbHandle {
     /// statement is read for what it leaves out.
     #[cfg(feature = "sqlite")]
     pub(crate) fn described_by_backend(&self, sql: &str) -> Result<Vec<(String, String)>, String> {
-        self.inner.describe(sql)
+        // (inside a transaction, on its connection: on another its tables
+        // were not there, and a pool of one was waited for for good)
+        self.in_scope(false, |tx| tx.describe(sql)).unwrap_or_else(|| self.inner.describe(sql))
     }
 
     /// Whether the backend's own answer is the whole one (a replay's).
@@ -509,7 +561,7 @@ impl DbHandle {
         }
         match self.inner.begin_scope() {
             Some(Ok(tx)) => {
-                SCOPE.with(|s| *s.borrow_mut() = Some(vec![(self.key(), tx)]));
+                SCOPE.with(|s| *s.borrow_mut() = Some(vec![(self.inner.clone(), tx)]));
                 let left = OwnScope;
                 let outcome = f();
                 std::mem::forget(left);
@@ -550,8 +602,9 @@ impl DbHandle {
         ended
     }
 
-    fn key(&self) -> usize {
-        Arc::as_ptr(&self.inner) as *const () as usize
+    /// Whether this handle's database is that one.
+    fn is(&self, db: &Arc<dyn CrowDb>) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.inner), Arc::as_ptr(db))
     }
 
     pub fn migrate(&self, dir: &str) -> Result<i64, String> {
@@ -719,12 +772,31 @@ mod statement_tests {
     #[test]
     fn a_list_takes_the_place_of_its_question_mark() {
         let (sql, params) = expand_array_params(Dialect::Sqlite, "SELECT \"it's?\" -- isn't it?\nFROM t WHERE a = '?' AND b IN ? AND c = ? AND d IN ?", &[json!([1, 2]), json!("x"), json!([])]);
-        assert_eq!(sql, "SELECT \"it's?\" -- isn't it?\nFROM t WHERE a = '?' AND b IN (?, ?) AND c = ? AND d IN (NULL)");
+        assert_eq!(sql, "SELECT \"it's?\" -- isn't it?\nFROM t WHERE a = '?' AND b IN (?, ?) AND c = ? AND d IN ()");
         assert_eq!(params, vec![json!(1), json!(2), json!("x")]);
         let (sql, params) = expand_array_params(Dialect::Clickhouse, "SELECT 'it\\'s', a IN ?", &[json!(["a", "b"])]);
         assert_eq!((sql.as_str(), params.len()), ("SELECT 'it\\'s', a IN (?, ?)", 2));
         // one more than the statement has places for is the database's to refuse
         assert_eq!(expand_array_params(Dialect::Sqlite, "SELECT 1", &[json!([1])]).1, vec![json!([1])]);
+    }
+
+    /// `NOT IN` an empty list leaves nothing out, and `IN` one finds
+    /// nothing, under a `NOT` too: each had been NULL, which is no row
+    #[test]
+    fn an_empty_list_matches_nothing() {
+        let asked = |dialect: Dialect, sql: &str| expand_array_params(dialect, sql, &[json!([])]).0;
+        assert_eq!(asked(Dialect::Postgres, "SELECT a FROM t WHERE a not in ? AND b"), "SELECT a FROM t WHERE a not in (NULL) IS NOT FALSE AND b");
+        assert_eq!(asked(Dialect::Postgres, "SELECT a FROM t WHERE NOT a IN /* these */ ?"), "SELECT a FROM t WHERE NOT a IN /* these */ (NULL) IS TRUE");
+        assert_eq!(asked(Dialect::Postgres, "SELECT a FROM t WHERE a = any ?"), "SELECT a FROM t WHERE a = any (NULL)");
+        assert_eq!(asked(Dialect::Clickhouse, "SELECT a FROM t WHERE a NOT IN ?"), "SELECT a FROM t WHERE a NOT IN (NULL)");
+        #[cfg(feature = "sqlite")]
+        {
+            let h = connect("sqlite://:memory:", None).unwrap();
+            h.exec("CREATE TABLE t (a INTEGER)", &[]).unwrap();
+            h.exec("INSERT INTO t VALUES (1), (2)", &[]).unwrap();
+            let found = |which: &str| h.query(&format!("SELECT a FROM t WHERE {}", which), &[json!([])]).unwrap().nrows();
+            assert_eq!((found("a NOT IN ?"), found("NOT a IN ?"), found("a IN ?"), found("NOT (a NOT IN ?)")), (2, 2, 0, 0));
+        }
     }
 
     /// What opens a handler's transaction: every statement that writes,
@@ -744,11 +816,29 @@ mod statement_tests {
             "SELECT a FROM t FOR NO KEY UPDATE SKIP LOCKED",
             "SELECT a FROM t FOR KEY SHARE",
             "SELECT a INTO copied FROM t",
+            "CALL settle(4)",
+            "DO $$ BEGIN PERFORM settle(5); END $$",
+            "EXECUTE add_one(1)",
+            "COPY t FROM '/tmp/t.csv'",
+            "REFRESH MATERIALIZED VIEW daily",
+            "GRANT SELECT ON t TO app",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (6)",
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) WITH x AS (SELECT 1) DELETE FROM t",
         ] {
             assert!(writes(Dialect::Postgres, sql), "{}", sql);
+            assert!(!only_reads(Dialect::Postgres, sql), "{}", sql);
         }
-        for sql in ["SELECT 'delete' AS word FROM t -- update", "WITH s AS (SELECT 1) SELECT * FROM s", "SELECT \"update\", share FROM t", "EXPLAIN SELECT 1", "PRAGMA table_info(t)", ""] {
+        for sql in ["SELECT 'delete' AS word FROM t -- update", "WITH s AS (SELECT 1) SELECT * FROM s", "SELECT \"update\", share FROM t", "EXPLAIN SELECT 1", "EXPLAIN UPDATE t SET a = 1"] {
             assert!(!writes(Dialect::Postgres, sql), "{}", sql);
+            assert!(only_reads(Dialect::Postgres, sql), "{}", sql);
+        }
+        // read or not, one whose text does not say that it only reads is not
+        // sent a second time: a setting, several at once, a stream of rows
+        for sql in ["PRAGMA table_info(t)", "", "SET search_path = ten", "SELECT 1; SELECT 2", "SELECT 1; DELETE FROM t", "BEGIN", "COMMIT", "LISTEN orders", "EXPLAIN ANALYZE SELECT settle(1)", "VACUUM"] {
+            assert!(!only_reads(Dialect::Postgres, sql), "{}", sql);
+        }
+        for sql in ["SHOW TABLES", "DESCRIBE TABLE t", "EXISTS TABLE t", "VALUES (1), (2)", "SELECT 1;\n-- the end\n"] {
+            assert!(only_reads(Dialect::Clickhouse, sql), "{}", sql);
         }
     }
 
@@ -854,13 +944,13 @@ mod shared_handle_tests {
     fn a_file_has_one_connection_whatever_pool_is_asked_for() {
         let one = Scratch::new("pools");
         let url = format!("sqlite://{}", one.0.join("one.db").display());
-        assert_eq!(connect(&url, Some(4)).unwrap().key(), one.1.key());
-        let asked: Vec<usize> = std::thread::scope(|s| {
+        assert!(connect(&url, Some(4)).unwrap().is(&one.1.inner));
+        let asked: Vec<DbHandle> = std::thread::scope(|s| {
             let url = format!("sqlite://{}", one.0.join("two.db").display());
-            let threads: Vec<_> = (0..8).map(|_| { let url = url.clone(); s.spawn(move || connect(&url, None).unwrap().key()) }).collect();
+            let threads: Vec<_> = (0..8).map(|_| { let url = url.clone(); s.spawn(move || connect(&url, None).unwrap()) }).collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        assert!(asked.iter().all(|k| *k == asked[0]), "{:?}", asked);
+        assert!(asked.iter().all(|h| h.is(&asked[0].inner)));
     }
 
     /// A handler that stops leaves nothing of what it wrote, however it was
@@ -958,6 +1048,35 @@ mod shared_handle_tests {
             h.exec("INSERT INTO t VALUES (2)", &[]).unwrap();
             assert_eq!(std::thread::scope(|s| s.spawn(|| held(h)).join().unwrap()), vec![2]);
         }
+    }
+
+    /// Two databases in memory, the second opened as the first was let go,
+    /// are two inside one transaction: known by its address alone, the second
+    /// had been written through the first one's
+    #[test]
+    fn a_database_let_go_in_a_transaction_is_not_the_next_one() {
+        crow_runtime::txn::begin();
+        for n in 0..8 {
+            let h = connect("sqlite://:memory:", None).unwrap();
+            h.exec("CREATE TABLE t (x INTEGER UNIQUE)", &[]).unwrap_or_else(|e| panic!("the {}th: {}", n, e));
+            h.exec("INSERT INTO t VALUES (?)", &[json!(n)]).unwrap();
+            assert_eq!(held(&h), vec![n]);
+        }
+        crow_runtime::txn::finish(true).unwrap();
+    }
+
+    /// A statement is described on the transaction's own connection, which
+    /// alone sees the tables made in it
+    #[test]
+    fn a_statement_is_described_inside_its_transaction() {
+        let one = Scratch::new("describes");
+        one.1.transact(&|tx| {
+            tx.exec("CREATE TABLE u (n INTEGER NOT NULL, px REAL)", &[])?;
+            assert_eq!(tx.describe("SELECT n, px FROM u")?, vec![("n".to_string(), "int".to_string()), ("px".to_string(), "float?".to_string())]);
+            assert!(tx.describe("SELECT missing FROM u").is_err());
+            tx.exec("INSERT INTO u VALUES (1, 2.5)", &[]).map(|_| ())
+        }).unwrap();
+        assert_eq!(one.1.query("SELECT n FROM u", &[]).unwrap().nrows(), 1);
     }
 
     /// Two transactions on a database in memory, which is one connection,

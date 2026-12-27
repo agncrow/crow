@@ -15,6 +15,16 @@ pub struct Hooks {
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
+/// How `finish`'s failure begins where the database never answered the
+/// commit: what the handler wrote may be there, and may not.
+pub const COMMIT_UNANSWERED: &str = "the database did not answer the commit";
+
+/// Why `transact` failed whose function had not: the commit was refused, and
+/// the transaction rolled back — or its answer was lost, and nobody knows.
+pub fn not_committed(why: &str) -> String {
+    if why.starts_with(COMMIT_UNANSWERED) { why.to_string() } else { format!("transaction rolled back: {}", why) }
+}
+
 /// The database layer registers once.
 pub fn register(hooks: Hooks) {
     let _ = HOOKS.set(hooks);

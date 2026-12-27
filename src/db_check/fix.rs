@@ -62,7 +62,7 @@ pub fn apply(
     hazard_n: usize,
     option_m: usize,
 ) -> Result<String, String> {
-    let result = super::run(file, source, db_url)?;
+    let result = super::run(file, source, db_url)?.whole()?;
     let migrations = Migrations::for_url(db_url);
     let ordered = report::ordered(&result.hazards);
     let Some(hazard) = ordered.get(hazard_n.wrapping_sub(1)) else {
@@ -150,7 +150,7 @@ fn write_program(file: &str, before: &str, after: &str) -> Result<(), String> {
     {
         return Err(format!("the rewritten program would be refused, so {} is left as it was: {}", file, refused.lines().next().unwrap_or("")));
     }
-    std::fs::write(file, after).map_err(|e| format!("could not write {}: {}", file, e))
+    crate::write_whole(std::path::Path::new(file), after).map_err(|e| format!("could not write {}: {}", file, e))
 }
 
 /// Write the migration as its numbered file, then apply the directory as
@@ -168,7 +168,7 @@ fn apply_migration(name: &str, sql: &str, migrations: &Migrations, log: &mut Str
                 let _ = std::fs::remove_file(&path);
                 format!("{}\n  ({} is taken away again)", e, path)
             })?;
-            writeln!(log, "{} (crow db apply {} {})", said, migrations.dir, url).ok();
+            writeln!(log, "{} (crow db apply {} {})", said, migrations.dir, crow_db::shown_url(url)).ok();
         }
         None if migrations.offline => {
             writeln!(log, "the schema read from {}/ holds it now — `crow db apply {} <url>` applies it to a database", migrations.dir, migrations.dir).ok();
@@ -190,7 +190,7 @@ fn reverify(
 ) -> Result<(), String> {
     // The file must still parse.
     crate::build(source).map_err(|e| format!("fix broke the file — reverted needed: {}", e))?;
-    let after = super::run(file, source, db_url)?;
+    let after = super::run(file, source, db_url)?.whole()?;
     let same_kind_same_place = after.hazards.iter().any(|h| {
         std::mem::discriminant(&h.kind) == std::mem::discriminant(&fixed.kind)
             && h.span.0 == fixed.span.0
@@ -217,8 +217,8 @@ fn reverify(
 ///   x = query[.. 'SELECT col FROM t WHERE k = ?' ..]
 ///   d = x.col[0] + delta
 ///   query[.. 'UPDATE t SET col = ?' .., [d, ..]]
-/// becomes an in-database increment; the derived assign is removed when it
-/// has no other use.
+/// becomes an in-database increment, where it writes the same number; the
+/// derived assign is removed when it has no other use.
 fn fuse_lost_update(source: &str, hazard: &Hazard) -> Result<String, String> {
     let HazardKind::LostUpdate {
         column, read_line, write_line, ..
@@ -251,8 +251,13 @@ fn fuse_lost_update(source: &str, hazard: &Hazard) -> Result<String, String> {
     }
 
     // Find `param_var = <read>.col[0] + delta` and extract the delta text.
-    let (delta, derived) = find_delta_var(&stmts, param_var, column, *read_line, *write_line)
-        .ok_or("the derivation is not the canonical read + delta shape")?;
+    // (written twice from one read, the row holds the last alone)
+    let between = |c: &SqlCall| *read_line < c.line && c.line < *write_line;
+    if facts.calls.iter().any(|c| between(c) && c.kind != SqlKind::Select && (c.table.is_none() || c.table == update.table)) {
+        return Err("the row is written between its read and this write — rewrite it by hand".into());
+    }
+    let (delta, derived) = find_delta(&stmts, param_var, column, read, update)
+        .ok_or("what is written is not the column's value as it was read plus a variable, worked out once where it is written — rewrite it by hand")?;
 
     let mut lines: Vec<String> = source.lines().map(|l| l.to_string()).collect();
     let wl = *write_line - 1; // 0-indexed
@@ -350,52 +355,119 @@ fn code_of(line: &str) -> String {
     out
 }
 
-/// Find `var = <expr>.col[0] + delta` (either operand order), the last that
-/// is set between the read's line and the write's: the delta's name, and
-/// the line. Another function may work out one of the same name.
-fn find_delta_var(stmts: &[Stmt], var: &str, col: &str, read_line: usize, write_line: usize) -> Option<(String, usize)> {
-    fn search(stmts: &[Stmt], line: &mut usize, var: &str, found: &mut dyn FnMut(usize, &Expr)) {
+/// A name given a value: the line, the block it stands in, and the value of
+/// a plain assignment (a loop's variable has none, nor a name whose field or
+/// item is set).
+struct Given<'a> {
+    line: usize,
+    block: usize,
+    name: String,
+    value: Option<&'a Expr>,
+}
+
+/// A program's names as its lines give them values, and where each line
+/// stands: its block, and the loop around it (0 for none), known by the
+/// block of its body.
+#[derive(Default)]
+struct Walk<'a> {
+    line: usize,
+    /// The block each block stands in, by number (0 for the program).
+    inside: Vec<usize>,
+    given: Vec<Given<'a>>,
+    places: std::collections::BTreeMap<usize, (usize, usize)>,
+}
+
+impl<'a> Walk<'a> {
+    fn block(&mut self, stmts: &'a [Stmt], inside: usize, around: usize) {
+        self.inside.push(inside);
+        let block = self.inside.len();
         for stmt in stmts {
+            if let Stmt::Line(n) = stmt {
+                self.line = *n;
+                continue;
+            }
+            let line = self.line;
+            self.places.entry(line).or_insert((block, around));
+            let mut give = |name: &str, value: Option<&'a Expr>| self.given.push(Given { line, block, name: name.to_string(), value });
             match stmt {
-                Stmt::Line(n) => *line = *n,
-                Stmt::Assign { name, value } if name == var => found(*line, value),
-                Stmt::FnDecl { body, .. } | Stmt::For { body, .. } | Stmt::While { body, .. } => search(body, line, var, found),
-                Stmt::If { then_body, else_body, .. } => {
-                    search(then_body, line, var, found);
-                    if let Some(eb) = else_body {
-                        search(eb, line, var, found);
+                Stmt::Assign { name, value } => give(name, Some(value)),
+                Stmt::For { var, .. } => give(var, None),
+                Stmt::FieldAssign { object, .. } | Stmt::IndexAssign { object, .. } => {
+                    let mut root = object;
+                    while let Expr::FieldAccess { object, .. } | Expr::Call { callee: object, .. } = root {
+                        root = object;
+                    }
+                    if let Expr::Ident(name) = root {
+                        give(name, None);
                     }
                 }
                 _ => {}
             }
-        }
-    }
-    let mut last = None;
-    search(stmts, &mut 0, var, &mut |line, value| {
-        if read_line < line && line < write_line {
-            let delta = match value {
-                Expr::BinOp { left, op: BinOp::Add, right } => match (left.as_ref(), right.as_ref()) {
-                    (l, Expr::Ident(d)) if is_col_zero_index(l, col) => Some(d.clone()),
-                    (Expr::Ident(d), r) if is_col_zero_index(r, col) => Some(d.clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            last = Some((delta, line));
-        }
-    });
-    last.and_then(|(delta, line)| Some((delta?, line)))
-}
-
-fn is_col_zero_index(e: &Expr, col: &str) -> bool {
-    if let Expr::Call { callee, args } = e {
-        if args.len() == 1 && matches!(args[0], Expr::Int(0)) {
-            if let Expr::FieldAccess { field, .. } = callee.as_ref() {
-                return field == col;
+            match stmt {
+                Stmt::If { then_body, else_body, .. } => {
+                    self.block(then_body, block, around);
+                    self.block(else_body.as_deref().unwrap_or_default(), block, around);
+                }
+                Stmt::For { body, .. } | Stmt::While { body, .. } => self.block(body, block, self.inside.len() + 1),
+                Stmt::FnDecl { body, .. } | Stmt::Derive { body, .. } => self.block(body, 0, 0),
+                // (what a collecting loop in it assigns, too)
+                _ => {
+                    let own = if let Stmt::Assign { name, .. } = stmt { name.as_str() } else { "" };
+                    let more = crate::lower::assigned(std::slice::from_ref(stmt)).into_iter().filter(|n| n != own);
+                    self.given.extend(more.map(|name| Given { line, block, name, value: None }));
+                }
             }
         }
     }
-    false
+
+    /// Whether a block is another, or stands in it.
+    fn within(&self, mut block: usize, other: usize) -> bool {
+        while block != other && block != 0 {
+            block = self.inside[block - 1];
+        }
+        block == other
+    }
+}
+
+/// The delta `var` is worked out with, `var = read.col[0] + delta` (either
+/// operand order), and the line that does — where the statement written
+/// with it writes what `col = col + delta` does: worked out from what this
+/// read answered, once, in the block of the write, which the read always
+/// comes before and no loop does alone, with nothing it stands on given
+/// another value by then: the read's answer, the delta, or what says which
+/// row.
+fn find_delta(stmts: &[Stmt], var: &str, col: &str, read: &SqlCall, update: &SqlCall) -> Option<(String, usize)> {
+    let mut walk = Walk::default();
+    walk.block(stmts, 0, 0);
+    let row = read.result_var.as_deref()?;
+    let between: Vec<&Given> = walk.given.iter().filter(|g| read.line < g.line && g.line < update.line).collect();
+    let mut of_var = between.iter().filter(|g| g.name == var);
+    let (Some(derived), None) = (of_var.next(), of_var.next()) else { return None };
+    let Some(Expr::BinOp { left, op: BinOp::Add, right }) = derived.value else { return None };
+    let delta = match (left.as_ref(), right.as_ref()) {
+        (l, Expr::Ident(d)) if is_first_of(l, row, col) => d,
+        (Expr::Ident(d), r) if is_first_of(r, row, col) => d,
+        _ => return None,
+    };
+    let ((read_block, read_loop), (block, write_loop)) = (walk.places.get(&read.line)?, walk.places.get(&update.line)?);
+    let moved = |name: &str, from: usize| between.iter().any(|g| g.name == name && g.line > from);
+    let mut says_which = update.where_eq.iter().filter_map(|(_, held)| match (held, update.params.as_ref()?) {
+        (Rhs::Placeholder(n), params) => match params.get(*n)? {
+            ParamLit::Var(name) => name.as_deref(),
+            _ => None,
+        },
+        _ => None,
+    });
+    let once = derived.block == *block && read_loop == write_loop && walk.within(*block, *read_block);
+    let kept = once && !moved(row, read.line) && !moved(delta, derived.line) && !says_which.any(|n| moved(n, read.line));
+    kept.then(|| (delta.clone(), derived.line))
+}
+
+/// Whether a value is `row.col[0]`.
+fn is_first_of(e: &Expr, row: &str, col: &str) -> bool {
+    let Expr::Call { callee, args } = e else { return false };
+    matches!(args.as_slice(), [Expr::Int(0)])
+        && matches!(callee.as_ref(), Expr::FieldAccess { object, field } if field == col && matches!(object.as_ref(), Expr::Ident(name) if name == row))
 }
 
 /// Wrap contiguous write lines in a generated fn + transact call. The
@@ -516,6 +588,56 @@ mod tests {
         assert!(!alone.contains("balance = row"), "{}", alone);
         let said = fuse_lost_update(&format!("use db\n\n{}", one("deposit", "amount", "other")), &hazard(4)).unwrap_err();
         assert!(said.contains("the row written is not said as the row read is"), "{}", said);
+    }
+
+    /// A write is moved into the statement only where it writes the same
+    /// number: one worked out in a branch, from a variable changed since, for
+    /// another row, or written twice or in a loop from one read had become
+    /// another balance, and the check had said the hazard was gone
+    #[test]
+    fn a_fusion_that_would_write_another_number_is_refused() {
+        let read = "    a = query[conn, 'SELECT balance FROM accounts WHERE id = ?', [acct]]\n";
+        let fused_in = |body: &str| {
+            let src = format!("use db\n\nfn pay[conn, acct, amount, fee, big]\n{}", body);
+            let line_of = |what: &str| src.lines().position(|l| l.contains(what)).unwrap() + 1;
+            let last = src.lines().count() - src.lines().rev().position(|l| l.contains("UPDATE")).unwrap();
+            let kind = HazardKind::LostUpdate { table: "accounts".into(), column: "balance".into(), read_line: line_of("SELECT balance FROM accounts WHERE id = ?"), write_line: last };
+            fuse_lost_update(&src, &Hazard { kind, file: "bank.co".into(), span: (4, last) })
+        };
+        let fused = |body: &str| fused_in(&format!("{}{}", read, body));
+        let write = "    query[conn, 'UPDATE accounts SET balance = ? WHERE id = ?', [bal, acct]]\n";
+        for (what, body) in [
+            ("in a branch", format!("    bal = 0\n    if big\n        bal = a.balance[0] + fee\n    else\n        bal = a.balance[0] + amount\n{}", write)),
+            ("in one branch alone", format!("    if big\n        bal = a.balance[0] + amount\n{}", write)),
+            ("then held to a least", format!("    bal = a.balance[0] + amount\n    bal = max[bal, 0]\n{}", write)),
+            ("the delta moved", format!("    bal = a.balance[0] + amount\n    amount = amount * 2\n{}", write)),
+            ("the row moved", format!("    bal = a.balance[0] + amount\n    acct = acct + 1\n{}", write)),
+            ("the row moved by a loop", format!("    bal = a.balance[0] + amount\n    for acct in [1, 2]\n        log[acct]\n{}", write)),
+            ("the answer read again", format!("    a = query[conn, 'SELECT balance FROM accounts WHERE id = 2']\n    bal = a.balance[0] + amount\n{}", write)),
+            ("another answer", format!("    b = query[conn, 'SELECT balance FROM savings WHERE id = ?', [acct]]\n    bal = b.balance[0] + amount\n{}", write)),
+            ("in a loop", format!("    for fee in [1, 2]\n        bal = a.balance[0] + fee\n    {}", write)),
+            ("written twice", format!("    bal = a.balance[0] + fee\n{}    due = a.balance[0] + amount\n{}", write, write.replace("bal,", "due,"))),
+        ] {
+            let said = fused(&body).unwrap_err();
+            assert!(said.ends_with("— rewrite it by hand"), "{}: {}", what, said);
+        }
+        let of_each = format!("    for i in [1, 2]\n    {}", read);
+        for (what, body) in [
+            ("read in one loop, written in the next", format!("{}    for j in [1, 2]\n        bal = a.balance[0] + amount\n    {}", of_each, write)),
+            ("read in a branch", format!("    a = query[conn, 'SELECT balance FROM savings WHERE id = 2']\n    if big\n    {}    bal = a.balance[0] + amount\n{}", read, write)),
+        ] {
+            let said = fused_in(&body).unwrap_err();
+            assert!(said.ends_with("— rewrite it by hand"), "{}: {}", what, said);
+        }
+        // the shapes that write the same: beside a guard on it, in the branch
+        // of the write, in the loop of the read's own
+        let guarded = fused(&format!("    bal = a.balance[0] + amount\n    if bal lt 0\n        return 'too little'\n{}", write)).unwrap();
+        assert!(guarded.contains("SET balance = balance + ? WHERE id = ?', [amount, acct]]") && guarded.contains("bal = a.balance[0] + amount"), "{}", guarded);
+        let within = fused(&format!("    if big\n        amount = amount * 2\n        bal = amount + a.balance[0]\n    {}", write)).unwrap();
+        let each = fused_in(&format!("{}        bal = a.balance[0] + amount\n    {}", of_each, write)).unwrap();
+        for within in [within, each] {
+            assert!(within.contains("SET balance = balance + ? WHERE id = ?', [amount, acct]]") && !within.contains("bal ="), "{}", within);
+        }
     }
 
     #[test]

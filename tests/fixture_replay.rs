@@ -71,6 +71,84 @@ fn a_programs_tests_run_from_what_a_recording_kept() {
     }
 }
 
+/// A recording reads the server and changes nothing on it: a function that
+/// writes, which a `SELECT` calls, is refused by the server, whose session
+/// is a read-only one, and a write of the program's is not sent (the test
+/// runs before it as any test does, and makes each once). What the driver
+/// says to the server is no effect of the program's (the baseline had
+/// held each `send[…]`), and nothing kept beside the program has the
+/// password in its connection's address.
+#[test]
+fn a_recording_changes_nothing() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let Some(db) = Scratch::new(root.join("crow_pg_record")) else { return };
+    assert!(
+        db.psql(
+            "CREATE TABLE trades (sym TEXT NOT NULL); INSERT INTO trades VALUES ('AAPL'); CREATE TABLE paid (n INTEGER); \
+             CREATE FUNCTION settled(k INTEGER) RETURNS INTEGER LANGUAGE sql AS 'INSERT INTO paid VALUES (k) RETURNING n'"
+        ),
+        "the tables are seeded"
+    );
+    let app = root.join("crow_record_app");
+    let _ = std::fs::remove_dir_all(&app);
+    std::fs::create_dir_all(&app).unwrap();
+    let source = format!(
+        "use web, ui, db
+
+conn = connect['postgres://crow:s3cret@127.0.0.1:{}/postgres']
+said = ''
+
+derive book
+    return query[conn, 'SELECT sym FROM trades']
+
+fn settle[]
+    r = query[conn, 'SELECT settled(1) AS n']
+    said = 'refused'
+    if r.ok
+        said = 'settled'
+
+fn add[]
+    query[conn, 'INSERT INTO trades (sym) VALUES (?)', ['TSLA']]
+
+view home[]
+    return div[p['`len[book]` trades, `said`'], button['settle', click = settle], button['add', click = add]]
+
+page['/', home]
+serve[3000]
+
+test the_book_is_read[]
+    a = app[home]
+    click[a, settle]
+    click[a, add]
+    h = html[a]
+    assert['2 trades, settled' in h]
+",
+        db.port
+    );
+    std::fs::write(app.join("main.co"), source).unwrap();
+    let said = crow(&app, &["check", "--record-fixtures", "main.co"]);
+    assert!(said.contains("recorded SELECT sym FROM trades"), "{}", said);
+    assert!(!said.contains("s3cret"), "{}", said);
+    let holds = |table: &str, n: usize| db.psql(&format!("SELECT 1 / (CASE WHEN count(*) = {} THEN 1 ELSE 0 END) FROM {}", n, table));
+    assert!(holds("paid", 1) && holds("trades", 2), "the recording wrote to the server: {}", said);
+    let mut kept = Vec::new();
+    let mut folders = vec![app.join(".crow")];
+    while let Some(folder) = folders.pop() {
+        for path in std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                kept.push((path.clone(), String::from_utf8_lossy(&std::fs::read(&path).unwrap()).to_string()));
+            }
+        }
+    }
+    let baseline = kept.iter().find(|(path, _)| path.ends_with("baseline/main/scenario.main.the_book_is_read.txt")).unwrap_or_else(|| panic!("no baseline of the scenario: {}", said));
+    assert!(baseline.1.contains("INSERT INTO trades") && !baseline.1.contains("send["), "{}", baseline.1);
+    for (path, text) in &kept {
+        assert!(!text.contains("s3cret"), "{} holds the password: {}", path.display(), text);
+    }
+}
+
 /// A request's program: a page showing what a server at `port` said to a
 /// GET of `/{path}`.
 fn asking(port: u16, path: &str) -> String {

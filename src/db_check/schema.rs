@@ -24,6 +24,9 @@ pub struct TableSchema {
     /// "REAL"); none when only the table's name is known
     pub columns: BTreeMap<String, String>,
     pub unique: Vec<UniqueRule>,
+    /// It has columns the script does not name: a child's its parents have,
+    /// those of a table made `AS SELECT` or `LIKE` another.
+    pub open: bool,
     /// A view: its rows are what its query makes them, and no index is its.
     pub view: bool,
 }
@@ -49,7 +52,7 @@ impl TableSchema {
     /// of the name.
     pub fn has_column(&self, name: &str) -> bool {
         let name = name.to_lowercase();
-        self.columns.is_empty() || self.columns.contains_key(&name) || is_row_id(&name) || matches!(name.as_str(), "xmin" | "xmax" | "tableoid")
+        self.open || self.columns.is_empty() || self.columns.contains_key(&name) || is_row_id(&name) || matches!(name.as_str(), "xmin" | "xmax" | "tableoid")
     }
 
     /// Whether a unique rule allows at most one of the rows a check looks
@@ -193,7 +196,29 @@ pub fn from_sql_dir(dir: &str) -> Result<Schema, String> {
     from_sql(&all)
 }
 
-pub fn from_sql(ddl: &str) -> Result<Schema, String> {
+/// A script's SQL, without what is only `psql`'s: a command of its own (a
+/// line that begins with a backslash), and the rows a dump writes after a
+/// `COPY … FROM stdin;`, a line each up to `\.` (an apostrophe in one had
+/// hidden the tables made after it).
+fn sql_of(script: &str) -> String {
+    let mut out = String::new();
+    let mut lines = script.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with('\\') {
+            continue;
+        }
+        out.push_str(line);
+        let words: Vec<String> = line.split_whitespace().map(|w| w.trim_end_matches(';').to_uppercase()).collect();
+        let rows_follow = words.first().is_some_and(|w| w == "COPY") && words.windows(2).any(|w| w[0] == "FROM" && w[1] == "STDIN") && line.trim_end().ends_with(';');
+        if rows_follow && lines.clone().any(|l| l.trim_end() == "\\.") {
+            lines.by_ref().find(|l| l.trim_end() == "\\.");
+        }
+    }
+    out
+}
+
+pub fn from_sql(script: &str) -> Result<Schema, String> {
+    let ddl = &sql_of(script);
     let mut schema = Schema {
         backend: "offline".into(),
         ..Default::default()
@@ -232,7 +257,16 @@ impl Schema {
                 for constraint in &ct.constraints {
                     ts.add_constraint(constraint);
                 }
+                // (a column that counts by itself has a sequence of its own)
+                for column in ct.columns.iter().filter(|c| counts_by_itself(c)) {
+                    self.tables.insert(format!("{}_{}_seq", tname, column.name.value.to_lowercase()), TableSchema::default());
+                }
+                ts.open = ct.inherits.is_some() || ts.columns.is_empty();
                 self.tables.insert(tname, ts);
+            }
+            // (read as a table: `SELECT last_value FROM ids`)
+            sql::Statement::CreateSequence { name, .. } => {
+                self.tables.insert(name_of(&name), TableSchema::default());
             }
             sql::Statement::CreateView(cv) => {
                 let columns = cv.columns.iter().map(|c| (c.name.value.to_lowercase(), String::new())).collect();
@@ -269,6 +303,12 @@ impl Schema {
             _ => {}
         }
     }
+}
+
+/// Whether a column counts by itself: `SERIAL`, or `GENERATED … AS IDENTITY`.
+fn counts_by_itself(c: &sql::ColumnDef) -> bool {
+    let kind = c.data_type.to_string().to_uppercase();
+    kind.contains("SERIAL") || c.options.iter().any(|o| matches!(&o.option, sql::ColumnOption::Generated { generation_expr: None, .. }))
 }
 
 impl TableSchema {

@@ -298,7 +298,7 @@ fn crow_main() {
                 }
                 let source = read_file(filename);
                 let url = db_url.clone().or_else(crowfile_db_url);
-                match db_check::run(filename, &source, url.as_deref()) {
+                match db_check::run(filename, &source, url.as_deref()).and_then(db_check::RunResult::whole) {
                     Ok(result) => {
                         let ordered = db_check::report::ordered(&result.hazards);
                         if ordered.is_empty() {
@@ -4491,6 +4491,7 @@ fn cmd_check(filename: &str, verbose: bool, db_url: Option<String>, strict: bool
                 calls += db_result.sql_calls;
                 checked |= db_result.schema_checked;
                 other_db += db_result.other_db;
+                skipped = skipped.or(db_result.skipped);
                 if let Some(report) = db_check::report::render_all(&db_result.hazards, source, &fixing) {
                     findings += db_result.hazards.len();
                     reports.push((name.clone(), report));
@@ -4513,10 +4514,13 @@ fn cmd_check(filename: &str, verbose: bool, db_url: Option<String>, strict: bool
             }
             println!("{}", report);
         }
+        if let Some(e) = skipped {
+            println!("  \x1b[90mthe database checks that read the schema skipped: {}\x1b[0m", e);
+        }
         if strict {
             process::exit(1);
         }
-    } else if let Some(e) = skipped.filter(|_| calls == 0) {
+    } else if let Some(e) = skipped {
         println!("  \x1b[90mdatabase checks skipped: {}\x1b[0m", e);
     } else if checked {
         println!("  \x1b[32m✓ database checks clean\x1b[0m — {} SQL call{} verified against schema", calls, if calls == 1 { "" } else { "s" });

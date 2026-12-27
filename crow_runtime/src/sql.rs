@@ -151,17 +151,43 @@ fn past_dollars(b: &[u8], i: usize) -> (Piece, usize) {
 /// as a name out of quotes is the same one in any. Two tables read as one
 /// wake a reader for nothing; one read as two had left a page as it was.
 pub fn table_key(name: &str) -> String {
-    let last = pieces(name, Dialect::Any).filter(|(p, _)| matches!(p, Piece::Word | Piece::Quoted)).last();
-    last.map_or(name, |(_, n)| n).trim_matches(['`', '"']).to_lowercase()
+    // (SQLite reads a name in every quote one is written in: `"t"`, `` `t` ``,
+    // `[t]` and `'t'`)
+    let last = pieces(name, Dialect::Sqlite).filter(|(p, _)| matches!(p, Piece::Word | Piece::Quoted | Piece::Text)).last();
+    last.map_or(name, |(_, n)| n).trim_matches(['`', '"', '\'', '[', ']']).to_lowercase()
 }
 
 /// The tables a SQL literal reads and writes: (reads, writes), each by its
-/// `table_key`. What follows FROM, JOIN, INTO, UPDATE and their like is
-/// read — every dialect Crow talks to agrees on those words.
+/// `table_key`, as any of the databases reads it: whose SQL a literal is, the
+/// compiler does not know, and one ends a string at `\'` where another goes
+/// on, or takes `[owner's name]` for a name. (Read one way alone, such a
+/// string had run on over the FROM behind it: the page of a derivation that
+/// read no table kept its first answer. A table too many wakes a reader for
+/// nothing.)
 pub fn tables_of_sql(sql: &str) -> (Vec<String>, Vec<String>) {
+    let (mut reads, mut writes) = tables_read_as(sql, Dialect::Any);
+    // (a statement with none of these is one text to all of them)
+    if sql.contains(['\\', '[', '$', '#']) || sql.contains("/*") {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Clickhouse] {
+            let (r, w) = tables_read_as(sql, dialect);
+            reads.extend(r);
+            writes.extend(w);
+        }
+    }
+    for tables in [&mut reads, &mut writes] {
+        tables.sort();
+        tables.dedup();
+    }
+    (reads, writes)
+}
+
+/// The tables a statement of one database reads and writes. What follows
+/// FROM, JOIN, INTO, UPDATE and their like is read — every dialect Crow
+/// talks to agrees on those words.
+fn tables_read_as(sql: &str, dialect: Dialect) -> (Vec<String>, Vec<String>) {
     let mut reads = Vec::new();
     let mut writes = Vec::new();
-    let toks: Vec<(Piece, &str)> = pieces(sql, Dialect::Any).filter(|(p, _)| *p != Piece::Space).collect();
+    let toks: Vec<(Piece, &str)> = pieces(sql, dialect).filter(|(p, _)| *p != Piece::Space).collect();
     let word = |i: usize| match toks.get(i) {
         Some((Piece::Word, w)) => w.to_ascii_uppercase(),
         _ => String::new(),
@@ -182,11 +208,13 @@ pub fn tables_of_sql(sql: &str) -> (Vec<String>, Vec<String>) {
         }
         let mut name = match toks.get(i)? {
             (Piece::Quoted, t) => *t,
+            // (SQLite takes a table's name in a string's quotes)
+            (Piece::Text, t) if t.starts_with('\'') => *t,
             (Piece::Word, t) if !t.starts_with(|c: char| c.is_ascii_digit()) => *t,
             _ => return None,
         };
         i += 1;
-        while mark(i, ".") && matches!(toks.get(i + 1), Some((Piece::Word | Piece::Quoted, _))) {
+        while mark(i, ".") && matches!(toks.get(i + 1), Some((Piece::Word | Piece::Quoted | Piece::Text, _))) {
             name = toks[i + 1].1;
             i += 2;
         }
@@ -249,10 +277,6 @@ pub fn tables_of_sql(sql: &str) -> (Vec<String>, Vec<String>) {
             _ => {}
         }
     }
-    reads.sort();
-    reads.dedup();
-    writes.sort();
-    writes.dedup();
     (reads, writes)
 }
 
@@ -265,8 +289,9 @@ pub struct WriteKeys {
     /// A value every row of the write has in a column: an INSERT's values
     /// (one per row), the equalities of an UPDATE's or DELETE's WHERE.
     pub known: Vec<(String, serde_json::Value)>,
-    /// Columns an UPDATE sets, or an upsert may: a row can move between any
-    /// two values of these.
+    /// Columns an UPDATE sets, or an upsert may, as they are written there
+    /// (a column out of quotes is the same one in any case): a row can move
+    /// between any two values of these.
     pub changed: Vec<String>,
     /// Whether `known` is all the write touches. It is not for a WHERE with
     /// anything but equalities joined by AND, for no WHERE, for an INSERT of
@@ -329,29 +354,26 @@ pub fn write_keys(sql: &str, params: &[serde_json::Value]) -> Option<WriteKeys> 
                 let set = upper.iter().skip(from).position(|t| t == "SET")? + from;
                 let end = where_at.unwrap_or(toks.len());
                 let mut j = set + 1;
-                // (`SET (a, b) = (?, ?)`: what it sets is not read)
-                if toks.get(j).is_some_and(|t| t == "(") {
-                    return Some(WriteKeys { table, known: vec![], changed: vec![], exact: false });
-                }
                 while j < end {
-                    if toks.get(j + 1).map(|t| t.as_str()) == Some("=") {
-                        changed.push(clean(&toks[j]));
-                        // the value's own parameters are counted, not kept
-                        let mut k = j + 2;
-                        let mut depth = 0;
-                        while k < end && (depth > 0 || toks[k] != ",") {
-                            match toks[k].as_str() {
-                                "?" => next_param += 1,
-                                "(" => depth += 1,
-                                ")" => depth -= 1,
-                                _ => {}
-                            }
-                            k += 1;
-                        }
-                        j = k + 1;
-                    } else {
-                        j += 1;
+                    // (`SET (a, b) = (?, ?)`, first or after another, and
+                    // `SET [a] = ?`: what it sets is not read)
+                    if toks.get(j + 1).map(|t| t.as_str()) != Some("=") {
+                        return Some(WriteKeys { table, known: vec![], changed: vec![], exact: false });
                     }
+                    changed.push(clean(&toks[j]));
+                    // the value's own parameters are counted, not kept
+                    let mut k = j + 2;
+                    let mut depth = 0;
+                    while k < end && (depth > 0 || toks[k] != ",") {
+                        match toks[k].as_str() {
+                            "?" => next_param += 1,
+                            "(" | "[" => depth += 1,
+                            ")" | "]" => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    j = k + 1;
                 }
             }
             let Some(w) = where_at else {
@@ -544,8 +566,22 @@ mod tests {
         assert_eq!(w("SELECT a FROM ((trades), marks JOIN (orders, notes) ON true) WHERE a IN (1, b)"), says("marks notes orders trades", ""));
         assert_eq!(w("SELECT a FROM generate_series(1, n) g, trades"), says("generate_series trades", ""));
         assert_eq!(w("SELECT a FROM trades WHERE a = 'x from y' UNION SELECT a, b FROM orders"), says("orders trades", ""));
+        // (as whichever database the statement is for reads it: a string that
+        // ends at `\'` in one and goes on in another, a name in brackets or in
+        // a string's quotes)
+        assert_eq!(w(r"SELECT replaceAll(a, '\'', '') AS a FROM trades"), says("trades", ""));
+        assert_eq!(w(r"SELECT replace(a, E'\'', '') AS a FROM trades JOIN orders ON true"), says("orders trades", ""));
+        assert_eq!(w(r"UPDATE trades SET a = '\' WHERE b = 'x'"), says("", "trades"));
+        assert_eq!(w("SELECT [owner's name] AS a FROM trades"), says("trades", ""));
+        assert_eq!(w("SELECT a # it's\n FROM trades"), says("trades", ""));
+        for name in ["[Trades]", "'trades'", "`trades`", "main.'trades'", "[main].[trades]"] {
+            assert_eq!(w(&format!("SELECT a FROM {}", name)), says("trades", ""), "{}", name);
+            assert_eq!(w(&format!("INSERT INTO {} (a) VALUES (?)", name)), says("", "trades"), "{}", name);
+        }
+        assert_eq!(w("SELECT a FROM [my trades]"), w("SELECT a FROM \"my trades\""));
         assert_eq!(table_key("\"Public\".\"Trades\""), "trades");
         assert_eq!(table_key("trades"), "trades");
+        assert_eq!(table_key("[My Trades]"), "my trades");
     }
 
     /// The parameters of a value's calls are counted, so the WHERE's are its
@@ -555,6 +591,10 @@ mod tests {
         let k = write_keys("UPDATE cards SET note = coalesce(?, ?), stars = -1 WHERE board = ?", &[json!("a"), json!("b"), json!(2)]).unwrap();
         assert_eq!((k.known, k.changed, k.exact), (vec![("board".to_string(), json!(2))], vec!["note".to_string(), "stars".to_string()], true));
         assert!(!write_keys("UPDATE cards SET (board, pos) = (?, ?) WHERE board = ?", &[json!(1), json!(2), json!(3)]).unwrap().exact);
+        assert!(!write_keys("UPDATE cards SET pos = ?, (board, note) = (?, ?) WHERE board = ?", &[json!(1), json!(2), json!("a"), json!(3)]).unwrap().exact);
+        assert!(!write_keys("UPDATE cards SET [board] = 3 WHERE board = 2", &[]).unwrap().exact);
+        let k = write_keys("UPDATE cards SET tags = ['a', 'b'], stars = ? WHERE board = ?", &[json!(4), json!(2)]).unwrap();
+        assert_eq!((k.known, k.changed, k.exact), (vec![("board".to_string(), json!(2))], vec!["tags".to_string(), "stars".to_string()], true));
         assert!(!write_keys("DELETE FROM trades WHERE qty>=?", &[json!(5)]).unwrap().exact);
         assert_eq!(read_keys("SELECT * FROM trades WHERE qty>=?"), None);
         let k = write_keys("INSERT INTO Main.Trades (a, b) VALUES (-1, 'it''s') -- the first", &[]).unwrap();

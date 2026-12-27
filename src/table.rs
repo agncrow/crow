@@ -3330,6 +3330,13 @@ pub fn answers_a_socket(name: &str) -> bool {
     rows_named(bare).any(|r| matches!(r.ret, Kind::Socket))
 }
 
+/// Whether the builtin of this name answers a stream: a connection made, or
+/// one waited for, that the program talks on.
+pub fn answers_a_stream(name: &str) -> bool {
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    rows_named(bare).any(|r| matches!(r.ret, Kind::Stream))
+}
+
 /// Held to the handler's commit (its kind says: a session's, a database
 /// write, mail).
 pub fn held(name: &str) -> bool {

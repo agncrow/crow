@@ -10,6 +10,10 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// How the reason of a wait that a stop ended begins, wherever in a longer
+/// one it stands: `cancelled: nobody waits for this query any more`.
+pub const NOBODY_WAITS: &str = "cancelled: nobody waits for this ";
+
 thread_local! {
     static CURRENT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }

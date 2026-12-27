@@ -109,15 +109,23 @@ fn statement_does(s: &sqlparser::ast::Statement) -> Does {
 }
 
 fn query_does(q: &sqlparser::ast::Query) -> Does {
+    let own = body_does(q.body.as_ref());
+    let named = q.with.iter().flat_map(|w| &w.cte_tables).any(|cte| query_does(&cte.query) != Does::Reads);
+    if named && own == Does::Reads { Does::Writes { reads_back: true } } else { own }
+}
+
+/// What a query's body does; of a `UNION`, what either side does.
+fn body_does(body: &sqlparser::ast::SetExpr) -> Does {
     use sqlparser::ast::SetExpr;
-    let own = match q.body.as_ref() {
+    match body {
         SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => statement_does(s),
         SetExpr::Select(select) if select.into.is_some() => Does::Writes { reads_back: false },
         SetExpr::Query(inner) => query_does(inner),
+        SetExpr::SetOperation { left, right, .. } => match (body_does(left), body_does(right)) {
+            (Does::Reads, does) | (does, _) => does,
+        },
         _ => Does::Reads,
-    };
-    let named = q.with.iter().flat_map(|w| &w.cte_tables).any(|cte| query_does(&cte.query) != Does::Reads);
-    if named && own == Does::Reads { Does::Writes { reads_back: true } } else { own }
+    }
 }
 
 /// Whether a statement writes, for the compiler's effect kinds: handed
@@ -391,6 +399,8 @@ mod tests {
             ("WITH gone AS (DELETE FROM t WHERE n = ? RETURNING n) SELECT count(*) FROM gone", writes(true)),
             ("EXPLAIN ANALYZE DELETE FROM t", writes(true)),
             ("SELECT n INTO copied FROM t", writes(false)),
+            ("SELECT n INTO copied FROM t UNION SELECT 3", writes(false)),
+            ("SELECT 3 UNION ALL SELECT n FROM t EXCEPT SELECT 4", Does::Reads),
             ("INSERT INTO t (n) VALUES (?) RETURNING n", writes(true)),
             ("PRAGMA foreign_keys = 1", writes(false)),
             ("WITH x AS (SELECT 1 AS n) SELECT n FROM x", Does::Reads),

@@ -35,16 +35,27 @@ impl Failure {
     }
 
     /// Whether a stop left the statement: its answer is still on its way.
+    /// (A server may say "cancelled" too: `RAISE EXCEPTION 'cancelled …'`.)
     fn abandoned(&self) -> bool {
-        self.reason.starts_with("cancelled") || self.reason.contains(": cancelled")
+        self.reason.contains(crow_runtime::cancel::NOBODY_WAITS)
     }
 }
 
 /// What a statement says whose connection was lost before its answer: that
 /// it failed is not known, where it writes.
 fn lost_midway(reason: &str, reads: bool) -> String {
-    let unknown = if reads { "" } else { ", and whether it took effect is not known" };
+    let unknown = if reads { String::new() } else { format!(", and {}", crate::OUTCOME_UNKNOWN) };
     format!("the database does not answer: the connection was lost while the statement ran ({}){}", reason, unknown)
+}
+
+/// The state a driver notes that its server is ready in, once a transaction
+/// failed on the connection: Postgres's letter (`E`) by its number. No note,
+/// or `I`, is a connection in no transaction.
+const IN_FAILED: &str = "69";
+
+/// Whether a connection was in a transaction a program began by hand.
+fn in_transaction(state: &str) -> bool {
+    !matches!(state, "" | "73")
 }
 
 /// The driver's calls, each the row of the module written in Crow:
@@ -289,32 +300,52 @@ impl Driven {
                     crow_runtime::sys::close(&s);
                 }
                 Some(s) => return Ok(s),
-                None => return calls.with(|c| c.open(&self.parts)).map_err(|f| unanswered(self.url.backend, f.reason)),
+                None => return self.open_stream(calls),
             }
         }
     }
 
-    fn give_back(&self, s: CrowStream) {
+    fn open_stream(&self, calls: &Holder) -> Result<CrowStream, String> {
+        calls.with(|c| c.open(&self.parts)).map_err(|f| unanswered(self.url.backend, f.reason))
+    }
+
+    /// A connection back in the pool, that was in the state `before` as its
+    /// statement began. One the statement itself left in a failed transaction
+    /// (`BEGIN; …; COMMIT` sent as one, and refused half way) is let go: it
+    /// had refused every statement after it.
+    fn give_back(&self, s: CrowStream, before: &str) {
+        if !in_transaction(before) && crow_runtime::sys::noted(&s, "state") == IN_FAILED {
+            return crow_runtime::sys::close(&s);
+        }
         self.idle.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+    }
+
+    /// The pool's idle connections let go, one of the pool being lost: they
+    /// are as old, and went as it did (a firewall that forgot them, a server
+    /// that was replaced), each to be found so by a statement of its own.
+    fn let_idle_go(&self) {
+        let idle = std::mem::take(&mut *self.idle.lock().unwrap_or_else(|p| p.into_inner()));
+        idle.iter().for_each(crow_runtime::sys::close);
     }
 
     /// Run a statement on a connection of the pool: an idle one, or one
     /// the driver opens. One whose connection is lost under it is made once
-    /// more on another, when it only reads: a write may have landed before
-    /// the connection went, and is not made twice. A call a stop abandoned is
-    /// cancelled on the server and its connection let go.
+    /// more, on one opened for it, when it only reads: a write may have landed
+    /// before the connection went, and is not made twice. A call a stop
+    /// abandoned is cancelled on the server and its connection let go.
     fn with_stream<T>(&self, reads: bool, op: impl Fn(&dyn Calls, &CrowStream) -> Result<T, Failure>) -> Result<T, String> {
         // (a stop waits for this: the statement the server runs is stopped
         // there before the program is gone)
         let _flight = crow_runtime::cancel::in_flight_guard();
         let _slot = self.slots.take();
         let calls = calls_for(self.url.backend)?;
-        let mut tries = if reads { 2 } else { 1 };
+        let mut again = false;
         loop {
-            let s = self.take_stream(&calls)?;
+            let s = if again { self.open_stream(&calls)? } else { self.take_stream(&calls)? };
+            let before = crow_runtime::sys::noted(&s, "state");
             match calls.with(|c| op(c, &s)) {
                 Ok(v) => {
-                    self.give_back(s);
+                    self.give_back(s, &before);
                     return Ok(v);
                 }
                 Err(f) if f.abandoned() => {
@@ -324,14 +355,15 @@ impl Driven {
                 }
                 Err(f) if f.lost => {
                     crow_runtime::sys::close(&s);
-                    tries -= 1;
-                    if tries == 0 {
+                    self.let_idle_go();
+                    if again || !reads {
                         return Err(lost_midway(&f.reason, reads));
                     }
+                    again = true;
                     eprintln!("crow db: the {} connection to {} was lost ({}); reconnecting", self.url.backend, self.url.shown(), f.reason);
                 }
                 Err(f) => {
-                    self.give_back(s);
+                    self.give_back(s, &before);
                     return Err(f.reason);
                 }
             }
@@ -418,7 +450,7 @@ impl CrowDb for Driven {
             return Err("cancelled: nobody waits for this query any more".to_string());
         }
         let p = Self::params_json(params);
-        self.with_stream(!crate::writes(self.dialect(), sql), |c, s| c.query(&self.parts, s, sql, &p))
+        self.with_stream(crate::only_reads(self.dialect(), sql), |c, s| c.query(&self.parts, s, sql, &p))
     }
 
     fn exec(&self, sql: &str, params: &[serde_json::Value]) -> Result<i64, String> {
@@ -477,17 +509,18 @@ impl CrowDb for Driven {
             // opened one past what the pool allows)
             let slot = self.slots.take();
             let calls = calls_for(self.url.backend)?;
-            let mut again = true;
+            let mut again = false;
             loop {
-                let s = self.take_stream(&calls)?;
+                let s = if again { self.open_stream(&calls)? } else { self.take_stream(&calls)? };
                 match calls.with(|c| c.exec(&self.parts, &s, "BEGIN", "[]")) {
                     Ok(_) => return Ok(Box::new(DrivenScope { backend: self.url.backend, parts: self.parts.clone(), idle: self.idle.clone(), stream: Some(s), spoiled: None, _slot: slot }) as Box<dyn ScopeTx>),
                     // (a transaction not begun has done nothing: another)
-                    Err(f) if f.lost && again => again = false,
+                    Err(f) if f.lost && !again => again = true,
                     Err(f) if f.lost => return Err(lost_midway(&f.reason, true)),
                     Err(f) => return Err(format!("postgres begin: {}", f.reason)),
                 }
                 crow_runtime::sys::close(&s);
+                self.let_idle_go();
             }
         })())
     }
@@ -531,6 +564,18 @@ impl DrivenScope {
             f.reason
         })
     }
+
+    /// `with`, inside a savepoint: one that fails leaves the transaction one
+    /// that goes on, as a refused statement does on SQLite.
+    fn apart<T>(&mut self, savepoint: &str, op: impl FnOnce(&dyn Calls, &str, &CrowStream) -> Result<T, Failure>) -> Result<T, String> {
+        self.exec(&format!("SAVEPOINT {}", savepoint), &[])?;
+        let done = self.with(op);
+        if done.is_err() {
+            self.exec(&format!("ROLLBACK TO SAVEPOINT {}", savepoint), &[]).ok();
+        }
+        self.exec(&format!("RELEASE SAVEPOINT {}", savepoint), &[]).ok();
+        done
+    }
 }
 
 impl ScopeTx for DrivenScope {
@@ -544,20 +589,17 @@ impl ScopeTx for DrivenScope {
         self.with(|c, parts, s| c.exec(parts, s, sql, &p))
     }
 
+    fn describe(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
+        columns_of(&self.apart("crow_describe", |c, parts, s| c.describe(parts, s, sql))?)
+    }
+
     /// The driver's own bulk insert, a statement as any other: its failure
-    /// writes none of the rows. A savepoint around it keeps the transaction
-    /// one that goes on, as a refused row does on SQLite.
+    /// writes none of the rows.
     fn insert(&mut self, table: &str, frame: &CrowFrame) -> Result<i64, String> {
         if frame.nrows() == 0 {
             return Ok(0);
         }
-        self.exec("SAVEPOINT crow_insert", &[])?;
-        let done = self.with(|c, parts, s| c.insert(parts, s, table, frame));
-        if done.is_err() {
-            self.exec("ROLLBACK TO SAVEPOINT crow_insert", &[]).ok();
-        }
-        self.exec("RELEASE SAVEPOINT crow_insert", &[]).ok();
-        done
+        self.apart("crow_insert", |c, parts, s| c.insert(parts, s, table, frame))
     }
 
     fn finish(mut self: Box<Self>, commit: bool) -> Result<(), String> {
@@ -640,7 +682,7 @@ mod tests {
             Ok(())
         }
         fn query(&self, _parts: &str, _s: &CrowStream, sql: &str, params: &str) -> Result<CrowFrame, Failure> {
-            if sql == "lost" && self.lose_first && *self.opened.lock().unwrap() == 1 {
+            if sql == "SELECT lost" && self.lose_first && *self.opened.lock().unwrap() == 1 {
                 return Err(Failure::new("broken pipe", true));
             }
             if sql == "refused" {
@@ -690,6 +732,12 @@ mod tests {
                     Err(Failure::new("broken pipe", true))
                 }
                 None if sql == "SLOW" => Err(Failure::new("cancelled: nobody waits for this query any more", false)),
+                // (a server's own words)
+                None if sql == "REFUSED" => Err(Failure::new("cancelled by the night's maintenance", false)),
+                None if sql == "BEGIN; HALF; COMMIT" => {
+                    crow_runtime::sys::note(s, "state", IN_FAILED);
+                    Err(Failure::new("no table half", false))
+                }
                 None => Ok(()),
             }
         }
@@ -719,8 +767,8 @@ mod tests {
         fn insert(&self, _: &str, s: &CrowStream, table: &str, frame: &CrowFrame) -> Result<i64, Failure> {
             self.take(s, &format!("COPY {}", table)).map(|_| frame.nrows() as i64)
         }
-        fn describe(&self, _: &str, _: &CrowStream, _: &str) -> Result<CrowFrame, Failure> {
-            Ok(describe_frame(&[]))
+        fn describe(&self, _: &str, s: &CrowStream, sql: &str) -> Result<CrowFrame, Failure> {
+            self.take(s, &format!("(describe {})", sql)).map(|_| describe_frame(&[]))
         }
         fn cancel(&self, _: &str, s: &CrowStream) -> Result<(), Failure> {
             self.take(s, "(cancel)")
@@ -749,6 +797,65 @@ mod tests {
         assert_eq!(line.sent(), [format!("2: {}", ADD)]);
         db.query(ADD, &[]).unwrap();
         assert_eq!(line.sent(), [format!("3: {}", ADD)]);
+    }
+
+    /// The second try opens a connection: the pool's others went as the one
+    /// that was lost, and the first of them had been the second try
+    #[test]
+    fn a_second_try_opens_a_connection() {
+        let _turn = turn();
+        let line = Line::on("postgres", &["SELECT 1", "BEGIN"]);
+        let db = Driven::open("postgres://h/d", None).unwrap();
+        let idle = |n: usize| (0..n).for_each(|_| db.idle.lock().unwrap().push(line.open("").unwrap()));
+        idle(2);
+        db.query("SELECT 1", &[]).unwrap();
+        assert_eq!(line.sent(), ["3: SELECT 1", "4: SELECT 1"]);
+        assert_eq!(db.idle.lock().unwrap().len(), 1, "the idle ones are let go");
+        idle(2);
+        db.transact(&|_| Ok(())).unwrap();
+        assert_eq!(line.sent(), ["6: BEGIN", "7: BEGIN", "7: COMMIT"]);
+    }
+
+    /// A server's refusal is the statement's, whatever its first word: one
+    /// that said "cancelled" was taken for a stop of the program's own. A
+    /// connection a batch left in a failed transaction is not given back,
+    /// where it refused every statement after.
+    #[test]
+    fn a_refusal_is_the_statements_and_a_broken_connection_is_let_go() {
+        let _turn = turn();
+        let line = Line::on("postgres", &[]);
+        let db = Driven::open("postgres://h/d", Some(1)).unwrap();
+        assert_eq!(db.query("REFUSED", &[]).unwrap_err(), "cancelled by the night's maintenance");
+        assert_eq!(db.query("BEGIN; HALF; COMMIT", &[]).unwrap_err(), "no table half");
+        db.query("SELECT 1", &[]).unwrap();
+        assert_eq!(line.sent(), ["1: REFUSED", "1: BEGIN; HALF; COMMIT", "2: SELECT 1"]);
+    }
+
+    /// A statement is described on the transaction's own connection, inside
+    /// a savepoint: with a pool of one it had waited for itself for good
+    #[test]
+    fn a_describe_in_a_transaction_is_one_of_its_statements() {
+        let _turn = turn();
+        let line = Line::on("postgres", &[]);
+        let db = crate::DbHandle::new(Driven::open("postgres://h/d", Some(1)).unwrap());
+        db.transact(&|tx| tx.exec("UPDATE a", &[]).and_then(|_| tx.describe("SELECT 1")).map(|_| ())).unwrap();
+        assert_eq!(line.sent(), ["1: BEGIN", "1: UPDATE a", "1: SAVEPOINT crow_describe", "1: (describe SELECT 1)", "1: RELEASE SAVEPOINT crow_describe", "1: COMMIT"]);
+    }
+
+    /// A handler's commit whose answer was lost is told as one nobody knows
+    /// the end of; it had been told as refused, and rolled back
+    #[test]
+    fn a_commit_that_was_not_answered_is_not_called_refused() {
+        let _turn = turn();
+        let line = Line::on("postgres", &["COMMIT"]);
+        let db = crate::DbHandle::new(Driven::open("postgres://h/d", Some(1)).unwrap());
+        crow_runtime::txn::begin();
+        db.exec("UPDATE a", &[]).unwrap();
+        let said = crow_runtime::txn::finish(true).unwrap_err();
+        assert!(said.starts_with(crow_runtime::txn::COMMIT_UNANSWERED) && said.ends_with(crate::OUTCOME_UNKNOWN), "{}", said);
+        assert_eq!(crow_runtime::txn::not_committed(&said), said);
+        assert_eq!(crow_runtime::txn::not_committed("no such table: a"), "transaction rolled back: no such table: a");
+        assert_eq!(line.sent(), ["1: BEGIN", "1: UPDATE a", "1: COMMIT"]);
     }
 
     /// A transaction not begun has done nothing, and is begun on another
@@ -818,8 +925,9 @@ mod tests {
         register("clickhouse", fake.clone());
         let db = Driven::open("clickhouse://localhost/d", None).unwrap();
         assert_eq!(*fake.opened.lock().unwrap(), 1);
-        // the first connection is lost under the call: another opened, the call made again
-        let f = db.query("lost", &[serde_json::json!(1)]).unwrap();
+        // the first connection is lost under the call: another opened, the
+        // call, which only reads, made again
+        let f = db.query("SELECT lost", &[serde_json::json!(1)]).unwrap();
         assert_eq!(columns_of(&f).unwrap()[1].1, "[1]");
         assert_eq!(*fake.opened.lock().unwrap(), 2);
         // the server's refusal is its words, and the connection stays

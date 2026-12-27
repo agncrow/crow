@@ -24,7 +24,8 @@ const RECORD: &str = "INSERT INTO _crow_migrations (name) VALUES (?)";
 /// itself, a run that ends between the two does not apply the file again,
 /// and of two processes that start at once one applies it. A file with a
 /// statement no transaction can hold, and ClickHouse, which has none, is run
-/// as it is and then recorded.
+/// as it is and then recorded; one that begins a transaction and does not
+/// commit it is refused, since all it did would be undone, its record too.
 pub fn run_migrations(db: &dyn CrowDb, dir: &str) -> Result<i64, String> {
     let dialect = Dialect::of(db.backend_name());
     db.exec(record_table(dialect), &[])?;
@@ -58,6 +59,9 @@ pub fn run_migrations(db: &dyn CrowDb, dir: &str) -> Result<i64, String> {
 
         let refused = |e: String| format!("migration '{}': {}", name, e);
         let alone = stands_alone(dialect, &sql);
+        if alone && !ends_its_own(dialect, &sql) {
+            return Err(refused("it begins a transaction that it does not commit".to_string()));
+        }
         // (ClickHouse's HTTP interface takes one statement at a time, and
         // Postgres makes one transaction of those it is sent together)
         if dialect == Dialect::Clickhouse || (dialect == Dialect::Postgres && alone && !begins_its_own(dialect, &sql)) {
@@ -66,7 +70,12 @@ pub fn run_migrations(db: &dyn CrowDb, dir: &str) -> Result<i64, String> {
             }
             db.exec(RECORD, &record)?;
         } else if alone {
-            db.script(&sql).map_err(refused)?;
+            db.script(&sql).map_err(|e| {
+                if dialect == Dialect::Sqlite {
+                    undone_by_hand(db, &sql);
+                }
+                refused(e)
+            })?;
             db.exec(RECORD, &record)?;
         } else {
             let applied_here = std::cell::Cell::new(false);
@@ -116,7 +125,7 @@ pub fn statements(dialect: Dialect, sql: &str) -> Vec<&str> {
 }
 
 /// The words of a statement that are no name in quotes, in capitals.
-fn words(dialect: Dialect, statement: &str) -> Vec<String> {
+pub(crate) fn words(dialect: Dialect, statement: &str) -> Vec<String> {
     pieces(statement, dialect).filter(|(p, _)| *p == Piece::Word).map(|(_, w)| w.to_ascii_uppercase()).collect()
 }
 
@@ -127,7 +136,10 @@ fn stands_alone(dialect: Dialect, sql: &str) -> bool {
         || statements(dialect, sql).into_iter().any(|statement| {
             let words = words(dialect, statement);
             let word = |i: usize| words.get(i).map_or("", |w| w.as_str());
-            matches!(word(0), "VACUUM" | "PRAGMA" | "ATTACH" | "DETACH")
+            matches!(word(0), "VACUUM" | "ATTACH" | "DETACH")
+                // (the pragmas SQLite passes over in a transaction, or refuses
+                // there; it holds any other)
+                || (word(0) == "PRAGMA" && words.iter().any(|w| matches!(w.as_str(), "FOREIGN_KEYS" | "JOURNAL_MODE" | "SYNCHRONOUS" | "TEMP_STORE" | "WAL_CHECKPOINT")))
                 || (matches!(word(0), "CREATE" | "ALTER" | "DROP" | "REINDEX") && matches!(word(1), "DATABASE" | "TABLESPACE" | "SYSTEM" | "SUBSCRIPTION"))
                 // (a value added to an enum is of no use before its commit)
                 || (word(0) == "ALTER" && word(1) == "TYPE" && words.windows(2).any(|w| w == ["ADD", "VALUE"]))
@@ -138,6 +150,42 @@ fn stands_alone(dialect: Dialect, sql: &str) -> bool {
 /// Whether a file begins and ends transactions of its own.
 fn begins_its_own(dialect: Dialect, sql: &str) -> bool {
     statements(dialect, sql).into_iter().any(|s| matches!(words(dialect, s).first().map(String::as_str), Some("BEGIN" | "START" | "COMMIT" | "ROLLBACK")))
+}
+
+/// Whether every transaction a file begins is ended in it. The `BEGIN` and
+/// the `END` of a trigger's body, or of a function's written out, are the
+/// body's.
+fn ends_its_own(dialect: Dialect, sql: &str) -> bool {
+    let (mut open, mut body) = (false, false);
+    for statement in statements(dialect, sql) {
+        let words = words(dialect, statement);
+        let first = words.first().map_or("", |w| w.as_str());
+        if body {
+            body = first != "END";
+            continue;
+        }
+        match first {
+            "CREATE" => {
+                let made = words.iter().skip(1).find(|w| !matches!(w.as_str(), "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "CONSTRAINT"));
+                body = made.is_some_and(|w| matches!(w.as_str(), "TRIGGER" | "FUNCTION" | "PROCEDURE")) && words.iter().any(|w| w == "BEGIN");
+            }
+            "BEGIN" | "START" => open = true,
+            "ROLLBACK" if words.iter().any(|w| w == "TO") => {}
+            "COMMIT" | "ROLLBACK" | "END" | "ABORT" => open = false,
+            _ => {}
+        }
+    }
+    !open
+}
+
+/// The connection of a SQLite database as it was before a file that failed
+/// on it: the transaction the file began undone, and foreign keys held again
+/// where it had turned them off (a connection holds them from its start).
+fn undone_by_hand(db: &dyn CrowDb, sql: &str) {
+    let _none_is_open = db.exec("ROLLBACK", &[]);
+    if words(Dialect::Sqlite, sql).iter().any(|w| w == "FOREIGN_KEYS") {
+        let _ = db.exec("PRAGMA foreign_keys = ON", &[]);
+    }
 }
 
 #[cfg(test)]
@@ -251,11 +299,55 @@ mod tests {
             (true, "CREATE DATABASE d"),
             (true, "ALTER TYPE side ADD VALUE IF NOT EXISTS 'short'; INSERT INTO t VALUES ('short')"),
             (true, "BEGIN; CREATE TABLE t (a INT); COMMIT"),
+            (true, "PRAGMA main.foreign_keys = OFF; DROP TABLE t"),
             (false, "CREATE TABLE t (begin INT, vacuum TEXT DEFAULT 'VACUUM; CONCURRENTLY')"),
             (false, "CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET a = 1; END"),
+            (false, "PRAGMA defer_foreign_keys = ON; DELETE FROM t; PRAGMA user_version = 2"),
         ] {
             assert_eq!(stands_alone(Sqlite, sql), alone, "{}", sql);
         }
+        for (ends, sql) in [
+            (true, "BEGIN; CREATE TABLE t (a INT); COMMIT"),
+            (true, "BEGIN; INSERT INTO t VALUES (1); END; -- done"),
+            (true, "START TRANSACTION; SAVEPOINT s; ROLLBACK TO SAVEPOINT s; COMMIT"),
+            (true, "VACUUM"),
+            (true, "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; VACUUM"),
+            (false, "BEGIN; CREATE TABLE t (a INT)"),
+            (false, "BEGIN; COMMIT; BEGIN IMMEDIATE; DELETE FROM t"),
+            (false, "BEGIN; INSERT INTO t VALUES (1); ROLLBACK TO s"),
+            (false, "BEGIN; CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET a = 1; END;"),
+        ] {
+            assert_eq!(ends_its_own(Postgres, sql), ends, "{}", sql);
+        }
+    }
+
+    /// A file that begins a transaction and never commits it is refused: it
+    /// had been told as applied, and all it did was undone as the program
+    /// ended, its record with it. One whose own transaction fails half way
+    /// leaves nothing, and the connection as it was.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_transaction_of_a_files_own_is_whole() {
+        let dir = folder("own", &[("001_z.sql", "BEGIN; CREATE TABLE z (a INTEGER); INSERT INTO z VALUES (1);")]);
+        let db = crate::sqlite::CrowSqliteDb::memory().unwrap();
+        let run = || run_migrations(&db, dir.to_str().unwrap());
+        let made = || db.query("SELECT name FROM sqlite_master WHERE name IN ('y', 'z') ORDER BY name", &[]).unwrap().col_as_strings("name").unwrap();
+        assert_eq!(run(), Err("migration '001_z.sql': it begins a transaction that it does not commit".to_string()));
+        assert_eq!(made(), Vec::<String>::new());
+        std::fs::write(dir.join("001_z.sql"), "PRAGMA foreign_keys = OFF; BEGIN; CREATE TABLE z (a INTEGER); INSERT INTO missing VALUES (1); COMMIT; PRAGMA foreign_keys = ON;").unwrap();
+        assert!(run().unwrap_err().contains("no such table: missing"));
+        assert_eq!(made(), Vec::<String>::new());
+        assert_eq!(db.query("PRAGMA foreign_keys", &[]).unwrap().col_as_strings("foreign_keys").unwrap(), vec!["1"]);
+        std::fs::write(dir.join("001_z.sql"), "BEGIN; CREATE TABLE z (a INTEGER); INSERT INTO z VALUES (1); COMMIT;").unwrap();
+        // (a pragma a transaction holds is one more statement of the file)
+        std::fs::write(dir.join("002_y.sql"), "CREATE TABLE y (a INTEGER UNIQUE);\nINSERT INTO y VALUES (1), (1);\nPRAGMA user_version = 2;").unwrap();
+        assert!(run().unwrap_err().contains("UNIQUE constraint failed: y.a"));
+        assert_eq!(made(), vec!["z"]);
+        std::fs::write(dir.join("002_y.sql"), "CREATE TABLE y (a INTEGER UNIQUE);\nINSERT INTO y VALUES (1), (2);\nPRAGMA user_version = 2;").unwrap();
+        assert_eq!(run(), Ok(1));
+        assert_eq!(made(), vec!["y", "z"]);
+        assert_eq!(db.query("PRAGMA user_version", &[]).unwrap().col_as_strings("user_version").unwrap(), vec!["2"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

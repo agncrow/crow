@@ -105,6 +105,8 @@ pub struct Table {
     pub create: String,
     /// What its parentheses hold: the columns and the table's constraints.
     pub body: String,
+    /// What follows them: `STRICT`, an `ENGINE`.
+    pub after: String,
     pub columns: Vec<Column>,
 }
 
@@ -233,16 +235,16 @@ pub fn parse_table(sql: &str) -> Option<Table> {
     let (schema, name, mut i) = table_name(&toks, &["CREATE", "TABLE"])?;
     // the column list is the first group (ClickHouse's ON CLUSTER comes
     // before it); an AS first is a table made from a query
-    let body = loop {
+    let (body, end) = loop {
         match toks.get(i)?.0 {
-            Tok::Group(g) => break g,
+            Tok::Group(g) => break (g, toks[i].2),
             t if is(&t, "AS") => return None,
             _ => i += 1,
         }
     };
     let columns = items(body).into_iter().filter_map(parse_column).collect();
-    let create = sql.trim().trim_end_matches(';').trim_end().to_string();
-    Some(Table { schema, name, create, body: body.to_string(), columns })
+    let written = |s: &str| s.trim().trim_end_matches(';').trim_end().to_string();
+    Some(Table { schema, name, create: written(sql), body: body.to_string(), after: written(&sql[end..]), columns })
 }
 
 /// The table a `DROP TABLE` statement drops.
@@ -260,6 +262,12 @@ const CLAUSES: &[&str] = &[
 /// The words that begin a table's constraint rather than a column.
 const CONSTRAINTS: &[&str] = &["CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "EXCLUDE", "LIKE", "PERIOD"];
 
+/// Which token of a column's definition its type ends before: 1 where it
+/// has none.
+fn type_end(toks: &[(Tok<'_>, usize, usize)]) -> usize {
+    toks.iter().skip(1).position(|(t, _, _)| CLAUSES.iter().any(|k| is(t, k))).map_or(toks.len(), |p| p + 1)
+}
+
 /// The column an item of a table's body declares, or `None` for a
 /// constraint.
 fn parse_column(item: &str) -> Option<Column> {
@@ -275,7 +283,7 @@ fn parse_column(item: &str) -> Option<Column> {
         return None;
     }
     let name = name_of(first)?;
-    let ty_end = toks.iter().skip(1).position(|(t, _, _)| CLAUSES.iter().any(|k| is(t, k))).map_or(toks.len(), |p| p + 1);
+    let ty_end = type_end(&toks);
     let ty = if ty_end > 1 { item[toks[1].1..toks[ty_end - 1].2].to_string() } else { String::new() };
     let rest = &toks[ty_end..];
     let has = |k: &str| rest.iter().any(|(t, _, _)| is(t, k));
@@ -440,6 +448,8 @@ fn differences(tx: &dyn DbTx, backend: &str, tables: &[Table], missing: bool) ->
             continue;
         };
         let mut lacking: Vec<&Column> = Vec::new();
+        let mut changed: Vec<&Column> = Vec::new();
+        let mut kinds: Vec<Difference> = Vec::new();
         for c in &t.columns {
             let want = held(backend, &c.name);
             let Some((_, ty)) = has.iter().find(|(n, _)| same(backend, n, &want)) else {
@@ -451,13 +461,30 @@ fn differences(tx: &dyn DbTx, backend: &str, tables: &[Table], missing: bool) ->
             if c.ty.trim().is_empty() || ty.trim().is_empty() || kind(backend, &c.ty) == kind(backend, ty) {
                 continue;
             }
-            out.push(Difference {
+            changed.push(c);
+            kinds.push(Difference {
                 what: format!("column '{}' of table '{}' is {} in the database, declared {}", c.name.text, t.shown(), ty, c.ty),
-                mend: retype(backend, t, c, &has),
+                mend: retype(backend, t, c),
                 refused: Some("reconciling does not change a column's kind: the values it holds may not convert".to_string()),
             });
         }
+        // SQLite changes a column only by making its table anew: once for all
+        // that change, and with those it lacks
+        let anew = backend == "sqlite" && !changed.is_empty();
+        if let (true, Some(last)) = (anew, kinds.last_mut()) {
+            let (mend, why) = made_anew(tx, t, &changed, &lacking)?;
+            if !mend.is_empty() {
+                // (foreign keys held, dropping it deletes the rows that refer
+                // to its; no transaction can let them go)
+                let (begin, end) = (["PRAGMA foreign_keys = OFF", "BEGIN"], ["COMMIT", "PRAGMA foreign_keys = ON"]);
+                last.mend = begin.map(String::from).into_iter().chain(mend).chain(end.map(String::from)).collect();
+            }
+            if let (Some(why), Some(refused)) = (why, &mut last.refused) {
+                refused.push_str(&format!("; {}", why));
+            }
+        }
         if lacking.is_empty() {
+            out.append(&mut kinds);
             continue;
         }
         // SQLite cannot add a key column in place, nor a NOT NULL one without
@@ -468,25 +495,18 @@ fn differences(tx: &dyn DbTx, backend: &str, tables: &[Table], missing: bool) ->
         let works_out = |c: &Column| backend == "sqlite" && default_works_out(&c.def);
         let needs_value = |c: &Column| c.not_null && !c.filled && backend != "clickhouse";
         let full = lacking.iter().any(|c| sqlite_cannot(c) || works_out(c) || needs_value(c)) && has_rows(tx, backend, t)?;
-        let columns = |names: &[&str]| format!("column{} {}", if names.len() == 1 { "" } else { "s" }, names.iter().map(|n| format!("'{}'", n)).collect::<Vec<_>>().join(", "));
-        if !full && lacking.iter().any(|c| sqlite_cannot(c)) {
-            // a table with no rows is made anew, with every column declared,
-            // and its indexes and triggers made again on it — but not one
-            // with a column of its own, which would be gone
-            let names: Vec<&str> = lacking.iter().map(|c| c.name.text.as_str()).collect();
-            let own: Vec<&str> = has.iter().map(|(n, _)| n.as_str()).filter(|n| !t.columns.iter().any(|c| same(backend, n, &held(backend, &c.name)))).collect();
-            let mut mend = vec![format!("DROP TABLE {}", table_ref(backend, t)), t.create.clone()];
-            mend.extend(made_on(tx, t)?);
-            out.push(Difference {
-                what: format!("table '{}' lacks {}", t.shown(), columns(&names)),
-                mend,
-                refused: (!own.is_empty()).then(|| format!("SQLite would have to make the table anew, without its {}, which the program does not declare", columns(&own))),
-            });
+        if !anew && !full && lacking.iter().any(|c| sqlite_cannot(c)) {
+            // a table with no rows is made anew, nothing of its own lost
+            let names: Vec<String> = lacking.iter().map(|c| format!("'{}'", c.name.text)).collect();
+            let (mend, why) = made_anew(tx, t, &[], &lacking)?;
+            out.push(Difference { what: format!("table '{}' lacks column{} {}", t.shown(), if names.len() == 1 { "" } else { "s" }, names.join(", ")), mend, refused: why });
             continue;
         }
         for c in lacking {
             let refused = if full && needs_value(c) {
                 Some("it is NOT NULL without a default, and the table has rows: a value for them would be a guess".to_string())
+            } else if anew {
+                None
             } else if full && sqlite_cannot(c) {
                 Some("SQLite cannot add a PRIMARY KEY or UNIQUE column to a table that has rows".to_string())
             } else if full && works_out(c) {
@@ -494,66 +514,117 @@ fn differences(tx: &dyn DbTx, backend: &str, tables: &[Table], missing: bool) ->
             } else {
                 None
             };
-            out.push(Difference {
-                what: format!("table '{}' lacks column '{}'", t.shown(), c.name.text),
-                mend: vec![format!("ALTER TABLE {} ADD COLUMN {}{}", table_ref(backend, t), if backend == "clickhouse" { "IF NOT EXISTS " } else { "" }, c.def)],
-                refused,
-            });
+            // (the table made anew has it: added here too, it was there twice)
+            let mend = if anew { Vec::new() } else { vec![format!("ALTER TABLE {} ADD COLUMN {}{}", table_ref(backend, t), if backend == "clickhouse" { "IF NOT EXISTS " } else { "" }, c.def)] };
+            out.push(Difference { what: format!("table '{}' lacks column '{}'", t.shown(), c.name.text), mend, refused });
         }
+        out.append(&mut kinds);
     }
     Ok(out)
 }
 
 /// Whether a SQLite column's default is worked out as a row is written
-/// (`CURRENT_TIMESTAMP`, `(datetime('now'))`), not a constant.
+/// (`CURRENT_TIMESTAMP`, `(datetime('now'))`), not a constant (`0`,
+/// `(-1.5)`, `(x'00')`): SQLite's own answer.
 fn default_works_out(def: &str) -> bool {
     let toks = tokens(def);
-    match toks.iter().position(|(t, _, _)| is(t, "DEFAULT")).and_then(|i| toks.get(i + 1)) {
-        Some((Tok::Group(g), _, _)) => !one_literal(g),
-        Some((t, _, _)) => ["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"].iter().any(|k| is(t, k)),
-        None => false,
+    let Some(i) = toks.iter().position(|(t, _, _)| is(t, "DEFAULT")) else { return false };
+    let Some((Tok::Group(_) | Tok::Word(_), from, to)) = toks.get(i + 1) else { return false };
+    sqlite_refuses(&["CREATE TABLE t (a)", "INSERT INTO t VALUES (1)", &format!("ALTER TABLE t ADD COLUMN c DEFAULT {}", &def[*from..*to])]).is_some_and(|why| why.contains("non-constant default"))
+}
+
+/// Why SQLite refuses one of some statements, asked of a database in memory.
+#[cfg(feature = "sqlite")]
+fn sqlite_refuses(statements: &[&str]) -> Option<String> {
+    use crate::CrowDb;
+    let scratch = crate::sqlite::CrowSqliteDb::memory().ok()?;
+    statements.iter().find_map(|s| scratch.exec(s, &[]).err())
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn sqlite_refuses(_statements: &[&str]) -> Option<String> {
+    None
+}
+
+/// The statements that made what a SQLite database holds, in order, of the
+/// kinds and names `which` asks for: each `?` in it is the table's name.
+fn kept_statements(tx: &dyn DbTx, t: &Table, schema: &str, which: &str) -> Result<Vec<String>, String> {
+    let named = vec![serde_json::json!(t.name.text); which.matches('?').count()];
+    Ok(strings(&tx.query(&format!("SELECT sql FROM {}sqlite_master WHERE sql IS NOT NULL AND {} ORDER BY rowid", schema, which), &named)?, "sql"))
+}
+
+/// The statements that make a SQLite table anew in one transaction, and why
+/// they would not do, where they would not. It is made from its own
+/// statement, as the database keeps it, with the `changed` columns' types as
+/// they are declared and the `lacking` ones after its last: a column or a rule
+/// the program does not declare, its rows, the number its next row takes, and
+/// what was made on it all stay.
+fn made_anew(tx: &dyn DbTx, t: &Table, changed: &[&Column], lacking: &[&Column]) -> Result<(Vec<String>, Option<String>), String> {
+    let quote = |n: &str| quoted("sqlite", n);
+    let schema = t.schema.as_ref().map(|s| format!("{}.", quote(&s.text))).unwrap_or_default();
+    let own = kept_statements(tx, t, &schema, "type = 'table' AND lower(name) = lower(?)")?;
+    let Some(own) = own.first().and_then(|sql| parse_table(sql)) else {
+        return Ok((Vec::new(), Some(format!("what makes '{}' is no CREATE TABLE of columns, to make it anew from", t.shown()))));
+    };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut last = 0;
+    for item in items(&own.body) {
+        let at = item.as_ptr() as usize - own.body.as_ptr() as usize;
+        let Some(column) = parse_column(item) else { continue };
+        last = at + item.len();
+        let toks = tokens(item);
+        let end = type_end(&toks);
+        if let (Some(c), true) = (changed.iter().find(|c| same("sqlite", &c.name.text, &column.name.text)), end > 1) {
+            edits.push((at + toks[1].1, at + toks[end - 1].2, c.ty.clone()));
+        }
     }
-}
-
-/// Whether what a default's parentheses hold is one literal: `(0)`,
-/// `(-1.5)`, `('now')`.
-fn one_literal(g: &str) -> bool {
-    match tokens(g).as_slice() {
-        [(Tok::Group(inner), _, _)] => one_literal(inner),
-        [(Tok::Other(t), _, _)] => t.starts_with('\''),
-        [(t, _, _)] if ["NULL", "TRUE", "FALSE"].iter().any(|k| is(t, k)) => true,
-        _ => g.trim().trim_start_matches(['+', '-']).parse::<f64>().is_ok(),
+    edits.push((last, last, lacking.iter().map(|c| format!(", {}", c.def)).collect()));
+    let mut body = own.body.clone();
+    for (from, to, text) in edits.into_iter().rev() {
+        body.replace_range(from..to, &text);
     }
+    let name = own.name.text.as_str();
+    let new = format!("{}_new", name);
+    let (table, fresh) = (format!("{}{}", schema, quote(name)), format!("{}{}", schema, quote(&new)));
+    // (a line comment at the end of the body ends with its line)
+    let made = |name: &str| format!("CREATE TABLE {} ({}){}{}", name, body, if own.after.is_empty() { "" } else { " " }, own.after);
+    if let Some(why) = sqlite_refuses(&[&made(&quote(name))]) {
+        return Ok((Vec::new(), Some(format!("SQLite would have to make the table anew, and refuses it as declared: {}", why))));
+    }
+    let mut out = vec![made(&fresh)];
+    if pieces(&own.body, Dialect::Sqlite).any(|(p, w)| p == Piece::Word && w.eq_ignore_ascii_case("AUTOINCREMENT")) {
+        let text = |n: &str| format!("'{}'", n.replace('\'', "''"));
+        out.push(format!("INSERT INTO {schema}sqlite_sequence (name, seq) SELECT {}, seq FROM {schema}sqlite_sequence WHERE name = {}", text(&new), text(name)));
+    }
+    // (a generated column is given no value)
+    let (from, of) = match &t.schema {
+        Some(s) => ("pragma_table_xinfo(?, ?)", vec![serde_json::json!(t.name.text), serde_json::json!(s.text)]),
+        None => ("pragma_table_xinfo(?)", vec![serde_json::json!(t.name.text)]),
+    };
+    let columns = strings(&tx.query(&format!("SELECT name FROM {} WHERE hidden = 0", from), &of)?, "name").iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
+    out.push(format!("INSERT INTO {} ({}) SELECT {} FROM {}", fresh, columns, columns, table));
+    out.push(format!("DROP TABLE {}", table));
+    let rename = format!("ALTER TABLE {} RENAME TO {}", fresh, quote(name));
+    // (a view that reads the table, or another's trigger that writes it, stops
+    // the rename, which looks at them while the table is gone)
+    if kept_statements(tx, t, &schema, "type IN ('view', 'trigger') AND lower(tbl_name) <> lower(?) AND instr(lower(sql), lower(?)) > 0")?.is_empty() {
+        out.push(rename);
+    } else {
+        out.extend(["PRAGMA legacy_alter_table = ON".to_string(), rename, "PRAGMA legacy_alter_table = OFF".to_string()]);
+    }
+    out.extend(kept_statements(tx, t, &schema, "type IN ('index', 'trigger') AND lower(tbl_name) = lower(?)")?);
+    Ok((out, None))
 }
 
-/// The statements that made a SQLite table's indexes and triggers, in
-/// order: dropping the table drops them.
-fn made_on(tx: &dyn DbTx, t: &Table) -> Result<Vec<String>, String> {
-    let schema = t.schema.as_ref().map(|s| format!("{}.", quoted("sqlite", &s.text))).unwrap_or_default();
-    let sql = format!("SELECT sql FROM {}sqlite_master WHERE type IN ('index', 'trigger') AND lower(tbl_name) = lower(?) AND sql IS NOT NULL ORDER BY rowid", schema);
-    Ok(strings(&tx.query(&sql, &[serde_json::json!(t.name.text)])?, "sql"))
-}
-
-/// The statements that would give a column its declared type.
-fn retype(backend: &str, t: &Table, c: &Column, has: &[(String, String)]) -> Vec<String> {
+/// The statements that would give a column its declared type, where the
+/// database can change one in place.
+fn retype(backend: &str, t: &Table, c: &Column) -> Vec<String> {
     let table = table_ref(backend, t);
     let col = quoted(backend, &held(backend, &c.name));
     match backend {
         "postgres" => vec![format!("ALTER TABLE {} ALTER COLUMN {} TYPE {} USING {}::{}", table, col, c.ty, col, c.ty)],
         "clickhouse" => vec![format!("ALTER TABLE {} MODIFY COLUMN {} {}", table, col, c.ty)],
-        // SQLite changes a column only by making its table anew
-        _ => {
-            let name = held(backend, &t.name);
-            let fresh = quoted(backend, &format!("{}_new", name));
-            let kept: Vec<String> =
-                has.iter().filter(|(n, _)| t.columns.iter().any(|c| same(backend, n, &held(backend, &c.name)))).map(|(n, _)| quoted(backend, n)).collect();
-            vec![
-                format!("CREATE TABLE {} ({})", fresh, t.body.trim()),
-                format!("INSERT INTO {} ({}) SELECT {} FROM {}", fresh, kept.join(", "), kept.join(", "), table),
-                format!("DROP TABLE {}", table),
-                format!("ALTER TABLE {} RENAME TO {}", fresh, quoted(backend, &name)),
-            ]
-        }
+        _ => Vec::new(),
     }
 }
 
@@ -737,7 +808,7 @@ mod tests {
         let t = parse_table("CREATE TABLE t (id INTEGER, -- it's the key :)\n name TEXT /* not (yet */ NOT NULL) STRICT").expect("a table");
         assert_eq!(t.columns.iter().map(|c| c.def.as_str()).collect::<Vec<_>>(), vec!["id INTEGER", "name TEXT /* not (yet */ NOT NULL"]);
         // a default worked out as a row is written, and one that is not
-        for (def, works_out) in [("a TEXT DEFAULT CURRENT_TIMESTAMP", true), ("a TEXT DEFAULT (datetime('now'))", true), ("a INT DEFAULT (1 + 1)", true), ("a TEXT DEFAULT (CURRENT_DATE)", true), ("a INT DEFAULT (0)", false), ("a REAL DEFAULT (-1.5)", false), ("a TEXT DEFAULT ('now')", false), ("a TEXT DEFAULT 'now'", false), ("a TEXT", false)] {
+        for (def, works_out) in [("a TEXT DEFAULT CURRENT_TIMESTAMP", true), ("a TEXT DEFAULT (datetime('now'))", true), ("a INT DEFAULT (1 + 1)", true), ("a TEXT DEFAULT (CURRENT_DATE)", true), ("a INT DEFAULT (0)", false), ("a REAL DEFAULT (-1.5)", false), ("a TEXT DEFAULT ('now')", false), ("a TEXT DEFAULT 'now'", false), ("a TEXT", false), ("a INT DEFAULT (0x10)", false), ("a INT DEFAULT (- 5)", false), ("a INT DEFAULT (1_000)", false), ("a BLOB DEFAULT (x'00')", false), ("a INT DEFAULT (0 /* none */) NOT NULL", false), ("a INT DEFAULT TRUE", false)] {
             assert_eq!(default_works_out(def), works_out, "{}", def);
         }
         // what declares no table
@@ -865,9 +936,84 @@ mod tests {
             check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, title TEXT, due TEXT NOT NULL)"]), Mode::Reconcile).unwrap();
             assert_eq!(columns(&h, "cards"), vec!["id", "title", "due"]);
             assert_eq!(made(&h), vec!["by_title", "cards", "told"]);
-            let refused = check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, due TEXT NOT NULL, at TEXT NOT NULL)"]), Mode::Reconcile).unwrap_err();
-            assert!(refused.contains("table 'cards' lacks column 'at' — SQLite would have to make the table anew, without its column 'title', which the program does not declare"), "{}", refused);
-            assert_eq!(columns(&h, "cards"), vec!["id", "title", "due"]);
+            // (a column of its own is no reason to stop)
+            check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, due TEXT NOT NULL, at TEXT NOT NULL)"]), Mode::Reconcile).unwrap();
+            assert_eq!(columns(&h, "cards"), vec!["id", "title", "due", "at"]);
+            assert_eq!(made(&h), vec!["by_title", "cards", "told"]);
+            let refused = check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (nr INTEGER PRIMARY KEY, title TEXT)"]), Mode::Reconcile).unwrap_err();
+            assert!(refused.contains("table 'cards' lacks column 'nr' — SQLite would have to make the table anew, and refuses it as declared: ") && refused.contains("more than one primary key"), "{}", refused);
+            assert_eq!(columns(&h, "cards"), vec!["id", "title", "due", "at"]);
+        }
+
+        /// A table's own rules, which no program declares, and the number its
+        /// next row takes are not lost with it: a table made anew had taken a
+        /// second card of one name, of minus five points, and numbered it 1
+        #[test]
+        fn a_table_made_anew_keeps_its_rules_and_its_counter() {
+            let (_dir, url) = Scratch::new("anew_rules");
+            let h = crate::connect(&url, None).unwrap();
+            for sql in [
+                "CREATE TABLE people (id INTEGER PRIMARY KEY)",
+                "INSERT INTO people VALUES (1)",
+                "CREATE TABLE cards (id INTEGER PRIMARY KEY AUTOINCREMENT, -- the number\n slug TEXT COLLATE NOCASE, points INTEGER CHECK (points >= 0) /* no less */, owner INTEGER REFERENCES people(id) ON DELETE CASCADE,\n UNIQUE (owner, slug) -- one each\n) STRICT",
+                "CREATE VIEW owned AS SELECT slug FROM cards WHERE owner IS NOT NULL",
+                "INSERT INTO cards VALUES (500, 'last', 1, 1)",
+                "DELETE FROM cards",
+            ] {
+                h.exec(sql, &[]).unwrap();
+            }
+            check(&h, &url, &tables(&["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, slug TEXT, points INTEGER, owner INTEGER, due TEXT NOT NULL)"]), Mode::Reconcile).unwrap();
+            assert_eq!(columns(&h, "cards"), vec!["id", "slug", "points", "owner", "due"]);
+            let add = |slug: &str, points: i64, owner: i64| h.exec("INSERT INTO cards (slug, points, owner, due) VALUES (?, ?, ?, 'now')", &[slug.into(), points.into(), owner.into()]).map_err(|e| e.split(':').next().unwrap_or("").to_string());
+            assert_eq!(add("one", 1, 1), Ok(1));
+            assert_eq!(add("ONE", 1, 1), Err("UNIQUE constraint failed".to_string()));
+            assert_eq!(add("two", -5, 1), Err("CHECK constraint failed".to_string()));
+            assert_eq!(add("two", 1, 2), Err("FOREIGN KEY constraint failed".to_string()));
+            assert!(h.exec("INSERT INTO cards (slug, points, due) VALUES ('s', 'many', 'now')", &[]).is_err(), "the table is STRICT");
+            let said = h.query("SELECT id, slug FROM cards", &[]).unwrap();
+            assert_eq!((said.col_as_strings("id").unwrap(), said.col_as_strings("slug").unwrap()), (vec!["501".to_string()], vec!["one".to_string()]));
+            assert_eq!(h.query("SELECT slug FROM owned", &[]).unwrap().nrows(), 1);
+        }
+
+        /// The draft that changes a column's kind, applied as it is given:
+        /// the rows of the tables that refer to this one, its columns no
+        /// program declares and what was made on it had gone with it, and the
+        /// column it lacked came twice
+        #[test]
+        fn a_drafted_change_of_kind_loses_nothing() {
+            let (dir, url) = Scratch::new("kind");
+            let h = crate::connect(&url, None).unwrap();
+            for sql in [
+                "CREATE TABLE cards (id INTEGER PRIMARY KEY, points TEXT, price TEXT DEFAULT '1', note TEXT, twice TEXT AS (points || points))",
+                "CREATE UNIQUE INDEX one_note ON cards (note)",
+                "CREATE TABLE told (n INTEGER)",
+                "CREATE TRIGGER tells AFTER INSERT ON cards BEGIN INSERT INTO told VALUES (new.id); END",
+                "CREATE TABLE marks (card INTEGER REFERENCES cards(id) ON DELETE CASCADE)",
+                "CREATE TRIGGER marked AFTER INSERT ON marks BEGIN UPDATE cards SET note = note || '!' WHERE id = new.card; END",
+                "INSERT INTO cards (id, points, note) VALUES (1, '3', 'a'), (2, '40', 'b')",
+                "INSERT INTO marks VALUES (1), (2)",
+            ] {
+                h.exec(sql, &[]).unwrap();
+            }
+            let declared = ["CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, points INTEGER, price REAL, due TEXT)"];
+            let refused = check(&h, &url, &tables(&declared), Mode::Reconcile).unwrap_err();
+            assert_eq!(refused.matches("CREATE TABLE \"cards_new\"").count(), 1, "one table, made once: {}", refused);
+            let draft = diff(&url, &declared).unwrap();
+            assert!(!draft.contains("ADD COLUMN"), "{}", draft);
+            assert!(draft.starts_with("-- table 'cards' lacks column 'due'\n-- column 'points' of table 'cards' is TEXT in the database, declared INTEGER\n"), "{}", draft);
+            let migration: Vec<&str> = draft.lines().skip_while(|l| !l.contains("PRAGMA")).filter_map(|l| l.strip_prefix("-- ")).collect();
+            let files = dir.0.join("migrations");
+            std::fs::create_dir_all(&files).unwrap();
+            std::fs::write(files.join("001_points.sql"), migration.join("\n")).unwrap();
+            assert_eq!(h.migrate(files.to_str().unwrap()), Ok(1), "{}", draft);
+            assert_eq!(columns(&h, "cards"), vec!["id", "points", "price", "note", "due"]);
+            let one = |sql: &str| h.query(sql, &[]).unwrap().col_as_strings("n").unwrap().join(" ");
+            assert_eq!(one("SELECT id || typeof(points) || points || typeof(price) || note || twice AS n FROM cards ORDER BY id"), "1integer3reala!33 2integer40realb!4040");
+            assert_eq!(one("SELECT card AS n FROM marks"), "1 2");
+            assert_eq!(one("SELECT name AS n FROM sqlite_master WHERE type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY name"), "marked one_note tells");
+            assert_eq!(one("SELECT count(*) AS n FROM told"), "2", "a row copied is none inserted by a program");
+            assert_eq!(one("SELECT foreign_keys AS n FROM pragma_foreign_keys"), "1");
+            check(&h, &url, &tables(&declared), Mode::Verify).unwrap();
         }
 
         /// A default SQLite works out as a row is written is no value for the

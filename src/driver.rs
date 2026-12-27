@@ -74,7 +74,9 @@ pub(crate) fn set_template(t: Template) {
 /// The compiler's tooling (`crow db diff`, `crow db describe`) has no
 /// program: a child over `use db` alone, which carries every driver.
 pub(crate) fn tooling_ready() -> Result<(), String> {
-    if TEMPLATE.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+    // (a program checked before it carries the drivers it uses alone)
+    let every = |t: &Arc<Template>| drivers().all(|(b, _)| backends_in(&t.fns).contains(&b));
+    if TEMPLATE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(every) {
         return Ok(());
     }
     let stmts = crate::build("use db\n").map_err(|e| e.to_string())?;

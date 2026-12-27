@@ -236,23 +236,55 @@ fn pg_open[parts]
             ready = true
     return s
 
---- the last bytes an answer has come to, six at most: a message that says
---- the server is ready can come in two pieces, and told by a piece alone it
---- was missed, and the answer waited for until the connection gave up
+--- the last bytes an answer has come to, 16 thousand at most: a message
+--- that says the server is ready can come in two pieces, and told by a piece
+--- alone it was missed, and the answer waited for until the connection gave
+--- up
 fn _last_bytes[before, chunk]
+    most = 16384
     n = len[chunk]
-    if n gte 6
-        return slice[chunk, n - 6, n]
+    if n gte most
+        return slice[chunk, n - most, n]
     both = concat[before, chunk]
     n = len[both]
-    if n lte 6
+    if n lte most
         return both
-    return slice[both, n - 6, n]
+    return slice[both, n - most, n]
 
---- whether an answer whose last bytes these are may end here: they are a
---- ready-for-query (`Z`, its length 5, a state)
-fn _ends_ready[last]
-    return len[last] eq 6 and byte[last, 0] eq 90 and _u32_at[last, 1] eq 5
+--- whether a server sends a message of this kind unasked: a notification
+--- (`A`), the word that it is shutting down (`E`), a notice (`N`), a
+--- setting's new value (`S`)
+fn _unasked[kind]
+    return kind eq 65 or kind eq 69 or kind eq 78 or kind eq 83
+
+--- whether bytes are whole messages of those kinds, from a place to the end
+fn _all_unasked[b, first]
+    i = first
+    while i + 5 lte len[b] and _unasked[byte[b, i]]
+        i = i + 1 + _u32_at[b, i + 1]
+    return i eq len[b]
+
+--- where an answer whose last bytes these are may have ended: the state the
+--- server is ready in, the last byte of its ready-for-query (`Z`, its length
+--- 5, a state) — the last thing it says of an answer, but what it sends
+--- unasked may come right behind it, in the same packet, and the end had then
+--- been waited for for good. 0 where they hold none
+fn _state_at_the_end[last]
+    n = len[last]
+    if n gte 6 and byte[last, n - 6] eq 90 and _u32_at[last, n - 5] eq 5
+        return byte[last, n - 1]
+    --- (looked for in the bytes' text, a byte at a time being too slow for
+    --- every piece of a long answer)
+    pieces = split[hex[last], '5a00000005']
+    past = 0
+    k = len[pieces] - 1
+    while k gt 0
+        past = past + len[pieces[k]]
+        if past % 2 eq 0 and past gte 2 and _all_unasked[last, n - past / 2 + 1]
+            return byte[last, n - past / 2]
+        past = past + 10
+        k = k - 1
+    return 0
 
 --- whether the server has stopped to be sent rows: the last message of an
 --- answer's first bytes is a CopyInResponse (`G`)
@@ -270,9 +302,10 @@ fn _refuse_rows[s]
     return send[s, _message['f', _cstr['rows are copied in by insert[conn, table, frame]']]]
 
 --- the answer read in large pieces until the server is ready again — one
---- that happens to end like a ready-for-query is told apart by the
---- kernel's "ends early" — as bytes; a piece is waited for the seconds
---- given
+--- that happens to hold what looks like a ready-for-query is told apart by
+--- the kernel's "ends early" — as bytes; a piece is waited for the seconds
+--- given. The state the server is ready in is noted: in no transaction (73),
+--- in one (84), or in one that failed (69), which crow_db reads
 fn _read_answer[s, seconds]
     chunks = []
     last = bytes['']
@@ -286,10 +319,12 @@ fn _read_answer[s, seconds]
             return error['the server closed the connection', 'sys']
         chunks = push[chunks, chunk]
         last = _last_bytes[last, chunk]
-        if _ends_ready[last]
+        state = _state_at_the_end[last]
+        if state ne 0
             whole = concat[chunks]
             decoded = frame_of_postgres[whole]
             if decoded.ok or not starts[decoded.reason, 'the answer ends early']
+                note[s, 'state', '`state`']
                 done = true
         else
             if len[chunks] eq 1 and len[chunk] lt 4096 and _awaits_rows[chunk]
@@ -310,14 +345,13 @@ fn _read_rows[s, seconds]
             return error['the server closed the connection', 'sys']
         chunks = push[chunks, chunk]
         last = _last_bytes[last, chunk]
-        if _ends_ready[last]
+        state = _state_at_the_end[last]
+        if state ne 0
             rows = frame_of_postgres[concat[chunks]]
-            if rows.ok
-                return rows
-            if not starts[rows.reason, 'the answer ends early']
-                --- (whether the failure left a transaction undone: the state
-                --- the server says it is ready in)
-                note[s, 'state', '`byte[last, 5]`']
+            if rows.ok or not starts[rows.reason, 'the answer ends early']
+                note[s, 'state', '`state`']
+                if rows.ok
+                    return rows
                 return error[rows.reason, 'db']
         else
             if len[chunks] eq 1 and len[chunk] lt 4096 and _awaits_rows[chunk]
@@ -774,13 +808,33 @@ test a_column_is_named_in_its_quotes[]
 --- an answer ends at its ready-for-query, in however many pieces it came
 test an_answer_ends_where_the_server_is_ready[]
     ready = _message['Z', bytes['I']]
-    assert[_ends_ready[_last_bytes[bytes[''], ready]]]
+    assert[_state_at_the_end[_last_bytes[bytes[''], ready]] eq 73]
     begun = _last_bytes[bytes[''], concat[bytes['the rows'], slice[ready, 0, 2]]]
-    assert[not _ends_ready[begun]]
-    assert[_ends_ready[_last_bytes[begun, slice[ready, 2, 6]]]]
-    assert[not _ends_ready[_last_bytes[ready, bytes['x']]]]
+    assert[_state_at_the_end[begun] eq 0]
+    assert[_state_at_the_end[_last_bytes[begun, slice[ready, 2, 6]]] eq 73]
+    assert[_state_at_the_end[_last_bytes[ready, bytes['x']]] eq 0]
+    long = bytes['']
+    for i in range[3000]
+        long = concat[long, pack[i, 8]]
+    kept = _last_bytes[ready, concat[long, ready]]
+    assert[len[kept] eq 16384 and _state_at_the_end[kept] eq 73]
     assert[_awaits_rows[_message['G', concat[pack[0, 1], pack[0, 2]]]]]
     assert[not _awaits_rows[_message['C', _cstr['COPY 3']]]]
+
+--- what a server sends unasked can come right behind the end of an answer,
+--- in the same packet: the answer had been waited for for good, and its
+--- place in the pool with it
+test what_comes_behind_an_answer_is_none_of_it[]
+    done = concat[_message['C', _cstr['UPDATE 1']], _message['Z', bytes['E']]]
+    told = concat[_message['N', _cstr['SNOTICE']], _message['S', concat[_cstr['TimeZone'], _cstr['UTC']]]]
+    both = concat[done, told]
+    assert[_state_at_the_end[both] eq 69]
+    --- (the half of a message: the rest of it is on its way)
+    assert[_state_at_the_end[slice[both, 0, len[both] - 3]] eq 0]
+    --- a cell that ends in `Z`, before one of five letters, is no such end
+    rows = concat[bytes['2026-12-27T01:00:00Z'], concat[pack[5, 4], bytes['Nadia']]]
+    assert[_state_at_the_end[rows] eq 0]
+    assert[_command_tag[both] eq 'UPDATE 1' and _command_count[both] eq 1]
 
 --- a statement holds as many parameters as its messages can count
 test a_statement_of_too_many_parameters_is_refused[]

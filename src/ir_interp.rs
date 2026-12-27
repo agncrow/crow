@@ -2640,7 +2640,7 @@ impl IrInterp {
             }
         }
         // in a rehearsal what reaches past the program is recorded, not run
-        if let Some(v) = crate::rehearsal::outside(name, &vals) {
+        if let Some(v) = crate::rehearsal::outside(name, &vals, || self.trace_entry()) {
             return Ok(v);
         }
         if name == "transact" {
@@ -3147,7 +3147,7 @@ impl IrInterp {
             (Ok(()), Some(v)) => Ok(v),
             (Ok(()), None) => Ok(CrowValue::ok(Value::Done)),
             (Err(_), Some(v)) if v.is_error() => Ok(v),
-            (Err(e), _) => Ok(CrowValue::error_with_kind(&format!("transaction rolled back: {}", e), "db", &self.trace_entry())),
+            (Err(e), _) => Ok(CrowValue::error_with_kind(&crow_runtime::txn::not_committed(&e), "db", &self.trace_entry())),
         }
     }
 
@@ -3275,7 +3275,7 @@ impl IrInterp {
                 return stop;
             }
             if !name.contains('.') {
-                if let Some(v) = crate::rehearsal::outside(name, &vals) {
+                if let Some(v) = crate::rehearsal::outside(name, &vals, || self.trace_entry()) {
                     return Ok(v);
                 }
             }

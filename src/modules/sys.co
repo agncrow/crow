@@ -18,10 +18,12 @@ fn remote[path]
     return starts[path, 'http://'] or starts[path, 'https://'] or starts[path, 's3://']
 
 --- the value of a decimal number's digits, or -1 where a character is none
+--- or they are more than any port, status or length has (a server's answer
+--- that said such a status had stopped the program that asked)
 fn _whole_of[s]
     digits = '0123456789'
     t = trim[s]
-    if len[t] eq 0
+    if len[t] eq 0 or len[t] gt 18
         return -1
     value = 0
     for i in range[len[t]]
@@ -500,7 +502,8 @@ fn redirected[from, location]
 
 --- the header lines a redirect takes along: what says who asks (an
 --- authorization, a cookie) stays with the server it was given for, or
---- goes with it from http to https on one host
+--- goes with it from http to https on one host, and so does the name it is
+--- asked by (a `host` line the program wrote names no other server)
 fn redirected_lines[lines, from, to]
     a = _parse_url[from]
     b = _parse_url[to]
@@ -510,7 +513,7 @@ fn redirected_lines[lines, from, to]
     kept = []
     for line in lines
         name = lower[trim[split[line, ':'][0]]]
-        if stays or (name ne 'authorization' and name ne 'cookie' and name ne 'proxy-authorization')
+        if stays or (name ne 'authorization' and name ne 'cookie' and name ne 'proxy-authorization' and name ne 'host')
             kept = push[kept, line]
     return kept
 
@@ -841,6 +844,7 @@ test a_url_is_taken_apart[]
     assert[with_query['http://h/p', map[]] eq 'http://h/p']
     assert[_hex_value['1A'] eq 26 and _hex_value['0'] eq 0 and _hex_value['zz'] eq -1 and _hex_value[''] eq -1]
     assert[_whole_of['204'] eq 204 and _whole_of[' 7 '] eq 7 and _whole_of['x'] eq -1 and _whole_of[''] eq -1]
+    assert[_whole_of['99999999999999999999'] eq -1 and _whole_of['999999999999999999'] eq 999999999999999999]
     assert[_unanswered['no data from h:80 in 0.5 s', 0.5] eq 'no answer in 0.5 s']
     assert[_unanswered['no data from h:80 in 600 s', 0.0] eq 'no answer in time']
     assert[_unanswered['connection refused', 0.5] eq 'connection refused']
@@ -872,9 +876,10 @@ test a_redirect_goes_where_its_location_says[]
     assert[redirected[from, '..'] eq 'http://a/b/' and redirected[from, '../g'] eq 'http://a/b/g' and redirected[from, '../../g'] eq 'http://a/g']
     assert[redirected[from, '../../../g'] eq 'http://a/g' and redirected[from, '/./g'] eq 'http://a/g' and redirected[from, ''] eq from]
 
---- what says who asks goes to the server it was given for alone
+--- what says who asks, and the name it asks for, go to the server they
+--- were given for alone
 test a_redirect_to_another_server_takes_no_authorization[]
-    lines = ['Authorization: Bearer t', 'accept: text/html', 'cookie: a=1']
+    lines = ['Authorization: Bearer t', 'accept: text/html', 'cookie: a=1', 'Host: app.example.com']
     assert[redirected_lines[lines, 'https://h/a', 'https://h:443/b'] eq lines]
     assert[redirected_lines[lines, 'http://h/a', 'https://H/b'] eq lines]
     assert[redirected_lines[lines, 'https://h/a', 'https://other/b'] eq ['accept: text/html']]

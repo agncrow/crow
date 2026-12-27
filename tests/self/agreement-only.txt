@@ -162,6 +162,7 @@ sys.recorded	the standard library's own layer: bytes, streams and protocols no r
 sys.recording	the standard library's own layer: bytes, streams and protocols no reference models yet
 sys.recv	the standard library's own layer: bytes, streams and protocols no reference models yet
 sys.redirected	the standard library's own layer: bytes, streams and protocols no reference models yet
+sys.redirected_lines	the standard library's own layer: bytes, streams and protocols no reference models yet
 sys.rehearsing	the standard library's own layer: bytes, streams and protocols no reference models yet
 sys.remote	the standard library's own layer: bytes, streams and protocols no reference models yet
 sys.replayed	the standard library's own layer: bytes, streams and protocols no reference models yet

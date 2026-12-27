@@ -18,6 +18,19 @@ pub struct RunResult {
     pub schema_checked: bool,
     /// Queries on another database than the checked one, not checked.
     pub other_db: usize,
+    /// Why the checks that read the schema could not run, where one was
+    /// named: the hazards are those that need none.
+    pub skipped: Option<String>,
+}
+
+impl RunResult {
+    /// The hazards, all of them or why not: a fix is named by its number.
+    pub fn whole(self) -> Result<RunResult, String> {
+        match self.skipped {
+            Some(why) => Err(why),
+            None => Ok(self),
+        }
+    }
 }
 
 /// What the whole program says about a file the checks read alone — a part,
@@ -170,7 +183,24 @@ pub fn run(file: &str, source: &str, db_url: Option<&str>) -> Result<RunResult, 
 
 /// The note for the queries a check left to another database.
 pub fn other_db_note(n: usize, url: &str) -> String {
-    format!("  note: {} quer{} on other connections not checked against '{}' (multi-database program)", n, if n == 1 { "y" } else { "ies" }, url)
+    format!("  note: {} quer{} on other connections not checked against '{}' (multi-database program)", n, if n == 1 { "y" } else { "ies" }, crow_db::shown_url(url))
+}
+
+/// The schema a check is held to: a directory of migrations as its files say
+/// it, with no database (`migrations://dir`, or the directory's path), else
+/// what the database says, asked through the driver a program's statements
+/// go by.
+fn schema_at(url: &str) -> Result<schema::Schema, String> {
+    if let Some(dir) = url.strip_prefix("migrations://") {
+        return schema::from_sql_dir(dir);
+    }
+    if std::path::Path::new(url).is_dir() {
+        return schema::from_sql_dir(url);
+    }
+    if !url.starts_with("sqlite:") {
+        crate::driver::tooling_ready()?;
+    }
+    schema::introspect(&crow_db::connect(url, None)?)
 }
 
 /// `run` for a file of a program, with what the program says about it.
@@ -199,18 +229,10 @@ pub fn run_in(file: &str, source: &str, db_url: Option<&str>, program: &Program)
         );
     }
     let db_url = if unmade { None } else { db_url };
-    match db_url {
-        Some(url) => {
-            // Offline mode: read the schema from migration files instead of
-            // a live database — `--db migrations://dir` or a plain directory.
-            let sch = if let Some(dir) = url.strip_prefix("migrations://") {
-                schema::from_sql_dir(dir)?
-            } else if std::path::Path::new(url).is_dir() {
-                schema::from_sql_dir(url)?
-            } else {
-                let db = crow_db::connect(url, None)?;
-                schema::introspect(&db)?
-            };
+    let mut skipped = None;
+    let schema = db_url.and_then(|url| schema_at(url).map(|sch| (url, sch)).map_err(|e| skipped = Some(e)).ok());
+    match schema {
+        Some((url, sch)) => {
             // Multi-database files: schema checks apply only to queries on
             // the connection whose connect[] url is the checked db. Other
             // connections (and conns not statically resolvable) are out of
@@ -259,6 +281,7 @@ pub fn run_in(file: &str, source: &str, db_url: Option<&str>, program: &Program)
         sql_calls: total_sql_calls,
         schema_checked,
         other_db,
+        skipped,
     })
 }
 
@@ -655,6 +678,30 @@ mod tests {
         assert!(schema::from_sql("CREATE TABLE t (a INTEGER,, b TEXT);").unwrap_err().contains("could not parse migration SQL"));
     }
 
+    /// A dump is read to its end: `psql`'s own lines and the rows it copies
+    /// are no SQL, a child table has its parents' columns, a table made from
+    /// a query those of the query, and a column that counts by itself a
+    /// sequence of its own
+    #[test]
+    fn a_dump_is_read_to_its_end() {
+        let sch = schema::from_sql(
+            "\\restrict dJ2kQ\n\
+             CREATE TABLE public.notes (id serial PRIMARY KEY, body text);\n\
+             COPY public.notes (id, body) FROM stdin;\n1\tit's\n2\ta; b\n\\.\n\n\
+             CREATE SEQUENCE public.tickets;\n\
+             CREATE TABLE public.pinned (place integer) INHERITS (public.notes);\n\
+             ALTER TABLE ONLY public.pinned ADD COLUMN since date;\n\
+             CREATE TABLE public.kept AS SELECT id FROM public.notes;\n\
+             ALTER TABLE public.kept ADD COLUMN note text;\n\
+             \\unrestrict dJ2kQ\n",
+        )
+        .unwrap();
+        for sql in ["SELECT body, place, since FROM pinned", "SELECT id, note FROM kept", "SELECT last_value FROM notes_id_seq", "SELECT last_value FROM tickets"] {
+            assert_eq!(said_of(&sch, &format!("    return query[conn, '{}']\n", sql)), Vec::<String>::new(), "{}", sql);
+        }
+        assert_eq!(said_of(&sch, "    return query[conn, 'SELECT bdy FROM notes']\n"), vec!["column 'notes.bdy' does not exist"]);
+    }
+
     /// A sqlite file holding the accounts table, for a check that reads a
     /// file of a program (`run_in`).
     fn accounts_db(name: &str) -> String {
@@ -741,6 +788,22 @@ mod tests {
         assert!(!path.exists(), "checking made {}", path.display());
         assert!(!result.schema_checked && result.hazards.is_empty(), "{:?}", result.hazards);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database that cannot be reached skips the checks that read it, says
+    /// why, and leaves the one that needs none: a Postgres never could be
+    /// (its driver is Crow's own, which `crow check` had not loaded), and
+    /// `--db` had taken the injection finding away
+    #[test]
+    fn a_database_out_of_reach_leaves_what_needs_none() {
+        let url = "postgres://ada:hunter2@127.0.0.1:1/dev";
+        let src = format!("use db\n\nconn = connect['{}']\n\nfn named[who]\n    return query[conn, 'SELECT id FROM users WHERE name = \\'`who`\\'']\n", url);
+        let result = run_in("p.co", &src, Some(url), &Program::default()).unwrap();
+        let why = result.skipped.clone().expect("nobody listens there");
+        assert!(!why.contains("driver") && !why.contains("hunter2"), "{}", why);
+        assert!(!result.schema_checked && matches!(result.hazards[..], [Hazard { kind: HazardKind::InterpolatedSql, .. }]), "{:?}", result.hazards);
+        assert!(result.whole().is_err(), "a fix by number waits for them all");
+        assert!(!other_db_note(2, url).contains("hunter2"));
     }
 
     #[test]

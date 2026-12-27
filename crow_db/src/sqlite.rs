@@ -106,6 +106,10 @@ impl ScopeTx for SqliteScope {
         self.with(|c| insert_on(c, table, frame))
     }
 
+    fn describe(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
+        self.with(|c| describe_on(c, sql))
+    }
+
     fn finish(mut self: Box<Self>, commit: bool) -> Result<(), String> {
         self.end(if commit { "COMMIT" } else { "ROLLBACK" })?;
         self.open = false;
@@ -151,6 +155,65 @@ fn exec_on(conn: &rusqlite::Connection, sql: &str, params: &[serde_json::Value])
     let params_ = json_to_sql_params(params);
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params_.iter().map(|b| b.as_ref()).collect();
     conn.execute(sql, param_refs.as_slice()).map(|n| n as i64).map_err(|e| e.to_string())
+}
+
+/// The columns a statement would return, typed from the declared types of
+/// the table columns they come straight from (INTEGER → int, REAL → float,
+/// TEXT → str, BOOLEAN → bool); a computed column has no declared type and
+/// reads as text. The statement is prepared, never run.
+fn describe_on(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut kinds: Vec<(String, Option<String>)> = stmt.columns().iter().map(|c| {
+        (c.name().to_string(), c.decl_type().and_then(kind_of_decl))
+    }).collect();
+    // A RETURNING clause's cells have no declared type of their own:
+    // they are the target table's columns, typed from its declaration
+    if kinds.iter().any(|(_, k)| k.is_none()) {
+        if let Some(table) = returning_target(sql) {
+            let declared: Vec<(String, String)> = conn
+                .prepare(&format!("PRAGMA table_info({})", table))
+                .and_then(|mut s| {
+                    s.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                        .map(|it| it.filter_map(|x| x.ok()).collect())
+                })
+                .unwrap_or_default();
+            for (name, k) in kinds.iter_mut() {
+                if k.is_none() {
+                    if let Some((_, t)) = declared.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                        *k = kind_of_decl(t);
+                    }
+                }
+            }
+        }
+    }
+    // a computed column (count, round, a concatenation) has no declared
+    // type: the statement is stepped once with null parameters and the
+    // first row's values say what they are — a count always has a row
+    if kinds.iter().any(|(_, k)| k.is_none()) && sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
+        let n = stmt.parameter_count();
+        let nulls: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Null; n];
+        let refs: Vec<&dyn rusqlite::types::ToSql> = nulls.iter().map(|v| v as &dyn rusqlite::types::ToSql).collect();
+        if let Ok(mut rows) = stmt.query(refs.as_slice()) {
+            if let Ok(Some(row)) = rows.next() {
+                for (i, (_, k)) in kinds.iter_mut().enumerate() {
+                    if k.is_none() {
+                        if let Ok(v) = row.get_ref(i) {
+                            *k = match v {
+                                rusqlite::types::ValueRef::Integer(_) => Some("int".to_string()),
+                                rusqlite::types::ValueRef::Real(_) => Some("float".to_string()),
+                                rusqlite::types::ValueRef::Text(_) | rusqlite::types::ValueRef::Blob(_) => Some("str".to_string()),
+                                rusqlite::types::ValueRef::Null => None,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // a column neither declared nor seen in a row — a computed column of
+    // a statement whose parameters match nothing, or of an empty table —
+    // is `unknown`: the compiler types it from the statement itself
+    Ok(kinds.into_iter().map(|(n, k)| (n, k.unwrap_or_else(|| "unknown".to_string()))).collect())
 }
 
 /// A frame's rows into a table on one connection, all of them or none: a
@@ -237,64 +300,8 @@ impl CrowSqliteDb {
 }
 
 impl CrowDb for CrowSqliteDb {
-    /// The columns a statement would return, typed from the declared types
-    /// of the table columns they come straight from (INTEGER → int, REAL →
-    /// float, TEXT → str, BOOLEAN → bool); a computed column has no declared
-    /// type and reads as text. The statement is prepared, never run.
     fn describe(&self, sql: &str) -> Result<Vec<(String, String)>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let mut kinds: Vec<(String, Option<String>)> = stmt.columns().iter().map(|c| {
-            (c.name().to_string(), c.decl_type().and_then(kind_of_decl))
-        }).collect();
-        // A RETURNING clause's cells have no declared type of their own:
-        // they are the target table's columns, typed from its declaration
-        if kinds.iter().any(|(_, k)| k.is_none()) {
-            if let Some(table) = returning_target(sql) {
-                let declared: Vec<(String, String)> = conn
-                    .prepare(&format!("PRAGMA table_info({})", table))
-                    .and_then(|mut s| {
-                        s.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-                            .map(|it| it.filter_map(|x| x.ok()).collect())
-                    })
-                    .unwrap_or_default();
-                for (name, k) in kinds.iter_mut() {
-                    if k.is_none() {
-                        if let Some((_, t)) = declared.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-                            *k = kind_of_decl(t);
-                        }
-                    }
-                }
-            }
-        }
-        // a computed column (count, round, a concatenation) has no declared
-        // type: the statement is stepped once with null parameters and the
-        // first row's values say what they are — a count always has a row
-        if kinds.iter().any(|(_, k)| k.is_none()) && sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
-            let n = stmt.parameter_count();
-            let nulls: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Null; n];
-            let refs: Vec<&dyn rusqlite::types::ToSql> = nulls.iter().map(|v| v as &dyn rusqlite::types::ToSql).collect();
-            if let Ok(mut rows) = stmt.query(refs.as_slice()) {
-                if let Ok(Some(row)) = rows.next() {
-                    for (i, (_, k)) in kinds.iter_mut().enumerate() {
-                        if k.is_none() {
-                            if let Ok(v) = row.get_ref(i) {
-                                *k = match v {
-                                    rusqlite::types::ValueRef::Integer(_) => Some("int".to_string()),
-                                    rusqlite::types::ValueRef::Real(_) => Some("float".to_string()),
-                                    rusqlite::types::ValueRef::Text(_) | rusqlite::types::ValueRef::Blob(_) => Some("str".to_string()),
-                                    rusqlite::types::ValueRef::Null => None,
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // a column neither declared nor seen in a row — a computed column of
-        // a statement whose parameters match nothing, or of an empty table —
-        // is `unknown`: the compiler types it from the statement itself
-        Ok(kinds.into_iter().map(|(n, k)| (n, k.unwrap_or_else(|| "unknown".to_string()))).collect())
+        describe_on(&*self.conn.lock().map_err(|e| e.to_string())?, sql)
     }
 
     fn query(&self, sql: &str, params: &[serde_json::Value]) -> Result<CrowFrame, String> {

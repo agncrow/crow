@@ -239,12 +239,12 @@ impl Emitter {
         let default = Self::inner(&as_inferred(&ret)).default_rust_value();
         let failed = format!("CrowResult {{ ok: false, value: {}, reason: __e, kind: \"db\".to_string(), trace: vec![], captured: 0.0 }}", default);
         let (judged, kept, refused) = if fallible {
-            ("let __failed = !__v.ok; let __why = __v.reason.clone();", "__v", "if !__v.ok { __v } else { CrowResult { ok: false, value: __v.value, reason: format!(\"transaction rolled back: {}\", __e), kind: \"db\".to_string(), trace: vec![], captured: 0.0 } }")
+            ("let __failed = !__v.ok; let __why = __v.reason.clone();", "__v", "if !__v.ok { __v } else { CrowResult { ok: false, value: __v.value, reason: crow_runtime::txn::not_committed(&__e), kind: \"db\".to_string(), trace: vec![], captured: 0.0 } }")
         } else {
-            ("let __failed = false; let __why = String::new();", "CrowResult { ok: true, value: __v, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }", "CrowResult { ok: false, value: __v, reason: format!(\"transaction rolled back: {}\", __e), kind: \"db\".to_string(), trace: vec![], captured: 0.0 }")
+            ("let __failed = false; let __why = String::new();", "CrowResult { ok: true, value: __v, reason: String::new(), kind: String::new(), trace: vec![], captured: 0.0 }", "CrowResult { ok: false, value: __v, reason: crow_runtime::txn::not_committed(&__e), kind: \"db\".to_string(), trace: vec![], captured: 0.0 }")
         };
         format!(
-            "{{ let __kept = std::cell::RefCell::new(None); let __done = {conn}.transact(&|_tx·| {{ let __v = {f}(_tx·); {judged} *__kept.borrow_mut() = Some(__v); if __failed {{ Err(__why) }} else {{ Ok(()) }} }}); match (__done, __kept.into_inner()) {{ (Ok(()), Some(__v)) => {kept}, (Err(__e), Some(__v)) => {refused}, (Err(__e), None) => {{ let __e = format!(\"transaction rolled back: {{}}\", __e); {failed} }}, (Ok(()), None) => {{ let __e = \"transaction rolled back: the function never ran\".to_string(); {failed} }} }} }}"
+            "{{ let __kept = std::cell::RefCell::new(None); let __done = {conn}.transact(&|_tx·| {{ let __v = {f}(_tx·); {judged} *__kept.borrow_mut() = Some(__v); if __failed {{ Err(__why) }} else {{ Ok(()) }} }}); match (__done, __kept.into_inner()) {{ (Ok(()), Some(__v)) => {kept}, (Err(__e), Some(__v)) => {refused}, (Err(__e), None) => {{ let __e = crow_runtime::txn::not_committed(&__e); {failed} }}, (Ok(()), None) => {{ let __e = \"transaction rolled back: the function never ran\".to_string(); {failed} }} }} }}"
         )
     }
 

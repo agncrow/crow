@@ -92,6 +92,15 @@ fn begin_as(root: &Path, recording: bool) -> Arc<Rehearsal> {
     r
 }
 
+/// `f`, with no rehearsal on this thread: what a recording says to the real
+/// database on the wire is no effect of the program's.
+fn aside<T>(f: impl FnOnce() -> T) -> T {
+    let r = ACTIVE.with(|a| a.borrow_mut().take());
+    let out = f();
+    ACTIVE.with(|a| *a.borrow_mut() = r);
+    out
+}
+
 /// End the rehearsal on this thread.
 pub fn end() {
     ACTIVE.with(|a| *a.borrow_mut() = None);
@@ -121,8 +130,10 @@ pub fn unheld(what: String) -> bool {
 /// for a builtin that stays real —
 /// a request, which its own body answers: from the fixture a recording
 /// kept, as `200` with nothing to say in a rehearsal that holds none, and
-/// sent in a recording, its answer kept (`crow_runtime::fixtures`).
-pub fn outside(name: &str, vals: &[crate::value::CrowValue]) -> Option<crate::value::CrowValue> {
+/// sent in a recording, its answer kept (`crow_runtime::fixtures`). A
+/// connection the program opens itself is recorded and refused: no fixture
+/// answers what it would hear, and a rehearsal reaches nobody.
+pub fn outside(name: &str, vals: &[crate::value::CrowValue], trace: impl Fn() -> String) -> Option<crate::value::CrowValue> {
     use crate::value::{CrowValue, Value};
     // (outside a rehearsal nothing is recorded: asked first, since every
     // call by name comes through here, and reading the kinds first had put
@@ -165,7 +176,9 @@ pub fn outside(name: &str, vals: &[crate::value::CrowValue]) -> Option<crate::va
         e.push(format!("{}[{}]", name, args.join(", ")));
     }
     if !recorded {
-        return None;
+        // (a recording sends its requests, over connections of their own)
+        let refused = crate::table::answers_a_stream(name) && !r.recording;
+        return refused.then(|| CrowValue::error_with_kind(&format!("{}[] in a rehearsal, which connects to nothing", name), "sys", &trace()));
     }
     Some(if crate::table::answers_a_socket(name) {
         // (a process to talk to: its socket, with nobody on it)
@@ -230,17 +243,25 @@ impl Rehearsal {
     /// A read in a recording: the real database answers it once, and that
     /// answer — its first FIXTURE_ROWS rows — is the statement's from then
     /// on, as the fixture it becomes will be. `None` when the database
-    /// cannot answer (it is not there): the rehearsal answers.
+    /// cannot answer (it is not there, or the statement would write, by a
+    /// function it calls, which its text does not say): the rehearsal
+    /// answers.
     fn read_real(&self, url: &str, sql: &str, params: &[serde_json::Value]) -> Option<CrowFrame> {
         let key = one_placeholder_per_list(sql);
         if let Some((_, f, _)) = self.recorded.lock().ok()?.get(&key) {
             return Some(f.clone());
         }
-        let db = {
-            let mut real = self.real.lock().ok()?;
-            real.entry(url.to_string()).or_insert_with(|| crow_db::connect(url, Some(1))).clone().ok()?
-        };
-        let frame = db.query(sql, params).ok()?;
+        let frame = aside(|| {
+            let db = {
+                let mut real = self.real.lock().ok()?;
+                real.entry(url.to_string()).or_insert_with(|| crow_db::connect(url, Some(1))).clone().ok()?
+            };
+            if db.backend_name() == "postgres" {
+                // (each time: the connection may be a new one)
+                db.query("SELECT set_config('default_transaction_read_only', 'on', false)", &[]).ok()?;
+            }
+            db.query(sql, params).ok()
+        })?;
         let answered = frame.nrows();
         let kept = if answered > FIXTURE_ROWS { frame.head(FIXTURE_ROWS) } else { frame };
         self.recorded.lock().ok()?.insert(key, (sql.to_string(), kept.clone(), answered));
@@ -248,6 +269,8 @@ impl Rehearsal {
     }
 
     fn record(&self, url: &str, sql: &str, params: &[serde_json::Value]) {
+        // (the baseline is committed with the program: no password in it)
+        let url = crow_db::shown_url(url);
         let sql: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
         // a password hash carries a fresh salt each run: it is said, not shown
         let params: Vec<serde_json::Value> = params
@@ -460,7 +483,7 @@ mod tests {
         ];
         // (the request's own body answers it: from a fixture a recording
         // kept, else as a request that landed with nothing to say)
-        let answer = outside("request", &vals);
+        let answer = outside("request", &vals, String::new);
         end();
         let recorded = r.effects.lock().unwrap().clone();
         assert_eq!(
@@ -480,8 +503,8 @@ mod tests {
         use crate::value::{CrowValue, Value};
         let text = |s: &str| CrowValue::ok(Value::Str(s.to_string()));
         let r = begin(Path::new("/no/such/project"));
-        let began = outside("sys.start", &[text("echo hi > crow_rehearsed_process.txt")]);
-        let kept = outside("store", &[text("crow_rehearsed_store.bin"), CrowValue::ok(Value::Bytes(std::sync::Arc::new(crow_runtime::sys::Bytes(vec![1]))))]);
+        let began = outside("sys.start", &[text("echo hi > crow_rehearsed_process.txt")], String::new);
+        let kept = outside("store", &[text("crow_rehearsed_store.bin"), CrowValue::ok(Value::Bytes(std::sync::Arc::new(crow_runtime::sys::Bytes(vec![1]))))], String::new);
         end();
         assert!(matches!(began.map(|v| v.value), Some(Value::Socket(_))), "a process is a socket");
         assert!(kept.is_some(), "a file stored in a rehearsal is recorded");
@@ -489,6 +512,40 @@ mod tests {
             r.effects.lock().unwrap().clone(),
             [r#"sys.start["echo hi > crow_rehearsed_process.txt"]"#.to_string(), r#"store["crow_rehearsed_store.bin", <1 bytes>]"#.to_string()]
         );
+    }
+
+    /// A connection a program opens itself reaches nobody in a rehearsal: it
+    /// had been opened, and what the program sent on it sent. The effect is
+    /// told; the call fails, as one nobody answers does. A recording sends
+    /// its requests over such connections, which it lets through.
+    #[test]
+    fn a_rehearsal_opens_no_connection() {
+        use crate::value::{CrowValue, Value};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let vals = [CrowValue::ok(Value::Str("127.0.0.1".into())), CrowValue::ok(Value::Int(port as i64)), CrowValue::ok(Value::Bool(false)), CrowValue::ok(Value::Float(2.0))];
+        let r = begin(Path::new("/no/such/project"));
+        for name in ["open", "listen", "accept", "secure"] {
+            let answered = outside(name, &vals, || "app.co:3".into()).expect("it is answered");
+            assert_eq!((answered.reason(), answered.kind()), (format!("{}[] in a rehearsal, which connects to nothing", name).as_str(), "sys"));
+        }
+        end();
+        assert_eq!(r.effects.lock().unwrap()[0], format!("open[\"127.0.0.1\", {}, false, 2]", port));
+        begin_recording(Path::new("/no/such/project"));
+        assert!(outside("open", &vals, String::new).is_none(), "a recording's requests are sent");
+        assert!(aside(|| active().is_none()) && active().is_some(), "and what its own connection says is no effect");
+        end();
+    }
+
+    /// The effects a baseline keeps, which is committed, name the database
+    /// without its password: they had held it, in every written statement
+    #[test]
+    fn a_recorded_write_shows_no_password() {
+        let r = begin(Path::new("/no/such/project"));
+        connect("postgres://ada:hunter2@127.0.0.1:1/dev").exec("INSERT INTO paid VALUES (?)", &[7.into()]).unwrap();
+        end();
+        let told = r.effects.lock().unwrap().join("\n");
+        assert!(told.contains("INSERT INTO paid VALUES (?) [7]") && told.contains("127.0.0.1:1/dev") && !told.contains("hunter2"), "{}", told);
     }
 
     /// Generated rows hold NULL in the second row of a column that can hold
