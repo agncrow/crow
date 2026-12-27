@@ -4595,10 +4595,10 @@ impl<'a> Lowerer<'a> {
         if !matches!(self.at, Where::In(FnKind::Handler | FnKind::Helper)) {
             return;
         }
-        let Expr::Call { target: Target::User(callee), args, propagates: true, .. } = x else {
+        let Expr::Call { target: Target::User(callee), args, ty: answers, propagates: propagates @ true } = x else {
             return;
         };
-        let Some(body) = self.ctx.functions.get(callee.as_str()).map(|sig| sig.body.clone()) else {
+        let Some((body, own)) = self.ctx.functions.get(callee.as_str()).map(|sig| (sig.body.clone(), sig.return_type.clone())) else {
             return;
         };
         if !matches!(self.kind_of(callee, &body, false), FnKind::Handler | FnKind::Helper) {
@@ -4622,6 +4622,14 @@ impl<'a> Lowerer<'a> {
         if !failing.is_empty() {
             self.saw_refusal(&Decision::Branch);
             self.pre.push(Stmt::Propagate { values: failing, at: Decision::Branch });
+            // (nothing it is handed can fail now: its value is the helper's
+            // own. Typed as one that can fail still, a handler whose last
+            // line is the call handed back the helper's plain value where one
+            // that can fail is answered, and did not build)
+            if !args.iter().any(|a| matches!(a, Expr::Convert { how: Convert::Unwrap, expr, .. } if expr.ty().is_result())) && !own.is_result() && own.is_concrete() {
+                *answers = as_inferred(&own);
+                *propagates = false;
+            }
         }
     }
 

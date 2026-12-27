@@ -583,12 +583,100 @@ impl Emitter {
 
     // ── handlers and their helpers ──────────────────────────────────
 
+    /// The handlers whose value another handler reads (`r = add[5]`), or
+    /// hands back to one that does (`return add[5]`): a handler nothing
+    /// reads — a click's, one called for what it writes — is run for its
+    /// effects alone.
+    pub(crate) fn settle_read_handlers(&mut self) {
+        let mut read = BTreeSet::new();
+        let mut handed = Vec::new();
+        for h in &self.reactive_event_handlers {
+            if let Some(f) = self.fns.get(h) {
+                let last = f.body.iter().rposition(|s| !matches!(s, Stmt::Line(_)));
+                if let Some(Stmt::Do(e)) = last.map(|i| &f.body[i])
+                    && let Some((callee, _)) = self.handler_call(e)
+                {
+                    handed.push((h.clone(), callee.to_string()));
+                }
+                self.handlers_read_in(&f.body, h, &mut read, &mut handed);
+            }
+        }
+        loop {
+            let before = read.len();
+            for (f, callee) in &handed {
+                if read.contains(f) {
+                    read.insert(callee.clone());
+                }
+            }
+            if read.len() == before {
+                break;
+            }
+        }
+        self.read_handlers = read;
+    }
+
+    /// A handler's call: its name and what it is handed.
+    fn handler_call<'e>(&self, e: &'e Expr) -> Option<(&'e str, &'e [Expr])> {
+        match e {
+            Expr::Call { target: Target::User(f), args, .. } if self.reactive_event_handlers.contains(f) => Some((f, args)),
+            _ => None,
+        }
+    }
+
+    /// The handlers called in a handler's body, by what is done with their
+    /// value: read, handed back (`handed`), or dropped, a statement alone.
+    fn handlers_read_in(&self, body: &[Stmt], within: &str, read: &mut BTreeSet<String>, handed: &mut Vec<(String, String)>) {
+        let note = |e: &Expr, read: &mut BTreeSet<String>| {
+            crate::ir::visit_expr(e, &mut |x| {
+                if let Some((callee, _)) = self.handler_call(x) {
+                    read.insert(callee.to_string());
+                }
+            })
+        };
+        for s in body {
+            match s {
+                Stmt::Do(e) | Stmt::Return(Some(e)) => match self.handler_call(e) {
+                    Some((callee, args)) => {
+                        if matches!(s, Stmt::Return(_)) {
+                            handed.push((within.to_string(), callee.to_string()));
+                        }
+                        args.iter().for_each(|a| note(a, read));
+                    }
+                    None => note(e, read),
+                },
+                Stmt::If { cond, then, els } => {
+                    note(cond, read);
+                    self.handlers_read_in(then, within, read, handed);
+                    if let Some(els) = els {
+                        self.handlers_read_in(els, within, read, handed);
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    note(cond, read);
+                    self.handlers_read_in(body, within, read, handed);
+                }
+                Stmt::For { iter, body, .. } => {
+                    note(iter, read);
+                    self.handlers_read_in(body, within, read, handed);
+                }
+                _ => crate::ir::visit_stmt(s, &mut |x| {
+                    if let Some((callee, _)) = self.handler_call(x) {
+                        read.insert(callee.to_string());
+                    }
+                }),
+            }
+        }
+    }
+
     /// Whether a handler is printed with what it answers, for the handler
-    /// that calls it: `r = add[5]`, `count = r * 2` of a page's handlers had
+    /// that reads it: `r = add[5]`, `count = r * 2` of a page's handlers had
     /// not built (E0308: every handler was printed with no answer). One
     /// whose every value is of its answer's own kind; any other is run for
     /// its effects alone, as every handler was.
     pub(crate) fn handler_answers(&self, f: &Fn) -> bool {
+        if !self.read_handlers.contains(&f.name) {
+            return false;
+        }
         fn known(t: &Ty) -> bool {
             match t {
                 Ty::Int | Ty::Big | Ty::Float | Ty::Decimal | Ty::Fraction | Ty::Bool | Ty::Str | Ty::Markup | Ty::Json | Ty::Moment | Ty::Tensor(..) | Ty::Frame(_) | Ty::Record(_) | Ty::OptRecord(_) => true,

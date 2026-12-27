@@ -1,0 +1,42 @@
+--- A parsed value is compared by what it holds wherever it lies: a parsed `2`
+--- equals a parsed `2.0` in a record's field, in the list or the map a field
+--- holds, and under `in`, as it does alone. Compiled, two records that held
+--- them were unequal, one was not `in` a list of the other, and `3 in ids` of
+--- a response's ids did not build (`can't compare Value with i64`).
+j = json['{"a": 2, "b": 2.0, "t": "x", "xs": [1, 2.0], "ys": [1.0, 2], "rows": [{"id": 1, "name": "ann"}, {"id": 3, "name": "bob"}]}']
+
+struct Box[v, n]
+one = Box[j.a, 1]
+two = Box[j.b, 1]
+log[one eq two, one ne two, [one] eq [two], one in [two], Box[j.t, 1] in [one, two]]
+
+--- a field that holds a list of them, a map of them, one that may have failed
+struct Shelf[items, by, last]
+fn shelf[xs, v, text]
+    items = for x in xs
+        x
+    return Shelf[items, map[k = v], json[text]]
+full = shelf[j.xs, j.a, '7']
+log[full eq shelf[j.ys, j.b, '7.0'], full eq shelf[j.ys, j.t, '7'], full eq shelf[j.xs, j.a, '8']]
+broken = shelf[j.xs, j.a, '{']
+log[broken eq broken, broken.last.ok]
+
+--- one item of a list of them
+ids = for r in j.rows
+    r.id
+names = for r in j.rows
+    r.name
+log[3 in ids, 3.0 in ids, 4 in ids, 4 not in ids]
+log['bob' in names, 'eve' in names]
+log[j.rows[1].id in ids, j.t in ids, j.b in [j.a, j.t]]
+rows = for x in j.xs
+    [x, x]
+log[[2, 2] in rows, [1, 2] in rows, rows[1] in rows]
+
+--- one that failed is no item's equal
+parsed = for s in ['2', '{', '"x"']
+    json[s]
+log[2 in parsed, 5 in parsed, 'x' in parsed, j.b in parsed]
+
+--- a parsed value looked for among typed ones is read as their kind
+log[j.a in [1, 2], j.b in [1, 2], j.t in ['x', 'y'], j.a in [1.5, 2.0]]

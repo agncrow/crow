@@ -173,6 +173,9 @@ pub(crate) struct Emitter {
     pub(crate) live_handle_fns: HashSet<String>,
     pub(crate) reactive_render_fns: HashSet<String>,
     pub(crate) reactive_event_handlers: BTreeSet<String>,
+    /// Those whose value another handler reads (`emit_rs/stmts.rs`,
+    /// `settle_read_handlers`): the ones printed with what they answer.
+    pub(crate) read_handlers: BTreeSet<String>,
     pub(crate) has_page_routes: bool,
     /// A program without a page that declares derivations: it holds the
     /// app's state, which its routes read the derivations the app holds
@@ -329,6 +332,7 @@ impl Emitter {
             live_handle_fns: HashSet::new(),
             reactive_render_fns: HashSet::new(),
             reactive_event_handlers: BTreeSet::new(),
+            read_handlers: BTreeSet::new(),
             has_page_routes: false,
             app_state: false,
             test_control: false,

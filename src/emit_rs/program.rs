@@ -1,6 +1,7 @@
 //! The crate as a whole: what the program needs, the header, the types,
 //! every function, the event dispatch and `main`.
 
+use super::exprs::{equal_by, holds_parsed};
 use super::*;
 
 // ── walking the IR (the visitors live with the IR) ──────────────────
@@ -407,6 +408,7 @@ impl Emitter {
                     self.reactive_event_handlers.remove(&d);
                     self.live_handle_fns.remove(&d);
                 }
+                self.settle_read_handlers();
             }
         }
         // a program without a page that declares derivations holds the app's
@@ -1150,7 +1152,11 @@ impl Emitter {
     pub(crate) fn emit_struct(&mut self, s: &StructDef) {
         let all_copy = s.fields.iter().all(|(_, t)| matches!(t, Ty::Int | Ty::Float | Ty::Bool));
         let serde = if self.serde_records.contains(&s.name) { ", serde::Serialize, serde::Deserialize" } else { "" };
-        let eq = if self.record_compares(&s.name, &mut BTreeSet::new()) { ", PartialEq" } else { "" };
+        // (one that holds a parsed value compares it as `eq` does, written
+        // out below: Rust's own had told a parsed 2 from a parsed 2.0)
+        let compares = self.record_compares(&s.name, &mut BTreeSet::new());
+        let parsed = s.fields.iter().any(|(_, t)| holds_parsed(&as_inferred(t)));
+        let eq = if compares && !parsed { ", PartialEq" } else { "" };
         self.line("#[allow(non_camel_case_types)]");
         self.line(&format!("#[derive(Debug, Clone{}{}{})]", if all_copy { ", Copy" } else { "" }, eq, serde));
         self.line(&format!("struct {} {{", s.name));
@@ -1165,6 +1171,10 @@ impl Emitter {
         }
         self.indent -= 1;
         self.line("}");
+        if compares && parsed {
+            let fields: Vec<String> = s.fields.iter().map(|(f, t)| equal_by(&as_inferred(t), &format!("self.{}", Self::rust_field(f)), &format!("other.{}", Self::rust_field(f)))).collect();
+            self.line(&format!("impl PartialEq for {} {{ fn eq(&self, other: &Self) -> bool {{ {} }} }}", s.name, fields.join(" && ")));
+        }
         // the value an error of this struct's type carries: each field's default
         let defaults: Vec<String> = s.fields.iter().map(|(f, t)| format!("{}: {}", Self::rust_field(f), as_inferred(t).default_rust_value())).collect();
         self.line("#[allow(dead_code)]");
@@ -1282,7 +1292,7 @@ impl Emitter {
     }
 
     /// Whether a value of this type encodes by the one JSON rule.
-    fn ty_encodes(&self, t: &Ty, seen: &mut BTreeSet<String>) -> bool {
+    pub(crate) fn ty_encodes(&self, t: &Ty, seen: &mut BTreeSet<String>) -> bool {
         match t {
             // (a frame and its column too, as the records and the cells they
             // are alone: a record holding one had not built where it was
@@ -1454,8 +1464,16 @@ impl Emitter {
             let rust = Self::rust_fn_name(&target);
             let params: Vec<(String, Ty)> = self.fns.get(&target).map(|f| f.params.clone()).unwrap_or_default();
             // a list, a tensor, a frame or a record arrives as JSON its own
-            // serde reads (a test clicks a handler with one as it clicks any)
-            let by_serde = |t: &Ty| matches!(t, Ty::List(_) | Ty::Map(..) | Ty::Tensor(..) | Ty::Frame(_) | Ty::Record(_) | Ty::OptRecord(_) | Ty::Moment);
+            // serde reads (a test clicks a handler with one as it clicks
+            // any); so does an int that grows, an exact number and a parsed
+            // value (a click of a handler given one had been told as an
+            // unknown function)
+            let by_serde = |t: &Ty| {
+                matches!(
+                    t,
+                    Ty::List(_) | Ty::Map(..) | Ty::Tensor(..) | Ty::Frame(_) | Ty::Record(_) | Ty::OptRecord(_) | Ty::Moment | Ty::Big | Ty::Decimal | Ty::Fraction | Ty::Json
+                )
+            };
             let callable = params.iter().all(|(_, t)| matches!(t, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Markup | Ty::Unknown) || by_serde(t));
             // (an event's answer goes to nobody)
             let drops = if self.fns.get(&target).is_some_and(|f| self.handler_answers(f)) { "let _ = " } else { "" };

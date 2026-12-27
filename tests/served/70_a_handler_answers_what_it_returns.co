@@ -3,11 +3,14 @@
 --- returns early leaves what it wrote landed. (Compiled, a handler was
 --- printed with no answer: one called for its value did not build, and an
 --- early `return` of one did not.) A failure inside a handler another
---- called stops both, and nothing either wrote lands.
+--- called stops both, and nothing either wrote lands. A handler may end on
+--- another's call, one that answers nothing or one whose answer is handed
+--- on, given a value that could fail (it did not build either).
 use web, ui, math
 
 n = 0
 note = ''
+entry = '5'
 
 fn add[x]
     n = n + x
@@ -38,10 +41,28 @@ fn fails[]
     k = taken['zz']
     n = n + 1000
 
+fn put[x]
+    n = n + x
+
+fn put_entry[]
+    note = 'put'
+    put[int[entry]]
+
+fn added[]
+    return add[int[entry]]
+
+fn put_added[]
+    k = added[]
+    n = n + k * 100
+
+fn enter[t]
+    entry = t
+
 view render[]
     return div[
         button['every', click = every], button['uses', click = uses], button['fails', click = fails],
         button['one', click = some[1]], button['nine', click = some[9]], button['four', click = add[4]],
+        button['put', click = put_entry], button['added', click = put_added], button['enter', click = enter['x']],
         p['n is `n`'], p['`note`']]
 
 page['/', render]

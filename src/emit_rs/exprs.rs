@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// Whether a value of this type holds a parsed value: it is one, or a list,
+/// a map or a result of some (a record compares its own: `emit_struct`).
+pub(crate) fn holds_parsed(t: &Ty) -> bool {
+    match t {
+        Ty::Json => true,
+        Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => holds_parsed(i),
+        _ => false,
+    }
+}
+
+/// Two values of one type, each printed as a place, compared as `eq`
+/// compares them: a parsed value by what it holds, however deep it lies
+/// (Rust's `==` tells its `2` from its `2.0`), an error equal to nothing.
+pub(crate) fn equal_by(t: &Ty, a: &str, b: &str) -> String {
+    match t {
+        Ty::List(i) if holds_parsed(i) => {
+            format!("({}.len() == {}.len() && {}.iter().zip({}.iter()).all(|(_p·, _q·)| {}))", a, b, a, b, equal_by(i, "_p·", "_q·"))
+        }
+        Ty::Map(_, i) if holds_parsed(i) => {
+            format!("({}.len() == {}.len() && {}.iter().zip({}.iter()).all(|((_j·, _p·), (_k·, _q·))| _j· == _k· && {}))", a, b, a, b, equal_by(i, "_p·", "_q·"))
+        }
+        Ty::Result(i) if holds_parsed(i) => format!("({}.ok && {}.ok && {})", a, b, equal_by(i, &format!("{}.value", a), &format!("{}.value", b))),
+        Ty::Json => format!("crow_runtime::mask::same(&{}, &{})", a, b),
+        _ => format!("{} == {}", a, b),
+    }
+}
+
 /// A string as a Rust literal: `"…".to_string()`.
 pub(crate) fn rust_str_lit(s: &str) -> String {
     format!("\"{}\".to_string()", escaped(s, false))
@@ -1160,19 +1187,13 @@ impl Emitter {
     }
 
     /// Two lists or maps compared whole, one of which holds parsed values:
-    /// each as its JSON, compared as the interpreter compares them — numbers
-    /// by value (Rust's `==` had told `2` from `2.0`, and had not built for a
-    /// list written down: `ids eq [1, 2]` of a response's ids). Two that hold
-    /// maps of two kinds of number are compared so too (`map[a = 1] eq map[a
-    /// = 1.0]` had not built). None for any other two.
+    /// of one kind, item by item (`equal_by`); else each as its JSON,
+    /// compared as the interpreter compares them — numbers by value (Rust's
+    /// `==` had told `2` from `2.0`, and had not built for a list written
+    /// down: `ids eq [1, 2]` of a response's ids). Two that hold maps of two
+    /// kinds of number are compared so too (`map[a = 1] eq map[a = 1.0]` had
+    /// not built). None for any other two.
     fn parsed_lists(&self, op: &str, l: &str, lt: &Ty, r: &str, rt: &Ty) -> Option<String> {
-        fn parsed(t: &Ty) -> bool {
-            match t {
-                Ty::Json => true,
-                Ty::List(i) | Ty::Map(_, i) | Ty::Result(i) => parsed(i),
-                _ => false,
-            }
-        }
         // (what the runtime writes as JSON without the program's own records)
         fn plain(t: &Ty) -> bool {
             match t {
@@ -1190,13 +1211,47 @@ impl Emitter {
         }
         let many = |t: &Ty| matches!(t, Ty::List(_) | Ty::Map(..) | Ty::Tensor(..));
         let two_kinds = maps(lt) && maps(rt) && lt.to_rust_type() != rt.to_rust_type();
-        if !matches!(op, "eq" | "ne") || !many(lt) || !many(rt) || !(parsed(lt) || parsed(rt) || two_kinds) || !plain(lt) || !plain(rt) {
+        if !matches!(op, "eq" | "ne") || !many(lt) || !many(rt) || !(holds_parsed(lt) || holds_parsed(rt) || two_kinds) {
             return None;
         }
         let not = if op == "ne" { "!" } else { "" };
+        if lt == rt {
+            return Some(format!("({}{{ let _l· = &({}); let _r· = &({}); {} }})", not, l, r, equal_by(lt, "_l·", "_r·")));
+        }
+        if !plain(lt) || !plain(rt) {
+            return None;
+        }
         // (two maps of numbers: one past 64 bits is a number still)
-        let of_numbers = if parsed(lt) || parsed(rt) { "" } else { "_numbers" };
+        let of_numbers = if holds_parsed(lt) || holds_parsed(rt) { "" } else { "_numbers" };
         Some(format!("({}{{ let _l· = &({}); let _r· = &({}); crow_runtime::mask::same{}(&crow_runtime::json::ToJson::to_json(_l·), &crow_runtime::json::ToJson::to_json(_r·)) }})", not, l, r, of_numbers))
+    }
+
+    /// `x in xs` where the items or `x` hold parsed values: some item equals
+    /// `x` as `eq` compares the two, an item that failed equal to nothing.
+    /// Rust's `==` had told a parsed `2` from a parsed `2.0`, and `3 in ids`
+    /// of a response's ids had not built. None for any other two.
+    fn among_parsed(&self, args: &[Expr], strs: &[String]) -> Option<String> {
+        let ([xs, x], [list, value]) = (args, strs) else { return None };
+        let (Ty::List(item), kind) = (Self::inner(&self.tt(xs)), Self::inner(&self.tt(x))) else { return None };
+        // (an item as a place, and lent)
+        let (item, ok, at, lent) = match *item {
+            Ty::Result(i) => (*i, "_i·.ok && ", "_i·.value", "&_i·.value"),
+            i => (i, "", "_i·", "_i·"),
+        };
+        if !holds_parsed(&item) && !holds_parsed(&kind) {
+            return None;
+        }
+        let (value, equal) = if item == kind {
+            (format!("&({})", value), equal_by(&item, at, "_x·"))
+        } else if self.ty_encodes(&item, &mut BTreeSet::new()) && self.ty_encodes(&kind, &mut BTreeSet::new()) {
+            // (each as its JSON; a parsed item is that already)
+            let item = if item == Ty::Json { lent.to_string() } else { format!("&crow_runtime::json::ToJson::to_json({})", lent) };
+            (format!("&crow_runtime::json::ToJson::to_json(&({}))", value), format!("crow_runtime::mask::same({}, _x·)", item))
+        } else {
+            return None;
+        };
+        let list = crate::table::borrowed_index(list).unwrap_or_else(|| format!("&({})", list));
+        Some(format!("{{ let _l· = {}; let _x· = {}; _l·.iter().any(|_i·| {}{}) }}", list, value, ok, equal))
     }
 
     /// A parsed value compared (`eq`, `ne`) with a number, text or a bool,
@@ -3736,6 +3791,11 @@ impl Emitter {
             if self.makes_node(a) {
                 strs[i] = format!("({}).to_html()", strs[i]);
             }
+        }
+        if row.id == "core.contains"
+            && let Some(call) = self.among_parsed(args, &strs)
+        {
+            return call;
         }
         self.args_by_kind(row, args, &mut strs, whole);
         if let Some(call) = self.taken_call(row, args, &strs) {
