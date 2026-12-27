@@ -1891,7 +1891,9 @@ fn cmd_new() {
     let args: Vec<String> = std::env::args().collect();
 
     // crow new <name> [--web] [--ml] [--db]
-    let name = args.iter().skip(2).find(|a| !a.starts_with('-'));
+    // (an empty name is none: `crow new "$NAME"`, with nothing in NAME, had
+    // written its files over the program in the folder it was run in)
+    let name = args.iter().skip(2).find(|a| !a.starts_with('-') && !a.is_empty());
     let name = match name {
         Some(n) => n.clone(),
         None => {
@@ -1951,7 +1953,13 @@ fn scaffold(dir: &std::path::Path, name: &str, flavour: Flavour) -> Result<Vec<S
         if let Some(parent) = at.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("could not make {}: {}", parent.display(), e))?;
         }
-        std::fs::write(&at, content).map_err(|e| format!("could not write {}: {}", at.display(), e))?;
+        // (a new file, or none: a project is made where nothing lies)
+        std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&at)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, content.as_bytes()))
+            .map_err(|e| format!("could not write {}: {}", at.display(), e))?;
         written.push(path.to_string());
         Ok(())
     };
@@ -2525,7 +2533,7 @@ fn cmd_fmt() {
         if check_mode {
             println!("  {} needs formatting", file);
         } else {
-            std::fs::write(file, &formatted).unwrap_or_else(|e| {
+            write_whole(std::path::Path::new(file), &formatted).unwrap_or_else(|e| {
                 eprintln!("error writing {}: {}", file, e);
                 process::exit(1);
             });
@@ -3254,7 +3262,7 @@ fn apply_later_fix(filename: &str, handler: &str, helper: &str) -> Result<(), St
             *line = format!("{}later[{}]", indent, helper);
             let new_source = lines.join("\n") + "\n";
             build(&new_source).map_err(|e| format!("rewrite would not parse: {}", e))?;
-            std::fs::write(filename, new_source)
+            write_whole(std::path::Path::new(filename), &new_source)
                 .map_err(|e| format!("could not write {}: {}", filename, e))?;
             return Ok(());
         }
@@ -3277,7 +3285,7 @@ fn apply_derive_fix(filename: &str, issue: &checker::Issue) -> Result<String, St
         _ => return Err("not a finding a derivation cures".into()),
     };
     build(&new_source).map_err(|e| format!("rewrite would not parse: {}", e))?;
-    std::fs::write(filename, &new_source).map_err(|e| format!("could not write {}: {}", filename, e))?;
+    write_whole(std::path::Path::new(filename), &new_source).map_err(|e| format!("could not write {}: {}", filename, e))?;
     Ok(what)
 }
 
@@ -3761,6 +3769,44 @@ mod extension_tests {
         assert_eq!(strip_source_ext("dir/a.co"), "dir/a");
         assert_eq!(strip_source_ext("dir/a"), "dir/a");
         assert_eq!(strip_source_ext("dir/a.crow"), "dir/a.crow");
+    }
+
+    /// A file written whole is the one its name reaches, with the
+    /// permissions it had: a link stays a link, a file that may not be
+    /// written stays as it is, and nothing is left beside any of them.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_written_whole_where_its_name_reaches() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crow_write_whole_{}", process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        let (file, link, locked, new) = (dir.join("kept/a.co"), dir.join("b.co"), dir.join("c.co"), dir.join("d.co"));
+        let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        std::fs::write(&file, "x = 1").unwrap();
+        mode(&file, 0o755);
+        std::os::unix::fs::symlink("kept/a.co", &link).unwrap();
+        write_whole(&link, "x = 2\n").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = 2\n");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+        write_whole(&new, "y = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "y = 1\n");
+        std::fs::write(&locked, "z = 1\n").unwrap();
+        mode(&locked, 0o444);
+        // (the superuser may write every file)
+        if std::fs::File::options().write(true).open(&locked).is_err() {
+            assert!(write_whole(&locked, "z = 2\n").is_err());
+            assert_eq!(std::fs::read_to_string(&locked).unwrap(), "z = 1\n");
+        }
+        // a folder that takes no new file: its file is written over
+        mode(&dir.join("kept"), 0o555);
+        write_whole(&file, "x = 3\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = 3\n");
+        mode(&dir.join("kept"), 0o755);
+        assert_eq!(std::fs::read_dir(dir.join("kept")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -5127,6 +5173,38 @@ mod crowfile_tests {
     }
 }
 
+/// A file of the reader's written whole or not at all: beside itself, then
+/// moved into its place, its permissions kept, through a link to the file
+/// it names. Written over, a full disk had left the program `crow fmt` was
+/// formatting with nothing in it.
+pub(crate) fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let at = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // (a file that may not be written stays as it is, though its folder
+    // would take another in its place)
+    if let Err(e) = std::fs::File::options().write(true).open(&at)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    let part = at.with_file_name(format!(".{}.{}.part", at.file_name().unwrap_or_default().to_string_lossy(), process::id()));
+    let made = std::fs::write(&part, text).and_then(|()| match std::fs::metadata(&at) {
+        Ok(had) => std::fs::set_permissions(&part, had.permissions()),
+        Err(_) => Ok(()),
+    });
+    let done = match made {
+        Ok(()) => std::fs::rename(&part, &at),
+        Err(e) => Err(e),
+    };
+    let Err(e) = done else { return Ok(()) };
+    let _ = std::fs::remove_file(&part);
+    // (a folder that takes no new file, or a file mounted into its place by
+    // itself, can only be written over)
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy => std::fs::write(&at, text),
+        _ => Err(e),
+    }
+}
+
 fn read_file(filename: &str) -> String {
     match std::fs::read_to_string(filename) {
         Ok(s) => s,
@@ -5329,7 +5407,7 @@ fn fix_refusals(filename: &str) -> Option<i32> {
     }
     changed.sort();
     if source != original {
-        if let Err(e) = std::fs::write(filename, &source) {
+        if let Err(e) = write_whole(std::path::Path::new(filename), &source) {
             eprintln!("error: cannot write {}: {}", filename, e);
             return Some(1);
         }

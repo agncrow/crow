@@ -55,3 +55,50 @@ fn an_install_run_by_git_leaves_the_readers_repository_alone() {
     assert!(std::fs::read_to_string(project.join("crow.lock")).unwrap().contains(&commit));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// On a disk with no room for another byte, `crow install` and `crow fmt`
+/// say so and leave the file as it was: `crow.lock` had lost every pin, by
+/// an install with nothing to do, and the program being formatted all of
+/// its text.
+#[cfg(unix)]
+#[test]
+fn a_full_disk_empties_no_file() {
+    let base = std::env::temp_dir().join(format!("crow_no_room_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (package, project) = (base.join("greet"), base.join("app"));
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    git(&package, &["init", "--quiet"]);
+    std::fs::write(package.join("main.co"), "fn hi[]\n    return 'hi'\n").unwrap();
+    git(&package, &["add", "."]);
+    git(&package, &["commit", "--quiet", "-m", "one"]);
+    git(&package, &["tag", "v1.0.0"]);
+    let crowfile = |tag: &str| format!("name = 'app'\ndeps = map[greet = 'file://{}@{}']\n", package.display(), tag);
+    std::fs::write(project.join("crowfile"), crowfile("v1.0.0")).unwrap();
+    let program = "x = 1\nif x eq 1\n\tlog[x]\n";
+    std::fs::write(project.join("main.co"), program).unwrap();
+    // (a file may grow to `blocks` of 512 bytes, and what would pass it is
+    // an error, as on a full disk)
+    let crow = |blocks: &str, args: &str| {
+        let line = format!("trap '' XFSZ; ulimit -f {}; exec \"$0\" {}", blocks, args);
+        let out = Command::new("sh").arg("-c").arg(line).arg(env!("CARGO_BIN_EXE_crow")).current_dir(&project).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, said) = crow("unlimited", "install");
+    assert!(ok, "{}", said);
+    let lock = std::fs::read_to_string(project.join("crow.lock")).unwrap();
+    assert!(lock.contains("greet = "), "{}", lock);
+    // an install with nothing to do writes nothing, and needs no room
+    let (ok, said) = crow("0", "install");
+    assert!(ok, "{}", said);
+    assert_eq!(std::fs::read_to_string(project.join("crow.lock")).unwrap(), lock);
+    let (ok, said) = crow("0", "fmt main.co");
+    assert!(!ok && said.contains("error writing main.co"), "{}", said);
+    assert_eq!(std::fs::read_to_string(project.join("main.co")).unwrap(), program);
+    let left: Vec<String> = std::fs::read_dir(&project).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".part")).collect();
+    assert!(left.is_empty(), "{:?}", left);
+    let (ok, said) = crow("unlimited", "fmt main.co");
+    assert!(ok, "{}", said);
+    assert_eq!(std::fs::read_to_string(project.join("main.co")).unwrap(), "x = 1\nif x eq 1\n    log[x]\n");
+    let _ = std::fs::remove_dir_all(&base);
+}

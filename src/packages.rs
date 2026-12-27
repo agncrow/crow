@@ -14,7 +14,7 @@
 //! deps = map[models = 'github.com/agncrow/crow-models@v0.1.2#sha256:3f9a…']
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Where a dependency comes from.
@@ -404,6 +404,9 @@ pub fn install(
     // refused as "wanted at two sources … by the package a … by the
     // package a".)
     let mut raised: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    // those of them let go again, once each, so that two packages that undo
+    // each other's version end
+    let mut let_go: BTreeSet<String> = BTreeSet::new();
     // what this install has put in place: each package's source, and what
     // its crowfile asks for
     let mut placed: BTreeMap<String, (String, Vec<(String, String)>)> = BTreeMap::new();
@@ -453,6 +456,21 @@ pub fn install(
                     }
                 }
             }
+            // (one folder on a Mac's disk, which tells no capitals apart: the
+            // second had been installed over the first, and every command
+            // after said to run the install that had done it)
+            if let Some((other, (_, first))) = wanted.iter().find(|(n, _)| **n != name && n.to_lowercase() == name.to_lowercase()) {
+                refused.get_or_insert_with(|| {
+                    format!(
+                        "'{}' by {} and '{}' by {} differ in capitals alone, and are one folder in crow_modules/ on a disk that tells no capitals apart: give one of them another name",
+                        other,
+                        who(first),
+                        name,
+                        who(&by)
+                    )
+                });
+                continue;
+            }
             let (spec, hash, by) = match raised.get(&name) {
                 Some((higher_spec, asker)) if higher(&spec, higher_spec) == Some(true) => (higher_spec.clone(), None, asker.clone()),
                 _ => (spec, hash, by),
@@ -488,6 +506,24 @@ pub fn install(
             attested(&name, &hash, &by, &lock, &modules)?;
             queue.extend(asks.into_iter().map(|(n, s)| (n, s, Some(name.clone()))));
         }
+        // a version raised for a package whose own version was raised after,
+        // and which asks for it no more, is nobody's: read again without it
+        let stale: Vec<String> = raised
+            .iter()
+            .filter(|(n, (spec, by))| {
+                let asks = |p: &String| wanted.contains_key(p) && placed.get(p).is_some_and(|(_, asks)| asks.iter().any(|(a, s)| a == *n && split_attested(s).0 == *spec));
+                !let_go.contains(*n) && by.as_ref().is_some_and(|p| !asks(p))
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        if !stale.is_empty() {
+            for name in stale {
+                raised.remove(&name);
+                said.retain(|l| !(l.starts_with(&format!("{}: ", name)) && l.ends_with("taken for both")));
+                let_go.insert(name);
+            }
+            continue 'read;
+        }
         if let Some(e) = refused {
             return Err(e);
         }
@@ -497,12 +533,42 @@ pub fn install(
     // back out
     for name in placed.keys().filter(|n| !wanted.contains_key(*n)) {
         lock.entries.remove(name);
-        let dest = modules.join(name);
-        let _ = std::fs::remove_file(&dest).or_else(|_| std::fs::remove_dir_all(&dest));
+        make_room(&modules.join(name), name)?;
         said.push(format!("{}: taken out again — only a version that was not taken asked for it", name));
     }
-    std::fs::write(&lock_path, lock.text()).map_err(|e| format!("crow.lock: {}", e))?;
+    // (written whole, and only where it says something else: an install
+    // with nothing to do had emptied it on a full disk, every pin with it)
+    let text = lock.text();
+    if std::fs::read_to_string(&lock_path).ok().as_deref() != Some(text.as_str()) {
+        crate::write_whole(&lock_path, &text).map_err(|e| format!("crow.lock: {}", e))?;
+    }
     Ok(said)
+}
+
+/// What stands in a dependency's place under crow_modules/ taken out for
+/// what is to stand there: a link, an empty folder, or a package an install
+/// copied there (it holds `MARKER`). Anything else is the reader's own and
+/// is refused, by its name: it had been deleted without a word.
+fn make_room(dest: &Path, name: &str) -> Result<(), String> {
+    let Ok(found) = std::fs::symlink_metadata(dest) else { return Ok(()) };
+    let gone = if found.is_symlink() {
+        std::fs::remove_file(dest).or_else(|_| std::fs::remove_dir(dest))
+    } else if dest.join(MARKER).is_file() {
+        std::fs::remove_dir_all(dest)
+    } else if std::fs::remove_dir(dest).is_ok() {
+        Ok(())
+    } else {
+        return Err(format!("{}: `crow install` did not put what is at crow_modules/{} there, and would take its place: move it away, and install again", name, name));
+    };
+    gone.map_err(|e| format!("{}: {}", dest.display(), e))
+}
+
+/// A package copied beside its place put there: with the marker that says
+/// what it is, once what stands there is out of the way.
+fn put_in_place(part: &Path, dest: &Path, name: &str, marker: &str) -> Result<(), String> {
+    std::fs::write(part.join(MARKER), marker).map_err(|e| format!("{}: {}", name, e))?;
+    make_room(dest, name)?;
+    std::fs::rename(part, dest).map_err(|e| format!("{}: {}", name, e))
 }
 
 /// One dependency installed (or found installed): where it is, and the
@@ -523,13 +589,23 @@ fn install_one(
     match parse(spec)? {
         Source::Local(path) => {
             let abs = std::fs::canonicalize(root.join(&path)).map_err(|_| format!("{}: no directory at '{}'", name, spec))?;
-            if dest.exists() || dest.is_symlink() {
-                let _ = std::fs::remove_file(&dest).or_else(|_| std::fs::remove_dir_all(&dest));
+            // (the link in place of the folder it names had named itself,
+            // and the folder was gone)
+            if !dest.is_symlink() && std::fs::canonicalize(&dest).is_ok_and(|d| abs.starts_with(&d)) {
+                return Err(format!("{}: '{}' lies where its link would stand, crow_modules/{}: keep it outside crow_modules/", name, spec, name));
             }
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&abs, &dest).map_err(|e| format!("{}: {}", name, e))?;
+            {
+                make_room(&dest, name)?;
+                std::os::unix::fs::symlink(&abs, &dest).map_err(|e| format!("{}: {}", name, e))?;
+            }
             #[cfg(not(unix))]
-            copy_package(&abs, &dest, &abs).map_err(|e| format!("{}: {}", name, e))?;
+            {
+                let part = crate::home::Transient(modules.join(format!(".part-{}", name)));
+                let _ = std::fs::remove_dir_all(&part.0);
+                copy_package(&abs, &part.0, &abs).map_err(|e| format!("{}: {}", name, e))?;
+                put_in_place(&part.0, &dest, name, &format!("{}\n", spec))?;
+            }
             Ok((dest, Some(format!("{}: linked to {}", name, abs.display()))))
         }
         Source::Git { url, subdir, reference } => {
@@ -548,8 +624,13 @@ fn install_one(
                 }
                 said.push(format!("{}: changed since it was installed — restored", name));
             }
-            let fetch = modules.join(format!(".fetch-{}", name));
-            let _ = std::fs::remove_dir_all(&fetch);
+            // the clone, and the package copied out of it: neither is kept,
+            // however this ends (one whose tag was not there had stayed)
+            let (cloned, copied) = (crate::home::Transient(modules.join(format!(".fetch-{}", name))), crate::home::Transient(modules.join(format!(".part-{}", name))));
+            let (fetch, part) = (&cloned.0, &copied.0);
+            for left in [fetch, part] {
+                let _ = std::fs::remove_dir_all(left);
+            }
             let fetch_s = fetch.to_string_lossy().to_string();
             let commit = match &locked {
                 // (`--` ends what git reads as an option before the url, and
@@ -558,47 +639,41 @@ fn install_one(
                 // out the file and installed the default branch)
                 Some(commit) => {
                     git(&["clone", "--quiet", "--no-checkout", "--", &url, &fetch_s], None).map_err(|e| format!("{}: cannot fetch {}: {}", name, url, e))?;
-                    git(&["checkout", "--quiet", commit, "--"], Some(&fetch)).map_err(|e| format!("{}: the locked commit {} is not in {}: {}", name, commit, url, e))?;
+                    git(&["checkout", "--quiet", commit, "--"], Some(fetch)).map_err(|e| format!("{}: the locked commit {} is not in {}: {}", name, commit, url, e))?;
                     commit.clone()
                 }
                 None => {
                     git(&["clone", "--quiet", "--", &url, &fetch_s], None).map_err(|e| format!("{}: cannot fetch {}: {}", name, url, e))?;
-                    git(&["checkout", "--quiet", &reference, "--"], Some(&fetch)).map_err(|_| format!("{}: {} has no tag, branch or commit '{}'", name, url, reference))?;
-                    git(&["rev-parse", "HEAD"], Some(&fetch))?
+                    git(&["checkout", "--quiet", &reference, "--"], Some(fetch)).map_err(|_| format!("{}: {} has no tag, branch or commit '{}'", name, url, reference))?;
+                    git(&["rev-parse", "HEAD"], Some(fetch))?
                 }
             };
             // a tag moved since the lock was written: the lock wins, and
             // the install says so
             if locked.is_some()
-                && let Ok(now) = git(&["rev-parse", &format!("{}^{{commit}}", reference)], Some(&fetch))
+                && let Ok(now) = git(&["rev-parse", &format!("{}^{{commit}}", reference)], Some(fetch))
                 && now != commit
             {
                 said.push(format!("{}: '{}' now names {}, the lock keeps {} — `crow install --update {}` takes it", name, reference, &now[..now.len().min(12)], &commit[..commit.len().min(12)], name));
             }
             let package = if subdir.is_empty() { fetch.clone() } else { fetch.join(&subdir) };
             if !package.is_dir() {
-                let _ = std::fs::remove_dir_all(&fetch);
                 return Err(format!("{}: {} has no directory '{}' at {}", name, url, subdir, reference));
             }
-            if dest.exists() || dest.is_symlink() {
-                let _ = std::fs::remove_file(&dest).or_else(|_| std::fs::remove_dir_all(&dest));
+            // (a link, or a path of `..`, may lead out of the repository: the
+            // reader's own files had been installed as the package's)
+            if !matches!((std::fs::canonicalize(&package), std::fs::canonicalize(fetch)), (Ok(p), Ok(f)) if p.starts_with(&f)) {
+                return Err(format!("{}: its directory '{}' is outside its repository: a package is the files of its own repository", name, subdir));
             }
-            // (nothing half-copied is kept: the next install starts over)
-            copy_package(&package, &dest, &fetch).map_err(|e| {
-                let _ = std::fs::remove_dir_all(&fetch);
-                let _ = std::fs::remove_dir_all(&dest);
-                format!("{}: {}", name, e)
-            })?;
-            let hash = tree_hash(&dest)?;
-            std::fs::write(dest.join(MARKER), format!("{}\n{}\n{}\n", spec, commit, hash)).map_err(|e| format!("{}: {}", name, e))?;
-            let _ = std::fs::remove_dir_all(&fetch);
+            copy_package(&package, part, fetch).map_err(|e| format!("{}: {}", name, e))?;
+            let hash = tree_hash(part)?;
             // the lock's hash for this commit, when it has one, is what the
             // bytes must be: a commit's content cannot change, so a
             // difference is the fetch, not the package
             if let Some(e) = old.entries.get(name).filter(|e| e.spec == spec && e.commit == commit && !e.hash.is_empty() && e.hash != hash) {
-                let _ = std::fs::remove_dir_all(&dest);
                 return Err(format!("{}: {} at {} does not hash as crow.lock recorded — {} recorded, {} fetched: the content of a commit cannot change, so the fetch is not the package the lock pinned", name, spec, &commit[..commit.len().min(12)], e.hash, hash));
             }
+            put_in_place(part, &dest, name, &format!("{}\n{}\n{}\n", spec, commit, hash))?;
             let line = format!("{}: {} at {}", name, spec, &commit[..commit.len().min(12)]);
             lock.entries.insert(name.to_string(), Entry { spec: spec.to_string(), commit, hash });
             Ok((dest, Some(line)))
@@ -851,6 +926,22 @@ mod tests {
         release("b", "v1.0.0", &[("a", at("a", "v1.1.0"))]);
         // (it asks for the c a's higher version does, and is met before b)
         release("e", "v1.0.0", &[("c", at("c", "v2.0.0"))]);
+        // f's v1.0.0 wants a higher g than the project's, and its v1.1.0,
+        // which h asks for, a lower one of the two
+        for tag in ["v1.0.0", "v1.2.0", "v1.5.0"] {
+            release("g", tag, &[]);
+        }
+        release("f", "v1.0.0", &[("g", at("g", "v1.5.0"))]);
+        release("f", "v1.1.0", &[("g", at("g", "v1.2.0"))]);
+        release("h", "v1.0.0", &[("f", at("f", "v1.1.0"))]);
+        let raised = base.join("raised");
+        std::fs::create_dir_all(&raised).unwrap();
+        let deps = vec![("f".to_string(), at("f", "v1.0.0")), ("g".to_string(), at("g", "v1.0.0")), ("h".to_string(), at("h", "v1.0.0"))];
+        let said = install(&raised, &deps, &[], false, &crate::crowfile_deps).unwrap();
+        assert_eq!(Lock::read(&raised.join("crow.lock")).entries["g"].spec, at("g", "v1.2.0"), "nobody's v1.5.0 had been locked: {:?}", said);
+        assert_eq!(said.iter().filter(|l| l.starts_with("g: ") && l.ends_with("taken for both")).count(), 1, "{:?}", said);
+        assert!(said.contains(&"g: v1.0.0 wanted by the project, v1.2.0 by the package f — v1.2.0 taken for both".to_string()), "{:?}", said);
+        assert!(std::fs::read_to_string(raised.join("crow_modules/g/main.co")).unwrap().contains("g v1.2.0") && verify(&raised).is_ok());
         let project = base.join("app");
         std::fs::create_dir_all(&project).unwrap();
         let deps = vec![("a".to_string(), at("a", "v1.0.0")), ("e".to_string(), at("e", "v1.0.0")), ("b".to_string(), at("b", "v1.0.0"))];
@@ -981,8 +1072,124 @@ mod tests {
             symlink(&to, &link).unwrap();
             let err = install(&project, &tagged(tag), &[], false, &none).unwrap_err();
             assert_eq!(err, format!("pk: its 'examples/data' is a link to '{}', {}: a package is the files of its own repository", to, why));
-            assert!(!pk.exists() && !project.join("crow_modules/.fetch-pk").exists(), "nothing half-copied is left");
+            assert_eq!(standing(&project), ["pk"], "nothing half-copied is left");
+            assert!(pk.join("css/a.css").is_file() && verify(&project).is_ok(), "the version installed stays");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// What stands in a project's crow_modules/, by name.
+    fn standing(project: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(project.join("crow_modules")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    /// The directory a dependency names is its repository's own: a link out
+    /// of the repository, and a path of `..`, had installed the reader's
+    /// files as the package's. A fetch that ends so, or names a version
+    /// that is not there, leaves nothing of the clone.
+    #[cfg(unix)]
+    #[test]
+    fn a_packages_directory_lies_in_its_repository() {
+        let base = std::env::temp_dir().join(format!("crow_pkg_directory_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (work, project, notes) = (base.join("work"), base.join("app"), base.join("notes"));
+        for d in [&work.join("real"), &project, &notes] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(notes.join("mine.txt"), "the reader's own").unwrap();
+        std::fs::write(work.join("real/main.co"), "fn one[]\n    return 1\n").unwrap();
+        std::os::unix::fs::symlink(&notes, work.join("away")).unwrap();
+        std::os::unix::fs::symlink("real", work.join("named")).unwrap();
+        let g = |args: &[&str]| git(&[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat(), Some(&work)).unwrap();
+        g(&["init", "--quiet"]);
+        g(&["add", "."]);
+        g(&["commit", "--quiet", "-m", "one"]);
+        g(&["tag", "v0.1.0"]);
+        let at = |place: &str| vec![("pk".to_string(), format!("file://{}//{}", work.display(), place))];
+        for place in ["away", "../../../notes", "real/../.."] {
+            let err = install(&project, &at(&format!("{}@v0.1.0", place)), &[], false, &none).unwrap_err();
+            assert_eq!(err, format!("pk: its directory '{}' is outside its repository: a package is the files of its own repository", place));
+            assert!(standing(&project).is_empty(), "{}: {:?}", place, standing(&project));
+        }
+        for (place, why) in [("real@v9.9.9", "has no tag, branch or commit 'v9.9.9'"), ("nowhere@v0.1.0", "has no directory 'nowhere' at v0.1.0")] {
+            let err = install(&project, &at(place), &[], false, &none).unwrap_err();
+            assert!(err.contains(why), "{}", err);
+            assert!(standing(&project).is_empty(), "{}: {:?}", place, standing(&project));
+        }
+        // a link to a directory of the repository is that directory
+        install(&project, &at("named@v0.1.0"), &[], false, &none).unwrap();
+        assert!(project.join("crow_modules/pk/main.co").is_file() && verify(&project).is_ok());
+        assert_eq!(standing(&project), ["pk"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An install takes the place of what an install put there, and of
+    /// nothing else: a folder of the reader's own in crow_modules/ had been
+    /// deleted without a word, for a dependency of its name from a
+    /// repository or from a folder — that very folder among them, whose
+    /// link then named itself.
+    #[cfg(unix)]
+    #[test]
+    fn what_an_install_did_not_put_there_stays() {
+        let base = std::env::temp_dir().join(format!("crow_pkg_place_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bare = tagged_repo(&base);
+        let (project, beside) = (base.join("app"), base.join("beside"));
+        std::fs::create_dir_all(project.join("crow_modules/models")).unwrap();
+        std::fs::create_dir_all(&beside).unwrap();
+        let mine = project.join("crow_modules/models/mine.co");
+        std::fs::write(&mine, "the reader's own").unwrap();
+        let of = |spec: String| vec![("models".to_string(), spec)];
+        let (tagged, linked) = (of(format!("file://{}//models@v0.1.0", bare.display())), of("../beside".to_string()));
+        for deps in [&tagged, &linked] {
+            let err = install(&project, deps, &[], false, &none).unwrap_err();
+            assert_eq!(err, "models: `crow install` did not put what is at crow_modules/models there, and would take its place: move it away, and install again");
+            assert_eq!(std::fs::read_to_string(&mine).unwrap(), "the reader's own");
+        }
+        for path in ["./crow_modules/models", "crow_modules/../crow_modules/models"] {
+            let path = if path.starts_with('.') { path.to_string() } else { project.join(path).display().to_string() };
+            let err = install(&project, &of(path.clone()), &[], false, &none).unwrap_err();
+            assert_eq!(err, format!("models: '{}' lies where its link would stand, crow_modules/models: keep it outside crow_modules/", path));
+            assert_eq!(std::fs::read_to_string(&mine).unwrap(), "the reader's own");
+        }
+        assert_eq!(standing(&project), ["models"]);
+        // a file of that name is the reader's too; an empty folder holds
+        // nothing of anyone's
+        std::fs::remove_dir_all(project.join("crow_modules/models")).unwrap();
+        std::fs::write(project.join("crow_modules/models"), "notes").unwrap();
+        assert!(install(&project, &tagged, &[], false, &none).is_err());
+        assert_eq!(std::fs::read_to_string(project.join("crow_modules/models")).unwrap(), "notes");
+        std::fs::remove_file(project.join("crow_modules/models")).unwrap();
+        std::fs::create_dir(project.join("crow_modules/models")).unwrap();
+        // and an install's own is replaced: a package by a link, a link by
+        // a package, and the folder a link named is let be
+        std::fs::write(beside.join("main.co"), "fn one[]\n    return 1\n").unwrap();
+        for deps in [&tagged, &linked, &tagged] {
+            install(&project, deps, &[], false, &none).unwrap();
+            assert_eq!(standing(&project), ["models"]);
+            assert_eq!(project.join("crow_modules/models").is_symlink(), deps[0].1 == "../beside");
+        }
+        assert!(beside.join("main.co").is_file() && verify(&project).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two names that differ in capitals alone are one folder on a Mac: the
+    /// second had been installed over the first, and every command after
+    /// said to run the install that had done it.
+    #[test]
+    fn two_names_that_differ_in_capitals_alone_are_refused() {
+        let base = std::env::temp_dir().join(format!("crow_pkg_capitals_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (one, other, project) = (base.join("one"), base.join("other"), base.join("app"));
+        for d in [&one, &other, &project] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(other.join("crowfile"), "deps = map[Lines = '../one']\n").unwrap();
+        let deps = vec![("lines".to_string(), "../one".to_string()), ("other".to_string(), "../other".to_string())];
+        let err = install(&project, &deps, &[], false, &crate::crowfile_deps).unwrap_err();
+        assert_eq!(err, "'lines' by the project and 'Lines' by the package other differ in capitals alone, and are one folder in crow_modules/ on a disk that tells no capitals apart: give one of them another name");
         let _ = std::fs::remove_dir_all(&base);
     }
 

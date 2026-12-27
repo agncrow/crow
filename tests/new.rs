@@ -117,3 +117,22 @@ fn a_name_with_a_quote_is_a_projects_name() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// An empty name is no name: `crow new "$NAME"`, with nothing in NAME, had
+/// written its files over the program in the folder it was run in.
+#[test]
+fn an_empty_name_makes_nothing() {
+    let base = std::env::temp_dir().join(format!("crow_new_empty_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("main.co"), "log['my own program']\n").unwrap();
+    for args in [vec!["new", ""], vec!["new", "", "--web"], vec!["new", "--db", ""]] {
+        let (ok, said) = crow(&base, &args);
+        assert!(!ok && said.starts_with("usage: crow new <name>"), "{:?}: {}", args, said);
+        let mut held = Vec::new();
+        files(&base, &base, &mut held);
+        assert_eq!(held, ["main.co"], "{:?}", args);
+        assert_eq!(std::fs::read_to_string(base.join("main.co")).unwrap(), "log['my own program']\n");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

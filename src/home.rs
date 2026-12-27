@@ -587,6 +587,7 @@ fn fetch_runtime(home: &Path) -> Result<(), String> {
 /// `crow setup` said it was there and every compiled build failed.
 fn place_runtime(archive: &Path, into: &Path) -> Result<(), String> {
     let part = into.with_file_name(format!(".part-{}", std::process::id()));
+    clear_parts(into.parent().unwrap_or(into));
     let _ = std::fs::remove_dir_all(&part);
     let placed = extract(archive, &part).and_then(|()| {
         if !holds_runtime(&part) {
@@ -601,6 +602,19 @@ fn place_runtime(archive: &Path, into: &Path) -> Result<(), String> {
     });
     let _ = std::fs::remove_dir_all(&part);
     placed
+}
+
+/// What a setup that was killed had unpacked so far (`.part-<its pid>`) is
+/// removed: 50 MB each time, kept for good. One a setup still running
+/// unpacks is let be.
+fn clear_parts(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let whose = name.to_str().and_then(|n| n.strip_prefix(".part-")).and_then(|pid| pid.parse::<i64>().ok());
+        if whose.is_some_and(|pid| pid != i64::from(std::process::id()) && !crow_runtime::sys::alive(pid)) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// What a generated project's `.cargo/config.toml` says when the runtime
@@ -827,7 +841,7 @@ pub fn upgrade(args: &[String]) -> Result<(), String> {
 
 /// A path removed when dropped, however the work on it ends: a fetch's
 /// scratch directory, a binary not yet in its place.
-struct Transient(PathBuf);
+pub(crate) struct Transient(pub(crate) PathBuf);
 
 impl Drop for Transient {
     fn drop(&mut self) {
@@ -904,8 +918,17 @@ mod tests {
         let into = root.join("home/runtime/9.9.9");
         assert!(place_runtime(&cut, &into).is_err());
         assert!(!into.exists(), "a runtime cut short is none");
+        // (what a setup that was killed had unpacked goes; one that still
+        // runs — the process that started this one — keeps its own)
+        let beside = into.with_file_name(".part-999999999");
+        let running = into.with_file_name(format!(".part-{}", std::os::unix::process::parent_id()));
+        for part in [&beside, &running] {
+            std::fs::create_dir_all(part.join("crow_runtime")).unwrap();
+        }
         place_runtime(&whole, &into).unwrap();
         assert!(holds_runtime(&into) && into.join("vendor").is_file());
+        assert!(!beside.exists() && running.exists());
+        std::fs::remove_dir_all(&running).unwrap();
         assert_eq!(std::fs::read_dir(into.parent().unwrap()).unwrap().count(), 1, "nothing is left beside it");
         std::fs::remove_dir_all(&root).unwrap();
     }
