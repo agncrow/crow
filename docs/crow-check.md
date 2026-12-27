@@ -114,7 +114,9 @@ row that stops fitting a phone, or a page that changes shape, is a diff.
 
 A named test that opens the app is a **scenario**: `crow check` runs it
 in a *rehearsal* and keeps what it did. In a rehearsal nothing connects —
-`connect` hands back a database of the rehearsal's own. A query is
+`connect` hands back a database of the rehearsal's own, and a connection
+the program opens itself (`use sys`: `open`, `listen`) is recorded and
+answered by an error value of kind `sys`. A query is
 answered from a fixture recorded on purpose, `.crow/fixtures/<hash>.json`
 (`{"sql", "columns": [[name, kind]…], "rows": [[…]…]}`, the hash an
 FNV-1a of the statement), else from three rows generated from the columns
@@ -138,7 +140,11 @@ statement that can only read goes to the real database, what it answers
 first is kept as its fixture (its first 10,000 rows; the run says when it
 kept fewer than there were), and a later read of it is answered from that,
 as the rehearsals after will be. A write is recorded as in any rehearsal,
-so a recording never changes a database. A request is sent, and what it
+and a Postgres server is asked in a session that only reads, so that a
+`SELECT` of a function that writes is refused there and answered with
+generated rows: a recording never changes a database. (A test that opens
+the app is run for real before it is rehearsed, as `crow test` runs it,
+and what it writes then it writes.) A request is sent, and what it
 answered is kept as its fixture — named by its method, its URL with the
 query and what it sends, its headers no part of it — and the rehearsals
 after answer it the same, so a scenario that asks a model comes out as the
@@ -156,7 +162,8 @@ mailed, which statements were answered with generated rows, which
 assertions did not hold, and every fact it changed, so a handler that
 starts writing somewhere new, or leaves a fact different, is a diff. A
 test of pure functions leaves no state and is not a scenario; `crow test`
-runs it, and every test, against the real data.
+runs it, and every test, against the real data. A database is named by its
+url without the password and the options, so a baseline is one to commit.
 
 The first check records the baseline. Every check after diffs against
 it, per declaration, and reports each difference with its cause (the
@@ -528,7 +535,12 @@ open_trades = query[conn, '...']
 - **clickhouse**: refused honestly — it does not enforce unique constraints,
   so no schema-aware guarantee is possible against it.
 - **offline** (`migrations://dir`): the schema is parsed from `CREATE TABLE` /
-  `CREATE UNIQUE INDEX` statements — no connection or privileges needed.
+  `CREATE UNIQUE INDEX` statements — no connection or privileges needed. A
+  dump by `pg_dump` is read too, past the rows it copies.
+- **out of reach**: the checks that read a schema are left out, and the
+  report says why; what needs none (interpolated SQL) is found all the
+  same. `crow fix`, which names a finding by its number, stops until the
+  schema can be read.
 
 The analysis is deliberately conservative: literal SQL strings with `?`
 params (the blessed form — interpolated SQL is itself flagged), dataflow

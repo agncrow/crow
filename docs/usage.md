@@ -217,7 +217,9 @@ registry. The first `crow install` of a dependency records the commit its
 version names in `crow.lock`, with the hash of what was installed; every
 install after that checks out that commit, so every machine runs the same
 code, and every command refuses a package changed by hand under
-`crow_modules/` until `crow install` restores it. A project holds one
+`crow_modules/` until `crow install` restores it. What an install did not
+put under `crow_modules/` is yours, and an install that would take its
+place stops and names it. A project holds one
 version of a package: two requirements at tags of one major take the
 higher, saying so. On a forge the repository is
 the first two path segments and the rest is a directory inside it

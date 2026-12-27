@@ -53,7 +53,8 @@ history says the rest.
   both modes, naming the two (compiled, the shorter's length had been
   answered; parity 628).
 - A window skips a NaN, as a group does (one had made every window after it
-  NaN); an infinite cell counts in its own windows alone.
+  NaN), and over nothing but NaN each answers NaN (parity 657); an infinite
+  cell counts in its own windows alone.
 - A right and an outer join keep the right frame's rows whose key is
   missing, and 0 and -0 are one key in a join, a group, a sort and among
   distinct cells.
@@ -74,7 +75,7 @@ history says the rest.
   program's own seed holds under `CROW_SEED`.
 - `web.auth`'s `verify` refuses a token whose `nbf` (not valid before) is
   still ahead, as RFC 7519 asks, and verifies nothing with an empty
-  secret: an environment variable that was not set had let in whoever
+  secret: an environment variable set to nothing had let in whoever
   signed with an empty one (module test in src/modules/auth.co).
 - A route or a page that cannot be served ends the program before it
   listens, with the route and the reason in Crow's own spelling: a second
@@ -88,18 +89,41 @@ history says the rest.
   A test that compares the whole content type names it now.
 - A dependency's name that is a path (`../../notes` had removed that
   folder of the reader's), a package's link that leaves its repository,
-  and a reference that is no tag, branch or commit are refused.
+  and a reference that is no tag, branch or commit are refused. So are a
+  package's directory outside its repository, by a link or by `..` (the
+  reader's own files had been installed as the package's), and two names
+  that differ in capitals alone, which are one folder on a Mac's disk.
+- `crow install` takes the place only of what an install put in
+  `crow_modules/`: a folder of the reader's own there stops it, named; it
+  had been deleted without a word. A package kept there by hand is moved
+  away, or linked from the crowfile (`models = '../models'`).
 - A write whose connection is lost while it runs is not sent again: its
   failure says that whether it took effect is not known. It had been sent
-  twice. A read is asked again, as before.
-- An empty SQLite table is no longer made anew, to take a column the
-  program declares, where it has columns the program does not: the program
-  stops and names them. The columns had been dropped, with the table's own
-  indexes and triggers; those are now made again.
-- The HTTP client keeps an `authorization` and a `cookie` to the host they
-  were given for: they had followed a redirect to any other. An answer
-  shorter than it said it would be, and a header holding a line break, are
-  errors.
+  twice. A read is asked again, as before. A statement that runs what is
+  written elsewhere (`CALL`, `DO`, `EXECUTE`, an `EXPLAIN ANALYZE` of a
+  write) is a write, and stands in its handler's transaction; it had
+  landed though the handler stopped.
+- A commit whose answer was lost is told as one nobody knows the end of,
+  by `transact` and to the reader of a page: it had been told as rolled
+  back, and that nothing changed, where the rows were there.
+- `NOT IN ?` with an empty list leaves nothing out. It had found no row at
+  all on SQLite and Postgres, where `NOT IN (NULL)` is never true.
+- A migration's file that begins a transaction and does not commit it is
+  refused before it runs: it had been told as applied, and all it did, its
+  record too, was undone as the command ended.
+- A rehearsal (`crow check`) opens no connection: `open` and `listen` of
+  `use sys` are recorded there and answered by an error value. They had
+  connected, and what the program sent had been sent. A recording
+  (`--record-fixtures`) asks a Postgres server in a session that only
+  reads, so a `SELECT` of a function that writes writes nothing.
+- A baseline names a database without its password. It had been written
+  into `.crow/baseline/`, which is committed: accept the change, and change
+  a password that was committed so.
+- The HTTP client keeps an `authorization`, a `cookie` and a `host` line to
+  the server they were given for: they had followed a redirect to any
+  other. An answer shorter than it said it would be, and a header holding a
+  line break, are errors, and so is a status or a length of more digits
+  than any has, which had stopped the program that asked.
 
 ### Added
 
@@ -386,6 +410,28 @@ history says the rest.
   a UUID out of its type's range is refused, where another had been written.
 - `crow check --record-fixtures` runs no statement that writes: one after a
   `WITH` or a comment had written to the real database.
+- A SQLite table is made anew from its own statement, and loses nothing the
+  program does not declare. An empty one that lacked a key or a `NOT NULL`
+  column had lost its own columns, its `UNIQUE`, `CHECK` and foreign keys,
+  its indexes and triggers and the number its next row takes. The draft of
+  `crow db diff` for a column of another kind, applied as it was given, had
+  lost those and the rows of every table that refers to this one, and could
+  not be applied at all where the table lacked a column too.
+- `crow fix` moves a lost update into its `UPDATE` only where that writes
+  the same number. One worked out in a branch, from a variable changed
+  since, from another row or once for many writes had become another
+  balance, and the check then said the hazard was gone.
+- `crow check --db postgres://…` checks (it had said that no driver was
+  there). A database out of reach is told with why, and takes no finding
+  away that needs none; a `pg_dump` read as a schema is read to its end, and
+  the rows it copies, a child table's columns and a sequence are no longer
+  taken for mistakes of the program.
+- Postgres: a connection that a batch left in a failed transaction is let
+  go (it had refused every statement given to it after), a server's message
+  that begins with `cancelled` is the statement's own failure, and
+  `describe` inside a transaction asks on the transaction's connection (with
+  a pool of one it had waited for itself for good). Two databases in
+  memory, one opened as the other was let go inside a transaction, are two.
 - A handler that stops leaves nothing in the database: a `WITH … INSERT`,
   half a refused frame and the rows a transaction inside another wrote had
   stayed, and rows read `FOR UPDATE` were let go as they were read. A
@@ -406,9 +452,10 @@ history says the rest.
   that shown of a number grown in a loop another variable leaves, handed to
   a function and taken back through a record, a list or a recursion, read
   from a frame's column, a map's keys or a function's answer, written
-  through a field that holds a record or none, or kept by the memory module
-  between calls: both modes stopped, or the compiled program alone
-  (parity 632, 633). A large one keeps every digit in a map read with a
+  through a field that holds a record or none, kept by the memory module
+  between calls, or worked out in a loop over a long range that a `return`
+  leaves: both modes stopped, or the compiled program alone (parity 632,
+  633, 659). A large one keeps every digit in a map read with a
   dot, in a list written down through a variable, summed twice, divided or
   rounded, and beside a column, a list, a vector or a matrix (parity 635,
   637, 638). A computed one past 2^53 in a list written down as a vector
@@ -425,7 +472,14 @@ history says the rest.
   digit (parity 629). A record holding a moment is compared and encoded,
   one holding NaN or a failed value equals nothing, itself included, in
   both modes, and a map of whole numbers equals a map of the floats of the
-  same value (parity 639).
+  same value (parity 639). A parsed `2` equals a parsed `2.0` in a record's
+  field too, and `3 in ids` of a response's ids builds (parity 660).
+- Compiled, the key of a right or an outer join whose sides have keys of
+  two kinds is of both (ints and floats are floats, any other two text): a
+  right row's 3.5 had been read as 3, and one of `x9` had stopped the
+  program. A join whose kind the program works out (`join[a, b, 'k', how]`)
+  may be any of the kinds: it had been read as an inner one, so the cells an
+  outer one leaves missing were not looked for, in both modes (parity 656).
 - Compiled, a cell holding NaN or an infinity in a column of a loaded file
   is the float it is where nothing tells the compiler the column's kind; it
   had been no value at all (parity 640).
@@ -448,11 +502,19 @@ history says the rest.
 - A number's input takes any digits where its variable holds no whole
   number: a price field showing 4.11 had named no step, and the browser
   never sent a form holding 4.25 (served 71).
+- What a reader types lands only where its variable can hold it, in both
+  modes: interpreted, an exact number's field cleared had made the number a
+  text, and the page an error from then on, a reload included. A whole
+  number past 64 bits typed into a variable that grows keeps its digits,
+  and a page's path that its variable cannot hold is not found (served 78).
+- A compiled page's handler that takes an exact number, a parsed value or a
+  whole number that grows can be clicked; it had been told as unknown.
 - CSV: a cell in quotes may hold a line break, as `save` writes one; a
   byte order mark, a file of a header alone and lines ended by a bare
   return are read; a column empty in its first hundred rows is typed by
   its cells; `csv[path]` reads quotes as `frame.load` does; blanks at a
-  cell's ends and a row whose one cell is missing survive `save`.
+  cell's ends, a row whose one cell is missing and a lone column without a
+  name survive `save`.
 - Parquet: a time before 1970 keeps its millisecond, and a file with a
   column of nothing but missing cells, or a category of numbers or
   moments, loads.
@@ -460,8 +522,9 @@ history says the rest.
   time before 1970 is read whole.
 - `cp` of a file onto itself keeps it (it had emptied it).
 - `chart.sma`, `chart.rolling_sum` and a trailing `chart.vwap` forget a
-  value that has left the window; a window's `first` and `last` take one
-  pass.
+  value that has left the window. A window's total is pandas's to the last
+  digit, and the exact one where a number far larger than the others had
+  taken its digits along. A window's `first` and `last` take one pass.
 - A float of 2^63 and past shows its own digits in a frame, in `fmt` and
   in an encoded list; a frame's wide cells are measured in characters.
 - `math`'s p-values, `gammainc` and `betainc` are right for large
@@ -482,6 +545,9 @@ history says the rest.
   that works in a click had overflowed its thread's stack and ended the
   server (served 60; crow_web's `a_schedule_lands_whole_or_not_at_all`,
   `what_an_init_schedules_lands`, `a_schedule_recurses_as_deep_as_a_handler`).
+  Interpreted, one that stopped had taken the handler's own writes with it,
+  and a sign-out followed by any schedule had signed nobody out (served 79).
+  Two functions that schedule each other end with their page.
 - A script's and a route's ended `later` runs are let go; each had been
   kept, with its thread, until the program ended.
 - A compiled handler that fails outright (a key its map lacks) rolls its
@@ -493,12 +559,21 @@ history says the rest.
   network, takes its session as it stands; it had been given a new one.
 - `serve[…, keep = true]` keeps a session from when its page was last
   open, not from its last click, and files no tab came back for are
-  removed after twenty minutes.
+  removed after twenty minutes. The files are their owner's alone: any
+  account of the machine had been able to read who was signed in, and the
+  token that takes the session. A copy of a tab leaves the first tab's.
+- A notice shows from the moment its handler's work lands: one of work that
+  took over four seconds had faded before it was drawn.
+- What a page may leave waiting behind a handler at work has a bound, 16 MB
+  (one client had filled the memory, and the log with it), and what a page
+  is refused is logged on one line, its start alone, a hundred times at
+  most.
 - Each of a page's polled sources is asked on its own time, beside the
   page. A source of 3 s beside one of 2 s had been asked every 6 s, a slow
   one had kept every click waiting, and one of 0 or 0.5 s had ended the
   page's connection. A server that refuses (a 500) answers no rows; its
-  body had been read as data.
+  body had been read as data. The reader is told when a source starts to
+  fail; the log alone had said it, beside a page of old rows.
 - A field bound to a number keeps the number when `nan`, `inf` or `1e999`
   is typed; the page had shown an error from then on.
 - An upload's files are removed however its request ends: a body cut short
@@ -536,8 +611,15 @@ history says the rest.
 - `crow fmt` keeps a line in its block whatever it is indented with, and
   keeps drawn rules and a string's carriage returns.
 - `crow install` run by a git hook leaves the reader's repository alone;
-  a version not taken asks for no dependency; and `install --update` of a
-  name no dependency has says so.
+  a version not taken asks for no dependency, and keeps none at a version
+  that it alone asked for; a fetch that fails leaves nothing of itself, and
+  the version installed before it; and `install --update` of a name no
+  dependency has says so.
+- A full disk empties no file: `crow fmt`, `crow fix`, what `crow check`
+  applies and `crow.lock` are written beside the file and moved into its
+  place. A program had been left with nothing in it.
+- `crow new "$NAME"` with nothing in `NAME` is refused, as `crow new` alone
+  is: it had written its files over the program in the folder it ran in.
 - The language server's rename keeps the program's meaning, and its
   positions are right past an emoji.
 - `crow check --self` holds its cases to the spec's answers again where
